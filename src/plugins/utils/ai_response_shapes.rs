@@ -176,6 +176,17 @@ pub fn stream_frame_array(json: &Value) -> Option<&[Value]> {
         .then_some(frames.as_slice())
 }
 
+/// The frames of a JSON document that belongs to a provider stream: those of a
+/// [`stream_frame_array`], or the document itself when it is one event of an
+/// OpenAI Responses API stream. A stream of JSON records that holds a single
+/// record is such a document.
+pub fn document_stream_frames(json: &Value) -> Option<&[Value]> {
+    if is_responses_event(json) {
+        return Some(std::slice::from_ref(json));
+    }
+    stream_frame_array(json)
+}
+
 /// Event names of a Cohere v1 `/v1/chat` stream, which it carries in
 /// `event_type` over either framing.
 const COHERE_V1_STREAM_EVENTS: &[&str] = &[
@@ -507,12 +518,31 @@ pub fn visit_annotation_texts_mut(annotation: &mut Value, visit: &mut impl FnMut
 /// unchanged only.
 const CITATION_TEXT_MEMBERS: &[&str] = &["cited_text", "document_title", "title", "source"];
 
-/// The citations of one Anthropic content block.
+/// The citations of one Anthropic text block. An entry of another kind in a list
+/// called `content` can have `citations` that no model wrote.
 pub fn block_citations(block: &Value) -> &[Value] {
+    if !is_text_block(block) {
+        return &[];
+    }
     block
         .get("citations")
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
+}
+
+/// Rewriting twin of [`block_citations`].
+pub fn block_citations_mut(block: &mut Value) -> &mut [Value] {
+    if !is_text_block(block) {
+        return &mut [];
+    }
+    block
+        .get_mut("citations")
+        .and_then(Value::as_array_mut)
+        .map_or(&mut [], Vec::as_mut_slice)
+}
+
+fn is_text_block(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text")
 }
 
 /// Visit every text of one Anthropic citation, with the name of its member.

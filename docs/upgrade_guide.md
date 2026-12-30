@@ -48,7 +48,7 @@ These changes are on `main` and move into the section of the next minor release.
 
 | Provider | Now read |
 |---|---|
-| Anthropic | `cited_text`, `document_title`, `title` and `source` of each entry in the `citations[]` of a content block |
+| Anthropic | `cited_text`, `document_title`, `title` and `source` of each entry in the `citations[]` of a text block |
 | Gemini | `functionResponse.response`, `toolCall.args` and `toolResponse.response` of each part |
 
 A match there has the same effect as one in other text.
@@ -68,20 +68,29 @@ with `citations_delta` events already was. `on_error` in `ai_semantic_firewall` 
 **Operator action:** none if your rules should apply to this text. To see first what they match,
 use `action: warn` in `ai_response_guard` and `mode: dry_run` in `ai_semantic_firewall`. The
 instance then refuses and redacts no match, also in other text, so do this in a test environment.
-To leave the text out, use an `extraction.response_json_paths` list in `ai_semantic_firewall`
-without `$.content[*].text` or `$.candidates[*].content.parts[*].text`. The answer itself is then
-not inspected either.
+You cannot leave out this text alone: in `ai_semantic_firewall`, the paths `$.content[*].text` and
+`$.candidates[*].content.parts[*].text` select it together with the text of the answer. Do not
+remove them from `extraction.response_json_paths` for this purpose. An ordinary answer would then
+have no text to inspect, and the defaults (`on_error: reject` and `fail_on_uninspectable_body: true`)
+refuse it.
 
 ### `ai_tool_governor` governs custom tool calls of the Responses API
 
 **Breaking.** A `custom_tool_call` item in an answer of the OpenAI Responses API follows the tool
 policy like a `function_call` item.
 
-**You are affected if** an instance with `mode: enforce` (the default) inspects the answers of
-such a route, and its policy does not allow the custom tools that your clients define. With
-`default_action: deny` (the default), that is every custom tool without a key.
+**You are affected if** your clients define custom tools and an instance with `mode: enforce` (the
+default) inspects the answers of such a route:
 
-| Setting under `inspect` | Default | What happens to such an answer |
+- A call that the policy does not allow is refused. With `default_action: deny` (the default), that
+  is every call of a custom tool without a key.
+- A call of a tool with a key now follows that key. Its limits and argument rules apply to the
+  `input`. With `action: require_approval` the answer waits for your approval webhook, which also gets
+  the `input` if `approval.include_arguments` is `true`.
+- An `input` that is a JSON document with the same member twice is refused, also with
+  `action: allow`, like such arguments of a function.
+
+| Setting under `inspect` | Default | What happens to an answer with a refused call |
 |---|---|---|
 | `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
 | `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call. A buffered stream, and a JSON answer to a streaming request, are refused. A JSON answer to any other request is checked only with the setting above |
@@ -91,9 +100,9 @@ An instance with both set to `false` is not affected. `ferrum-edge validate` can
 **Operator action:** search your clients for tools with `"type": "custom"`, and add a key for each
 under its `name`. The key `custom` is not enough. Do not use `required_args` or `json_schema` for a
 tool whose input is not JSON: they refuse it. To see the names first, run the instance with
-`mode: dry_run` and one of the two settings on: the transaction log then has them in
-`ai_tool_governor.tool_names`. The instance refuses nothing in this mode, so do this in a test
-environment.
+`mode: dry_run`, one of the two settings on, and `observability.emit_metadata` on (the default): the
+transaction log then has them in `ai_tool_governor.tool_names`. The instance refuses nothing in this
+mode, so do this in a test environment.
 
 ## Upgrading to 1.6.0
 

@@ -545,6 +545,17 @@ enum StreamingResponsePolicy {
     Inspect,
 }
 
+impl StreamingResponsePolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Skip => "skip",
+            Self::Reject => "reject",
+            Self::Buffer => "buffer",
+            Self::Inspect => "inspect",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Severity {
     Low,
@@ -1754,7 +1765,7 @@ impl AiSemanticFirewall {
             warn_sampled!(
                 target: "ai_semantic_firewall",
                 direction = "response",
-                streaming_response = "buffer",
+                streaming_response = self.streaming_response.as_str(),
                 reason = UNMAPPED_PROVIDER_STREAM,
                 "buffered stream inspection forwarded a response event that could not be inspected"
             );
@@ -9014,7 +9025,8 @@ fn extract_output_annotations(
         for (part_index, part) in parts.into_iter().flatten().enumerate() {
             for (index, annotation) in part_annotations(part).iter().enumerate() {
                 visit_annotation_texts(annotation, &mut |member, text| {
-                    if !seen.insert(text) {
+                    // As `push_segment` trims it.
+                    if !seen.insert(text.trim()) {
                         return;
                     }
                     let path = format!(
@@ -9048,7 +9060,8 @@ fn extract_block_citations(
     for (block_index, block) in content.into_iter().flatten().enumerate() {
         for (index, citation) in block_citations(block).iter().enumerate() {
             visit_citation_texts(citation, &mut |member, text| {
-                if !seen.insert(text) {
+                // As `push_segment` trims it.
+                if !seen.insert(text.trim()) {
                     return;
                 }
                 let path = format!("$.content[{block_index}].citations[{index}].{member}");

@@ -16142,25 +16142,42 @@ mod launch_review {
             .collect()
     }
 
-    /// The live inspector and the buffered hook read the same stream.
-    async fn assert_stream_is_refused(config: &Value, body: &str, withheld: &str) {
+    /// What the buffered hook decides about a body with this `Content-Type`.
+    async fn govern_buffered_as(
+        config: &Value,
+        content_type: &str,
+        body: &str,
+    ) -> (PluginResult, RequestContext) {
+        let mut buffered = config.clone();
+        buffered["inspect"] = json!({"response_tool_calls": true});
+        let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        let mut ctx = create_test_context();
+        let result = make(buffered)
+            .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+            .await;
+        (result, ctx)
+    }
+
+    /// The live inspector and the buffered hook read the same stream. A `status`
+    /// of 403 is a decision of the policy, and 502 a call that cannot be read.
+    async fn assert_stream_is_refused(config: &Value, body: &str, withheld: &str, status: u16) {
         let (out, terminated) = drive(&make(config.clone()), &[body.as_bytes()]).await;
         assert!(terminated, "{body}");
         assert!(!String::from_utf8_lossy(&out).contains(withheld), "{body}");
 
-        let mut buffered = config.clone();
-        buffered["inspect"] = json!({"response_tool_calls": true});
-        let mut headers =
-            HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
-        let result = make(buffered)
-            .on_response_body(
-                &mut create_test_context(),
-                200,
-                &mut headers,
-                body.as_bytes(),
-            )
-            .await;
-        assert!(matches!(result, PluginResult::Reject { .. }), "{body}");
+        let (result, _) = govern_buffered_as(config, "text/event-stream", body).await;
+        let PluginResult::Reject { status_code, .. } = result else {
+            panic!("{body}: {result:?}");
+        };
+        assert_eq!(status_code, status, "{body}");
+    }
+
+    async fn assert_stream_is_released(config: &Value, body: &str) {
+        let (out, terminated) = drive(&make(config.clone()), &[body.as_bytes()]).await;
+        assert!(!terminated, "{body}");
+        assert_eq!(out, body.as_bytes(), "{body}");
+        let (result, _) = govern_buffered_as(config, "text/event-stream", body).await;
+        assert_continue(result);
     }
 
     #[tokio::test]
@@ -16263,17 +16280,83 @@ mod launch_review {
         }
     }
 
+    /// A client may act on a call as soon as its input is complete, so no event of
+    /// it is released before the verdict.
     #[tokio::test]
-    async fn responses_custom_call_stream_is_released_byte_identical() {
+    async fn responses_custom_call_stream_is_held_and_released_byte_identical() {
         let plugin = make(deny_by_default_streaming());
-        let body = responses_events(&custom_call_events("safe", &["ls ", "-l"], "ls -l"));
-        let (first, second) = body.as_bytes().split_at(body.len() / 3);
-        let (out, terminated) = drive(&plugin, &[first, second]).await;
-        assert!(
-            !terminated,
-            "an allowed custom call must not cut the stream"
-        );
-        assert_eq!(out, body.as_bytes());
+        let events = custom_call_events("safe", &["ls ", "-l"], "ls -l");
+        let ctx = create_test_context();
+        let mut inspector = plugin
+            .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
+            .expect("inspector");
+        let mut out = Vec::new();
+        for event in &events {
+            let chunk = responses_events(std::slice::from_ref(event));
+            let ResponseStreamAction::Forward(bytes) =
+                inspector.on_chunk(&bytes::Bytes::from(chunk)).await
+            else {
+                panic!("an allowed custom call must not cut the stream: {event}");
+            };
+            out.extend_from_slice(&bytes);
+            if event["type"] != "response.completed" {
+                assert!(out.is_empty(), "released before the verdict: {event}");
+            }
+        }
+        let ResponseStreamAction::Forward(bytes) = inspector.on_end().await else {
+            panic!("an allowed custom call must not cut the stream");
+        };
+        out.extend_from_slice(&bytes);
+        assert_eq!(out, responses_events(&events).as_bytes());
+    }
+
+    /// A stream of JSON records can consist of one, which is then one JSON
+    /// document. Its call follows the policy as in a longer stream.
+    #[tokio::test]
+    async fn a_responses_call_in_a_single_record_is_governed_by_name() {
+        let config = json!({
+            "default_action": "deny",
+            "tools": { "safe": { "action": "allow" },
+                "masked": { "action": "redact_args",
+                    "blocked_arg_patterns": [{ "name": "ls", "regex": "ls" }] } }
+        });
+        let created = json!({"type":"response.created","response":{"id":"resp_1","output":[]}});
+        for (name, status) in [
+            ("safe", None),
+            ("danger", Some(403)),
+            // Nothing rewrites the records of a stream.
+            ("masked", Some(502)),
+            ("", Some(502)),
+        ] {
+            let function_call = json!({"type":"function_call","id":"fc_1","call_id":"call_1",
+                "name":name,"arguments":"{\"cmd\":\"ls\"}"});
+            for item in [custom_call_item(name, "ls -l"), function_call] {
+                let completed = json!({"type":"response.completed","response":{"id":"resp_1",
+                    "status":"completed","output":[item]}});
+                for content_type in ["application/x-ndjson", "application/json"] {
+                    for body in [
+                        format!("{completed}\n"),
+                        format!("{created}\n{completed}\n"),
+                    ] {
+                        let (result, ctx) = govern_buffered_as(&config, content_type, &body).await;
+                        let refused = match &result {
+                            PluginResult::Reject { status_code, .. } => Some(*status_code),
+                            _ => None,
+                        };
+                        assert_eq!(refused, status, "{content_type} {body}");
+                        if status.is_none() {
+                            assert_eq!(
+                                ctx.metadata
+                                    .get("ai_tool_governor.tool_names")
+                                    .map(String::as_str),
+                                Some("safe"),
+                                "{content_type} {body}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -16283,32 +16366,119 @@ mod launch_review {
             &config,
             &responses_events(&custom_call_events("danger", &["ls"], "ls")),
             "danger",
+            403,
         )
         .await;
-        // A client may act on any of the events, so each one is enough.
-        for event in custom_call_events("danger", &["ls"], "ls") {
-            assert_stream_is_refused(&config, &responses_events(&[event]), "danger").await;
+        // A client may act on any of the events, so each one is enough. Those with
+        // the input alone do not say which tool it is for.
+        for event in custom_call_events("danger", &["list-9"], "list-9") {
+            let named = event.get("item").or(event.get("response")).is_some();
+            let status = if named { 403 } else { 502 };
+            let withheld = if named { "danger" } else { "list-9" };
+            assert_stream_is_refused(&config, &responses_events(&[event]), withheld, status).await;
         }
         // The finished input differs from what the deltas built.
         assert_stream_is_refused(
             &config,
             &responses_events(&custom_call_events("safe", &["ls"], "rm -rf")),
             "rm -rf",
+            502,
         )
         .await;
-        // Only the joined deltas hold the blocked text.
+        // Only the joined deltas hold the blocked text: neither one alone, nor an
+        // event that repeats the finished input.
         let config = json!({
             "default_action": "deny",
             "tools": { "safe": { "action": "allow",
                 "blocked_arg_patterns": [{ "name": "rm", "regex": "rm -rf" }] } },
             "inspect": { "response_tool_calls": false, "streaming_response_tool_calls": true }
         });
-        assert_stream_is_refused(
-            &config,
-            &responses_events(&custom_call_events("safe", &["rm ", "-rf /"], "rm -rf /")),
-            "-rf",
-        )
-        .await;
+        let deltas_only = |deltas: &[&str; 2]| {
+            let mut events = custom_call_events("safe", deltas, "");
+            events.truncate(1 + deltas.len());
+            events.push(json!({"type":"response.completed",
+                "response":{"id":"resp_1","status":"completed","output":[]}}));
+            responses_events(&events)
+        };
+        assert_stream_is_refused(&config, &deltas_only(&["rm ", "-rf /"]), "-rf", 403).await;
+        assert_stream_is_released(&config, &deltas_only(&["rm ", "-r /"])).await;
+    }
+
+    /// A `function_call` and a `custom_tool_call` have events of their own. A client
+    /// reads one item from the events of its kind only, so an event of the other
+    /// kind for the same `output_index` leaves the call unreadable.
+    #[tokio::test]
+    async fn the_events_of_the_two_kinds_of_responses_calls_do_not_mix() {
+        let config = deny_by_default_streaming();
+        let input = r#"{"a":1}"#;
+        let function_item = |arguments: &str| {
+            json!({"type":"function_call","id":"ctc_1","call_id":"call_1","name":"safe",
+                "arguments":arguments})
+        };
+        let item = |custom: bool, input: &str| {
+            if custom {
+                custom_call_item("safe", input)
+            } else {
+                function_item(input)
+            }
+        };
+        let event = |kind: &str, member: &str, text: &str| {
+            let mut event = json!({"type":kind,"item_id":"ctc_1","output_index":0});
+            event[member] = json!(text);
+            event
+        };
+        let delta = |custom: bool, text: &str| match custom {
+            true => event("response.custom_tool_call_input.delta", "delta", text),
+            false => event("response.function_call_arguments.delta", "delta", text),
+        };
+        let done = |custom: bool, text: &str| match custom {
+            true => event("response.custom_tool_call_input.done", "input", text),
+            false => event("response.function_call_arguments.done", "arguments", text),
+        };
+        let added = |custom: bool| json!({"type":"response.output_item.added","output_index":0,"item":item(custom, "")});
+        let item_done = |custom: bool| json!({"type":"response.output_item.done","output_index":0,"item":item(custom, input)});
+        let completed = |custom: bool| {
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed",
+                "output":[item(custom, input)]}})
+        };
+        for custom in [true, false] {
+            let other = !custom;
+            let events = [
+                added(custom),
+                delta(custom, "{\"a\""),
+                delta(custom, ":1}"),
+                done(custom, input),
+                item_done(custom),
+                completed(custom),
+            ];
+            assert_stream_is_released(&config, &responses_events(&events)).await;
+
+            for (position, foreign) in [
+                (0, delta(other, "")),
+                (1, added(other)),
+                (1, delta(other, "")),
+                (2, delta(other, "")),
+                (3, delta(other, "x")),
+                (3, done(other, input)),
+                (4, item_done(other)),
+                (5, completed(other)),
+            ] {
+                let mut mixed = events.to_vec();
+                mixed.insert(position, foreign);
+                assert_stream_is_refused(&config, &responses_events(&mixed), "safe", 502).await;
+            }
+            // One of its own events is replaced: the texts agree, the kinds do not.
+            for (position, foreign) in [
+                (2, delta(other, ":1}")),
+                (3, done(other, input)),
+                (4, item_done(other)),
+                (5, completed(other)),
+            ] {
+                let mut mixed = events.to_vec();
+                mixed[position] = foreign;
+                assert_stream_is_refused(&config, &responses_events(&mixed), "safe", 502).await;
+            }
+        }
     }
 
     /// The documented limits: a call that has no tool name of the client gets no

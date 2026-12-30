@@ -1163,7 +1163,7 @@ async fn non_ai_body_is_not_enforced_by_any_plugin_in_the_table() {
 
 /// A list called `content` is not only a model's answer. A document, a search
 /// result or an unknown block in one is read inside a tool result and nowhere
-/// else.
+/// else, and only a text block has citations.
 #[tokio::test]
 async fn context_shapes_outside_a_tool_result_are_not_read_as_an_answer() {
     let blocks = [
@@ -1175,6 +1175,8 @@ async fn context_shapes_outside_a_tool_result_are_not_read_as_an_answer() {
         json!({"functionResponse": {"name": "lookup", "response": {"note": MARKER}}}),
         json!({"type": "phone_call", "reason": MARKER}),
         json!({"type": "shell_call_output", "stdout": MARKER}),
+        json!({"id": 7, "citations": [{"title": MARKER}]}),
+        json!({"type": "article", "citations": [{"cited_text": MARKER, "source": MARKER}]}),
     ];
     for block in &blocks {
         let body = json!({"id": 7, "content": [block]});

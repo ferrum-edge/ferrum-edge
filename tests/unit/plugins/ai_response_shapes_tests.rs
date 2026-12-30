@@ -3,13 +3,14 @@
 
 use ferrum_edge::plugins::utils::ai_response_shapes::{
     MessageField, MessageSideText, OutputItemField, RecordField, RecordTextAssembler,
-    block_citations, carries_unread_text, is_json_record_stream, is_json_records_media_type,
-    looks_like_json, parse_json_records, response_error_message, response_error_message_mut,
-    stream_error_message, stream_error_message_mut, stream_frame_array, visit_annotation_texts,
-    visit_annotation_texts_mut, visit_citation_texts, visit_citation_texts_mut,
-    visit_message_fields, visit_message_fields_mut, visit_message_side_texts,
-    visit_output_item_fields, visit_output_item_fields_mut, visit_tool_descriptions,
-    visit_tool_descriptions_mut, visit_tool_result_strings, visit_tool_result_strings_mut,
+    block_citations, block_citations_mut, carries_unread_text, is_json_record_stream,
+    is_json_records_media_type, looks_like_json, parse_json_records, response_error_message,
+    response_error_message_mut, stream_error_message, stream_error_message_mut, stream_frame_array,
+    visit_annotation_texts, visit_annotation_texts_mut, visit_citation_texts,
+    visit_citation_texts_mut, visit_message_fields, visit_message_fields_mut,
+    visit_message_side_texts, visit_output_item_fields, visit_output_item_fields_mut,
+    visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
+    visit_tool_result_strings_mut,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -322,6 +323,10 @@ fn a_citation_repeats_and_names_its_source() {
     let [citation] = block_citations(&block) else {
         panic!("one citation");
     };
+    assert_eq!(
+        block_citations_mut(&mut block.clone()),
+        std::slice::from_ref(citation)
+    );
     let mut read: Vec<(&str, &str)> = Vec::new();
     visit_citation_texts(citation, &mut |name, text| read.push((name, text)));
     assert_eq!(
@@ -347,12 +352,16 @@ fn a_citation_repeats_and_names_its_source() {
         visit_citation_texts_mut(&mut none.clone(), &mut |text| panic!("{none}: {text}"));
     }
     for none in [
-        json!({"citations": null}),
-        json!({"citations": "x"}),
-        json!({}),
+        json!({"type": "text", "citations": null}),
+        json!({"type": "text", "citations": "x"}),
+        json!({"type": "text"}),
+        // A list of anything else can be called `citations` too.
+        json!({"citations": [{"title": "x"}]}),
+        json!({"type": "article", "citations": [{"title": "x"}]}),
         json!("x"),
     ] {
         assert!(block_citations(&none).is_empty(), "{none}");
+        assert!(block_citations_mut(&mut none.clone()).is_empty(), "{none}");
     }
 }
 

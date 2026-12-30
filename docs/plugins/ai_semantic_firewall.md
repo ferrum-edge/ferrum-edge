@@ -132,7 +132,7 @@ The `AiSemanticFirewallConfig` OpenAPI component encodes these admission rules �
 - Would be cut (`block`, `mode: dry_run`): the first window of a response that `enforce` would cut without a verdict has one line that names the reason, in place of the line for forwarded content.
 - Expired hold (`streaming.max_hold_ms`): a line of its own with `phase` and `action` (`cut`, `forward`, or `detect_abandoned`), without `reason` or `cut`. An enforced `on_hold_timeout: cut` logs only this line.
 
-`streaming_response: buffer` logs `unmapped_provider_stream` too, with `streaming_response = "buffer"`, when it forwards a stream that has such an event. A buffered stream that cannot be read at all has no such line: its `.uninspectable_body` is `streaming_body`, and `on_error` decides. If another plugin rewrites the stream, it is inspected again and can leave a second line.
+`streaming_response: buffer` logs `unmapped_provider_stream` too, when it forwards an event stream (SSE) that has such an event. Another setting leaves the same line for a stream that it has to read whole, for example because another plugin buffers it: `streaming_response` in the line names the setting. A buffered stream of JSON records (NDJSON) leaves no line for a record that no path reads. A buffered stream that cannot be read at all has no such line: its `.uninspectable_body` is `streaming_body`, and `on_error` decides. If another plugin rewrites the stream, it is inspected again and can leave a second line.
 
 **What `block` mode forwards without a verdict.** Each case is logged as above:
 
@@ -223,7 +223,7 @@ To exclude any of these paths, list `extraction.response_json_paths` without the
 | `$.candidates[*].content.parts[*].text` | Google Gemini / Vertex `generateContent` completion text — a buffered response, and the document a streamed `streamGenerateContent?alt=sse` one is reassembled into. In a buffered response also the `executableCode.code` and `toolCall.args` parts (kind `ToolArguments`), and the `codeExecutionResult.output`, `functionResponse.response`, and `toolResponse.response` parts (kind `ToolResult`) |
 | `$.candidates[*].content.parts[*].functionCall.name` | Google Gemini / Vertex `functionCall` part name |
 | `$.candidates[*].content.parts[*].functionCall.args` | Google Gemini / Vertex `functionCall` part arguments document (serialized when it is an object) |
-| `$.content[*].text` | Anthropic Messages completion text — a buffered response, and the document a streamed one is reassembled into. In a buffered response also what a tool that Anthropic ran returned (see below), and the sources that a block cites: the `cited_text`, `document_title`, `title`, and `source` of each entry in its `citations[]`, each different one as a text of its own |
+| `$.content[*].text` | Anthropic Messages completion text — a buffered response, and the document a streamed one is reassembled into. In a buffered response also what a tool that Anthropic ran returned (see below), and the sources that a text block cites: the `cited_text`, `document_title`, `title`, and `source` of each entry in its `citations[]`, each different one as a text of its own |
 | `$.content[*].name` | Anthropic Messages `tool_use` block name |
 | `$.content[*].input` | Anthropic Messages `tool_use` block input document (serialized when it is an object) |
 | `$.content[*].thinking` | Anthropic Messages extended-thinking block, buffered. A stream that carries one is uninspectable (see below) |

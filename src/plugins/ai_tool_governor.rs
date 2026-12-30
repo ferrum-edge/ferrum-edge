@@ -160,8 +160,8 @@ use super::utils::ai_request_schemas::{
     replaces_request_members, replayed_tool_lists, tool_lists,
 };
 use super::utils::ai_response_shapes::{
-    is_json_record_stream, is_json_records_media_type, looks_like_json, parse_json_records,
-    stream_frame_array, strip_json_bom,
+    document_stream_frames, is_json_record_stream, is_json_records_media_type, looks_like_json,
+    parse_json_records, strip_json_bom,
 };
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
@@ -3524,7 +3524,7 @@ impl AiToolGovernor {
     /// is not available here — the redaction transform already ran — so a
     /// `redact_args` match fails closed (`redaction_unavailable = true`).
     async fn govern_final_response(&self, ctx: &mut RequestContext, json: &Value) -> PluginResult {
-        if let Some(frames) = stream_frame_array(json) {
+        if let Some(frames) = document_stream_frames(json) {
             let extracted = extract_record_tool_calls(frames);
             return self.govern_stream_extract(ctx, None, extracted).await;
         }
@@ -4652,8 +4652,9 @@ impl Plugin for AiToolGovernor {
         };
 
         // One JSON array of stream frames (Gemini `streamGenerateContent`
-        // without `alt=sse`) is a stream, not a completion document.
-        if let Some(frames) = stream_frame_array(&json) {
+        // without `alt=sse`), or the only event of a stream of JSON records, is a
+        // stream, not a completion document.
+        if let Some(frames) = document_stream_frames(&json) {
             let extracted = extract_record_tool_calls(frames);
             return self.govern_stream_extract(ctx, Some(body), extracted).await;
         }
@@ -5481,7 +5482,8 @@ enum ToolSlot {
     AnthropicBlock(usize),
     /// Cohere v2 `tool-call-start` / `tool-call-delta` event at this index.
     CohereIndex(usize),
-    /// OpenAI Responses `function_call` output item at this `output_index`.
+    /// OpenAI Responses output item at this `output_index` that calls a tool
+    /// ([`responses_call_input_key`]).
     ResponsesItem(usize),
     /// A provider-COMPLETE call that arrives whole in one frame (Google
     /// `functionCall`). Each occurrence is allocated a fresh ordinal, so two
@@ -5509,6 +5511,9 @@ struct StreamingToolCallAccumulator {
     malformed: bool,
     /// Monotonic ordinal for [`ToolSlot::Complete`] allocation.
     next_complete_slot: usize,
+    /// The [`responses_call_input_key`] of the call at each `output_index` of an
+    /// OpenAI Responses stream (see [`Self::responses_slot`]).
+    responses_input_keys: HashMap<usize, &'static str>,
 }
 
 #[derive(Default)]
@@ -5580,22 +5585,31 @@ impl StreamingToolCallAccumulator {
                     .get("item")
                     .and_then(|item| Some((item, responses_call_input_key(item)?)))
                 {
-                    let input = item.get(input_key);
                     match block_output_index(frame) {
                         Some(index) if kind == "response.output_item.added" => {
-                            self.open_responses_call(index, item, input);
+                            self.open_responses_call(index, item, input_key);
                         }
                         Some(index) => {
-                            self.restate_responses_call(index, item.get("name"), input);
+                            self.restate_responses_call(
+                                index,
+                                input_key,
+                                item.get("name"),
+                                item.get(input_key),
+                            );
                         }
                         None => self.malformed = true,
                     }
                 }
             }
             "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                let input_key = if kind == "response.function_call_arguments.delta" {
+                    "arguments"
+                } else {
+                    "input"
+                };
                 match block_output_index(frame) {
                     Some(index) => {
-                        let slot = ToolSlot::ResponsesItem(index);
+                        let slot = self.responses_slot(index, input_key);
                         if !self.positions.contains_key(&(0usize, slot)) {
                             // Argument bytes for a call no event opened: the call
                             // stays never-named and therefore ungovernable.
@@ -5614,7 +5628,12 @@ impl StreamingToolCallAccumulator {
                 };
                 match block_output_index(frame) {
                     Some(index) => {
-                        self.restate_responses_call(index, frame.get("name"), frame.get(input_key));
+                        self.restate_responses_call(
+                            index,
+                            input_key,
+                            frame.get("name"),
+                            frame.get(input_key),
+                        );
                     }
                     None => self.malformed = true,
                 }
@@ -5632,7 +5651,12 @@ impl StreamingToolCallAccumulator {
             Some(Value::Array(items)) => {
                 for (index, item) in items.iter().enumerate() {
                     if let Some(input_key) = responses_call_input_key(item) {
-                        self.restate_responses_call(index, item.get("name"), item.get(input_key));
+                        self.restate_responses_call(
+                            index,
+                            input_key,
+                            item.get("name"),
+                            item.get(input_key),
+                        );
                     }
                 }
             }
@@ -5640,10 +5664,22 @@ impl StreamingToolCallAccumulator {
         }
     }
 
+    /// The slot of the call at `index`, for an event of the kind of call whose
+    /// input is in `input_key`. A client reads an item from the events of its own
+    /// kind only, so the events of two kinds are never put together: they make the
+    /// batch ungovernable.
+    fn responses_slot(&mut self, index: usize, input_key: &'static str) -> ToolSlot {
+        let first = *self.responses_input_keys.entry(index).or_insert(input_key);
+        if first != input_key {
+            self.malformed = true;
+        }
+        ToolSlot::ResponsesItem(index)
+    }
+
     /// `response.output_item.added`: open the call at `index`. A second open of
     /// the same index is an identity change, never a continuation.
-    fn open_responses_call(&mut self, index: usize, item: &Value, input: Option<&Value>) {
-        let slot = ToolSlot::ResponsesItem(index);
+    fn open_responses_call(&mut self, index: usize, item: &Value, input_key: &'static str) {
+        let slot = self.responses_slot(index, input_key);
         if self.positions.contains_key(&(0usize, slot)) {
             self.malformed = true;
             return;
@@ -5656,7 +5692,7 @@ impl StreamingToolCallAccumulator {
                 None
             }
         };
-        self.push_delta(0, slot, call_id, item.get("name"), input);
+        self.push_delta(0, slot, call_id, item.get("name"), item.get(input_key));
     }
 
     /// A complete restatement of the call at `index`. Matches what was
@@ -5665,10 +5701,11 @@ impl StreamingToolCallAccumulator {
     fn restate_responses_call(
         &mut self,
         index: usize,
+        input_key: &'static str,
         name: Option<&Value>,
         arguments: Option<&Value>,
     ) {
-        let key: (usize, ToolSlot) = (0, ToolSlot::ResponsesItem(index));
+        let key: (usize, ToolSlot) = (0, self.responses_slot(index, input_key));
         let existing_position = self.positions.get(&key).copied();
         let Some(position) = existing_position else {
             self.push_delta(0, key.1, None, name, arguments);
@@ -6665,7 +6702,7 @@ impl ToolCallStreamInspector {
             return self.release_or_cut_ambiguous_json(body);
         }
         let extracted = match serde_json::from_slice::<Value>(strip_json_bom(&body)) {
-            Ok(json) => match stream_frame_array(&json) {
+            Ok(json) => match document_stream_frames(&json) {
                 Some(frames) => extract_record_tool_calls(frames),
                 None => BufferedSseExtract::from_document(&json),
             },

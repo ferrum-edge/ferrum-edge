@@ -64,6 +64,9 @@ A `custom_tool_call` item calls a tool that the client runs, like a
   with its JSON escapes decoded, and one with duplicate member names is
   ungovernable, whatever the policy of the tool says.
 
+In a stream, the two kinds of calls have events of their own. Events of both kinds
+for one `output_index` make the call ungovernable.
+
 The calls that [Limitations](#limitations-mvp) lists for this API are not governed.
 
 ### Tools that Anthropic runs

@@ -11284,17 +11284,27 @@ async fn buffer_and_collect_uninspected_logs(
     on_error: &str,
     body: &[u8],
 ) -> (PluginResult, Vec<String>) {
+    let marker = ("ai_semantic_firewall.stream_buffer_requested", "true");
+    read_whole_and_collect_uninspected_logs("buffer", marker, on_error, body).await
+}
+
+/// Deliver `body` whole to an instance with this `streaming_response`. `marker` is
+/// what the instance left in the metadata when it saw the request.
+async fn read_whole_and_collect_uninspected_logs(
+    streaming_response: &str,
+    marker: (&str, &str),
+    on_error: &str,
+    body: &[u8],
+) -> (PluginResult, Vec<String>) {
     let server = MockServer::start().await;
     mount_orthogonal_embedding_mock(&server).await;
     let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
-    config["streaming_response"] = json!("buffer");
+    config["streaming_response"] = json!(streaming_response);
     config["on_error"] = json!(on_error);
     let plugin = plugin(&config);
     let mut ctx = create_test_context();
-    ctx.metadata.insert(
-        "ai_semantic_firewall.stream_buffer_requested".to_string(),
-        "true".to_string(),
-    );
+    ctx.metadata
+        .insert(marker.0.to_string(), marker.1.to_string());
     let mut headers =
         HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
     let (writer, guard) = super::plugin_utils::capture_debug_logs();
@@ -11354,6 +11364,41 @@ async fn a_buffered_stream_logs_events_with_unread_content() {
                 "{case} {logged:?}"
             );
         }
+    }
+}
+
+/// A stream can reach the plugin whole under another setting too, for example
+/// because another plugin buffers it. The line names the setting.
+#[tokio::test(flavor = "current_thread")]
+async fn the_line_for_unread_content_names_the_configured_policy() {
+    let body = [GARDEN_EVENT, UNMAPPED_EVENT].concat();
+    for (policy, marker) in [
+        (
+            "buffer",
+            ("ai_semantic_firewall.stream_buffer_requested", "true"),
+        ),
+        (
+            "inspect",
+            ("ai_semantic_firewall.stream_inspect_requested", "true"),
+        ),
+        (
+            "reject",
+            (
+                "ai_semantic_firewall.governed_ai_request",
+                "stream_undeclared",
+            ),
+        ),
+    ] {
+        let (result, logged) =
+            read_whole_and_collect_uninspected_logs(policy, marker, "reject", &body).await;
+        assert_continue(result);
+        let [line] = logged.as_slice() else {
+            panic!("{policy}: {logged:?}");
+        };
+        assert!(
+            line.contains(&format!("streaming_response=\"{policy}\"")),
+            "{policy}: {line}"
+        );
     }
 }
 
@@ -13751,7 +13796,8 @@ async fn a_source_that_is_cited_again_is_not_evaluated_again() {
 }
 
 /// An Anthropic answer repeats the passage it cites. Each passage and title is a
-/// text of its own, and one that several blocks cite is read once.
+/// text of its own, and one that several blocks cite is read once, whatever white
+/// space surrounds it.
 #[tokio::test]
 async fn the_citations_of_a_buffered_answer_are_separate_texts() {
     let (answer, title, first, second) = (
@@ -13767,7 +13813,7 @@ async fn the_citations_of_a_buffered_answer_are_separate_texts() {
     let block = |citations: Value| json!({"type": "text", "text": answer, "citations": citations});
     let body = json!({"type": "message", "role": "assistant", "content": [
         block(json!([citation(first), citation(second)])),
-        block(json!([citation(second)])),
+        block(json!([citation(second), citation(&format!(" {second}\n")), citation(" ")])),
         block(Value::Null)
     ]})
     .to_string();
