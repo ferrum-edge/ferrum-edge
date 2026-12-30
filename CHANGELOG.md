@@ -23,10 +23,12 @@ enforce. Read these points before you upgrade:
   ALLOW policies grant more requests than before.
 - **Upgrade control planes and data planes together.** The refusals protect you
   only when both run the same build.
-- `ai_semantic_firewall` inspects ordinary provider streams with its default
-  settings. The default of `streaming.max_window_bytes` had to change for this: with
-  the old one, one event of more than about 1300 bytes cut the stream or passed
-  uninspected.
+- **Two defaults change,** as exceptions to the support policy, because the old values
+  did not work in ordinary use. `streaming.max_window_bytes` of `ai_semantic_firewall`
+  is `65536` (was `4096`): one event of more than about 1300 bytes cut the stream or
+  passed uninspected. `observability.alerts.certExpiringSeconds` of the `ferrum-mesh`
+  chart is `1200` (was `604800`): with 1-hour SVIDs the alert fired all the time. If
+  your SVIDs live longer, set a higher value.
 - AI plugins read more of a request and an answer: tools that Anthropic runs, tool
   results, and `custom` tool calls.
 

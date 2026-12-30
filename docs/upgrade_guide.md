@@ -52,14 +52,21 @@ below refuse a setting that earlier releases ignored or could not enforce, so a
 configuration that loaded on 1.5.0 can be refused. Check for them before you
 upgrade: a refused mesh resource can close the workloads or hosts that it covers.
 
-There are no new `FERRUM_*` settings, and their defaults are unchanged. One plugin
-default changes:
-[`streaming.max_window_bytes` of `ai_semantic_firewall`](#ai_semantic_firewall-inspected-streams-have-a-larger-default-window-8470)
-is now `65536`. The old default could cut ordinary provider streams, or let them
-pass uninspected, so it did not do what the guide said. In the `ferrum-mesh`
-chart, the
-[threshold of the SVID expiry alert](#mesh-chart-the-svid-expiry-warning-fires-later)
-changes.
+There are no new `FERRUM_*` settings, and their defaults are unchanged. One of them
+covers more: `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` now also applies to HTTP/3
+listeners.
+
+**Two other defaults change.** The [support policy](support_policy.md#semantic-versioning)
+counts a changed default as a major change. These two are exceptions, because the
+old values did not work in ordinary use:
+
+- [`streaming.max_window_bytes` of `ai_semantic_firewall`](#ai_semantic_firewall-inspected-streams-have-a-larger-default-window-8470)
+  is `65536` (was `4096`). The old default could cut ordinary provider streams, or
+  let them pass uninspected.
+- [`observability.alerts.certExpiringSeconds` of the `ferrum-mesh` chart](#mesh-chart-the-svid-expiry-warning-fires-later)
+  is `1200` (was `604800`). With 1-hour SVIDs the old default fired all the time.
+
+Set the old value if you need it.
 
 - **Before you upgrade:** Go through the table below. For Kubernetes, run the
   commands in the linked sections against the cluster. Correct what they list
@@ -130,6 +137,8 @@ below; the other changes are described in the [changelog](../CHANGELOG.md#160---
 | [Relays between NodeWaypoints are judged as Layer-4 sessions](#relays-between-nodewaypoints-are-judged-as-layer-4-sessions) | you wrote an `asserts` entry for a peer NodeWaypoint | Review the policies with HTTP-only fields |
 | [The sidecar injector passes on its cluster domain](#the-sidecar-injector-passes-its-cluster-domain-to-sidecars-8412) | the DNS domain is not `cluster.local`, or the injector has the variable | Look at the injector's environment |
 | [The stale-config alert needs upgraded data planes](#mesh-chart-the-stale-config-alert-needs-upgraded-data-planes) | you use the alerts of the `ferrum-mesh` chart | The queries in the section |
+| [The SVID expiry warning fires later](#mesh-chart-the-svid-expiry-warning-fires-later) | you use the alerts of the `ferrum-mesh` chart, and your SVIDs live longer than one hour | Look for `certExpiringSeconds` in your chart values |
+| HTTP/3 listeners follow `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` (#8331). With the default `true`, the gateway's order in `FERRUM_TLS_CIPHER_SUITES` decides the TLS 1.3 suite. 1.5.0 used the client's order for HTTP/3 | you serve HTTP/3 and the order of the suites matters to you | Look at the order in `FERRUM_TLS_CIPHER_SUITES`. `false` uses the client's order on every listener |
 
 ### HTTPRoutes with a match that Ferrum cannot apply are refused (#8362)
 
