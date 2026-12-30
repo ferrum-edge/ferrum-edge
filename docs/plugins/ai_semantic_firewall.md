@@ -138,7 +138,7 @@ The `AiSemanticFirewallConfig` OpenAPI component encodes these admission rules â
 
 - Under `on_error: warn`/`allow`, and always in `mode: dry_run`: a window with an unreadable event, a window of unmapped events only, windows past `streaming.max_inspections`, and a window whose evaluation failed.
 - An expired hold, when it forwards.
-- Also under `on_error: reject`, as `unmapped_provider_stream`: an unmapped event beside readable text, and a Responses API event with a `delta` or finished output that no path reads, such as `response.shell_call_command.delta` or `.done`. So is a Chat Completions fragment whose tool input is not a string. The audio bytes of `response.audio.delta` hold no text and are not reported. `streaming_response: buffer` forwards and logs these events in the same way.
+- Also under `on_error: reject`, as `unmapped_provider_stream`: an unmapped event beside readable text, and a Responses API event with a `delta` or finished output that no path reads, such as `response.shell_call_command.delta` or `.done`. So is a Chat Completions fragment whose tool input is not a string but an object or array with text in it. The audio bytes of `response.audio.delta` hold no text and are not reported. `streaming_response: buffer` forwards and logs these events in the same way.
 
 Text that an `extraction` list leaves out is not inspected and not logged. Readable text beside an event that gets no verdict is still inspected, with one exception: under `on_error: reject`, an unreadable event decides for its whole window, which is cut, or forwarded under `dry_run`, without inspecting the rest.
 

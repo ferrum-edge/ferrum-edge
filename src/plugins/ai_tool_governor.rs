@@ -160,8 +160,8 @@ use super::utils::ai_request_schemas::{
     replaces_request_members, replayed_tool_lists, tool_lists,
 };
 use super::utils::ai_response_shapes::{
-    document_stream_frames, is_json_record_stream, is_json_records_media_type, looks_like_json,
-    parse_json_records, strip_json_bom,
+    is_json_record_stream, is_json_records_media_type, is_responses_event, looks_like_json,
+    parse_json_records, stream_frame_array, strip_json_bom,
 };
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
@@ -5534,8 +5534,10 @@ struct StreamingCall {
     /// duplicate index in a single frame — fail closed rather than merging
     /// distinct calls into one synthetic policy identity.
     ambiguous_identity: bool,
-    /// The opening block carried the whole argument document. A fragment before
-    /// or after it is no part of that document, so it makes the call unreadable.
+    /// The opening block carried the whole argument document, or an event of an
+    /// OpenAI Responses stream gave the finished one. A fragment before or after
+    /// the former, or after the latter, is no part of that document, so it makes
+    /// the call unreadable.
     whole_arguments: bool,
     /// The opening block carried an empty argument document. It is the document
     /// of the call when no fragment follows.
@@ -5697,7 +5699,8 @@ impl StreamingToolCallAccumulator {
 
     /// A complete restatement of the call at `index`. Matches what was
     /// accumulated exactly, or the batch is ungovernable. Creates the call when
-    /// no earlier event opened it.
+    /// no earlier event opened it. A client may act on it at once, so it takes no
+    /// more input.
     fn restate_responses_call(
         &mut self,
         index: usize,
@@ -5709,9 +5712,11 @@ impl StreamingToolCallAccumulator {
         let existing_position = self.positions.get(&key).copied();
         let Some(position) = existing_position else {
             self.push_delta(0, key.1, None, name, arguments);
+            self.entry(0, key.1).whole_arguments = true;
             return;
         };
-        let existing = &self.calls[position].1;
+        let existing = &mut self.calls[position].1;
+        existing.whole_arguments = true;
         let name_conflicts = name.is_some_and(|name| name.as_str() != Some(existing.name.as_str()));
         let arguments_conflict = arguments
             .is_some_and(|arguments| arguments.as_str() != Some(existing.arguments.as_str()));
@@ -7552,43 +7557,54 @@ fn responses_call_input_key(item: &Value) -> Option<&'static str> {
     }
 }
 
-/// OpenAI Responses frame: an output item event of a call
-/// ([`responses_call_input_key`]), an event with the input of one, or a
-/// lifecycle event whose embedded `response.output` holds a call item (or is not
-/// an array, which the accumulator flags as malformed).
+/// OpenAI Responses frame: one with a call or the input of one
+/// ([`responses_event_has_call`]), or a lifecycle event whose embedded
+/// `response.output` is not an array, which the accumulator flags as malformed.
 fn responses_frame_has_tool_calls(frame: &Value) -> bool {
-    let Some(kind) = frame.get("type").and_then(Value::as_str) else {
+    let output = frame
+        .get("response")
+        .and_then(|response| response.get("output"));
+    responses_event_has_call(frame)
+        || (is_responses_event(frame)
+            && output.is_some_and(|output| !output.is_null() && !output.is_array()))
+}
+
+/// Whether a JSON value is an event of an OpenAI Responses API stream that has a
+/// call ([`responses_call_input_key`]) as its item or in the output it embeds, or
+/// that has the input of one.
+fn responses_event_has_call(frame: &Value) -> bool {
+    if !is_responses_event(frame) {
         return false;
+    }
+    let item = match frame.get("type").and_then(Value::as_str) {
+        Some("response.output_item.added" | "response.output_item.done") => frame.get("item"),
+        Some(
+            "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done",
+        ) => return true,
+        _ => None,
     };
-    if !kind.starts_with("response.") {
-        return false;
-    }
-    match kind {
-        "response.output_item.added" | "response.output_item.done" => {
-            if frame
-                .get("item")
-                .and_then(responses_call_input_key)
-                .is_some()
-            {
-                return true;
-            }
-        }
-        "response.function_call_arguments.delta"
-        | "response.function_call_arguments.done"
-        | "response.custom_tool_call_input.delta"
-        | "response.custom_tool_call_input.done" => return true,
-        _ => {}
-    }
-    match frame
+    let output = frame
         .get("response")
         .and_then(|response| response.get("output"))
-    {
-        None | Some(Value::Null) => false,
-        Some(Value::Array(items)) => items
-            .iter()
-            .any(|item| responses_call_input_key(item).is_some()),
-        Some(_) => true,
+        .and_then(Value::as_array);
+    item.into_iter()
+        .chain(output.into_iter().flatten())
+        .any(|item| responses_call_input_key(item).is_some())
+}
+
+/// The frames of a JSON document that belongs to a provider stream: those of a
+/// [`stream_frame_array`], or the document itself when it is one event of a
+/// Responses API stream with a call. A stream of JSON records that holds a single
+/// record is such a document. Another API can name its documents like these
+/// events, so the name alone does not count.
+fn document_stream_frames(json: &Value) -> Option<&[Value]> {
+    if responses_event_has_call(json) {
+        return Some(std::slice::from_ref(json));
     }
+    stream_frame_array(json)
 }
 
 /// OpenAI-family frame: modern `choices[].delta.tool_calls`, or the legacy

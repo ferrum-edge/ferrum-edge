@@ -116,8 +116,8 @@ the client runs.
   act on any of them. Every restatement must equal the name and arguments the
   deltas built **exactly**; a different value, a second
   `response.output_item.added` for the same `output_index`, an argument delta for
-  a call no event opened, or an event without a usable `output_index` makes the
-  batch ungovernable (fail closed in enforce). A call that appears only in a
+  a call no event opened or after a restatement of it, or an event without a
+  usable `output_index` makes the batch ungovernable (fail closed in enforce). A call that appears only in a
   restatement (for example only in `response.completed`) is governed as a
   complete call. Approval correlation reads the model from the
   `response.model` that Responses lifecycle events embed and identifies the
@@ -200,8 +200,9 @@ stream it is:
   `alt=sse`.
 
 Either `response_tool_calls` or `streaming_response_tool_calls` governs both
-forms, whether or not the request asked for a stream; an ordinary single JSON
-document stays outside a streaming-only configuration. Every record or frame is
+forms, whether or not the request asked for a stream. A single JSON object that is
+not labelled as a record stream stays outside a streaming-only configuration,
+unless the request asked for a stream. Every record or frame is
 read in the shapes of both rows of the inspection table, and the calls of the
 whole stream are evaluated before any byte is delivered:
 

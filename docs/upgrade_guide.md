@@ -85,10 +85,14 @@ default) inspects the answers of such a route:
 - A call that the policy does not allow is refused. With `default_action: deny` (the default), that
   is every call of a custom tool without a key.
 - A call of a tool with a key now follows that key. Its limits and argument rules apply to the
-  `input`. With `action: require_approval` the answer waits for your approval webhook, which also gets
-  the `input` if `approval.include_arguments` is `true`.
+  `input`. With `action: require_approval` your approval webhook decides about it, as about a function
+  call, and also gets the `input` if `approval.include_arguments` is `true`.
 - An `input` that is a JSON document with the same member twice is refused, also with
   `action: allow`, like such arguments of a function.
+
+A streamed call that gets more input after an event gave its finished input is now refused too. This
+also applies to a `function_call`. That event ends the input, so streams that follow the API are not
+affected.
 
 | Setting under `inspect` | Default | What happens to an answer with a refused call |
 |---|---|---|
@@ -99,10 +103,16 @@ An instance with both set to `false` is not affected. `ferrum-edge validate` can
 
 **Operator action:** search your clients for tools with `"type": "custom"`, and add a key for each
 under its `name`. The key `custom` is not enough. Do not use `required_args` or `json_schema` for a
-tool whose input is not JSON: they refuse it. To see the names first, run the instance with
-`mode: dry_run`, one of the two settings on, and `observability.emit_metadata` on (the default): the
-transaction log then has them in `ai_tool_governor.tool_names`. The instance refuses nothing in this
-mode, so do this in a test environment.
+tool whose input is not JSON: they refuse it.
+
+To see the names first, run the instance with `mode: dry_run` in a test environment, as it refuses
+nothing in this mode. Keep `inspect.response_tool_calls` and `observability.emit_metadata` on (the
+defaults). The transaction log then has the names in `ai_tool_governor.tool_names`, with two
+exceptions:
+
+- The list is bounded. If the log has `ai_tool_governor.observations_omitted`, names can be missing.
+- An answer with a JSON `input` that has the same member twice is logged without names, with
+  `ai_tool_governor.uninspectable_reason` set to `ambiguous_json`.
 
 ## Upgrading to 1.6.0
 

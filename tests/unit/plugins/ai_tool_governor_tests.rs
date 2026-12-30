@@ -16404,6 +16404,94 @@ mod launch_review {
         assert_stream_is_released(&config, &deltas_only(&["rm ", "-r /"])).await;
     }
 
+    /// An event with the finished input of a call ends it. A client may use that
+    /// input at once, so more of it afterwards leaves the call unreadable.
+    #[tokio::test]
+    async fn a_finished_responses_call_takes_no_more_input() {
+        let config = deny_by_default_streaming();
+        for (item_type, input_key, input_event) in [
+            (
+                "custom_tool_call",
+                "input",
+                "response.custom_tool_call_input",
+            ),
+            (
+                "function_call",
+                "arguments",
+                "response.function_call_arguments",
+            ),
+        ] {
+            let item = |input: &str| {
+                let mut item =
+                    json!({"type":item_type,"id":"i_1","call_id":"call_1","name":"safe"});
+                item[input_key] = json!(input);
+                item
+            };
+            let added =
+                json!({"type":"response.output_item.added","output_index":0,"item":item("")});
+            let delta = |text: &str| {
+                json!({"type":format!("{input_event}.delta"),"item_id":"i_1","output_index":0,
+                    "delta":text})
+            };
+            let done = |input: &str| {
+                let mut event = json!({"type":format!("{input_event}.done"),"item_id":"i_1",
+                    "output_index":0});
+                event[input_key] = json!(input);
+                event
+            };
+            let item_done = |input: &str| json!({"type":"response.output_item.done","output_index":0,"item":item(input)});
+            let completed = |input: &str| {
+                json!({"type":"response.completed","response":{"id":"resp_1","status":"completed",
+                    "output":[item(input)]}})
+            };
+
+            let ordinary = [
+                added.clone(),
+                delta("ab"),
+                delta("cd"),
+                done("abcd"),
+                item_done("abcd"),
+                completed("abcd"),
+            ];
+            assert_stream_is_released(&config, &responses_events(&ordinary)).await;
+
+            for continued in [
+                vec![added.clone(), delta("ab"), done("ab"), delta("cd")],
+                vec![added.clone(), delta("ab"), item_done("ab"), delta("cd")],
+                // No event opened the call before the one that finishes it.
+                vec![item_done("ab"), delta("cd")],
+            ] {
+                let mut events = continued;
+                events.extend([item_done("abcd"), completed("abcd")]);
+                assert_stream_is_refused(&config, &responses_events(&events), "safe", 502).await;
+            }
+        }
+    }
+
+    /// Another API can name its document like an event of the Responses API. Only a
+    /// call makes such a document one.
+    #[tokio::test]
+    async fn a_document_named_like_a_responses_event_is_left_alone() {
+        let config = json!({"default_action": "deny", "tools": {}});
+        for document in [
+            json!({"type":"response.saved","response":{"output":"report.pdf"}}),
+            json!({"type":"response.saved","response":{"output":{"file":"report.pdf"}}}),
+            json!({"type":"response.saved","item":{"type":"file","name":"report.pdf"}}),
+            json!({"type":"response.completed","response":{"id":"resp_1","output":[
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}
+            ]}}),
+        ] {
+            for content_type in ["application/x-ndjson", "application/json"] {
+                let body = document.to_string();
+                let (result, _) = govern_buffered_as(&config, content_type, &body).await;
+                assert!(
+                    matches!(result, PluginResult::Continue),
+                    "{content_type} {body}: {result:?}"
+                );
+            }
+        }
+    }
+
     /// A `function_call` and a `custom_tool_call` have events of their own. A client
     /// reads one item from the events of its kind only, so an event of the other
     /// kind for the same `output_index` leaves the call unreadable.
