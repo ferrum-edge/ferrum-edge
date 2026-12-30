@@ -8275,9 +8275,14 @@ fn claimed_stream_frame_nodes(frame: &Value) -> HashSet<usize> {
         }
         // OpenAI Responses events.
         Some(kind) if kind.starts_with("response.") => {
+            // No other event has an `item`, so nothing reads it there.
+            let has_item = matches!(
+                kind,
+                "response.output_item.added" | "response.output_item.done"
+            );
             if let Some(item) = frame
                 .get("item")
-                .filter(|item| responses_call_input_key(item).is_some())
+                .filter(|item| has_item && responses_call_input_key(item).is_some())
             {
                 claimed.insert(node_addr(item));
             }

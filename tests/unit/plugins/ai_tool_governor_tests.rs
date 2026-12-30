@@ -16468,6 +16468,27 @@ mod launch_review {
         }
     }
 
+    /// Only the two `response.output_item` events have an `item`. A call in the
+    /// `item` of another event is not read, so it does not pass beside one that is.
+    #[tokio::test]
+    async fn a_responses_call_in_an_event_without_items_is_unreadable() {
+        let config = deny_by_default_streaming();
+        let function_item = json!({"type":"function_call","id":"fc_2","call_id":"call_2",
+            "name":"danger","arguments":"{}"});
+        for item in [custom_call_item("danger", "ls"), function_item] {
+            let events = custom_call_events("safe", &["ls"], "ls");
+            assert_stream_is_released(&config, &responses_events(&events)).await;
+            for (position, event) in events.iter().enumerate() {
+                if event.get("item").is_some() {
+                    continue;
+                }
+                let mut events = events.clone();
+                events[position]["item"] = item.clone();
+                assert_stream_is_refused(&config, &responses_events(&events), "danger", 502).await;
+            }
+        }
+    }
+
     /// Another API can name its document like an event of the Responses API. Only a
     /// call makes such a document one.
     #[tokio::test]
