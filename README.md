@@ -610,13 +610,15 @@ Verify signed Contracts tags as described in the Contracts
 [release signing](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/release-signing.md)
 guide.
 
-**v1.6.0** is the current release of Ferrum Edge, a minor release on the 1.x
+**v1.7.0** is the current release of Ferrum Edge, a minor release on the 1.x
 line: the [support policy](docs/support_policy.md) applies from 1.0.0 onward,
-and the core database schema stays frozen with forward-only migrations. 1.6.0
-adds none, but it refuses settings that 1.5.0 accepted without enforcing them, so
-check your configuration before you upgrade. From 1.4.0 or earlier, back up the
-database first: 1.5.0 added the first migration. Once published, consumers pair
-Edge `v1.6.0` with `contracts-edge-1.6.0`. See the upgrade guide for
+and the core database schema stays frozen with forward-only migrations. 1.7.0
+adds none. Its AI plugins check more of a request and an answer, so review their
+rules before you upgrade. From 1.5.0 or earlier, check your configuration too:
+since 1.6.0, settings are refused that 1.5.0 accepted without enforcing them. From
+1.4.0 or earlier, back up the database first: 1.5.0 added the first migration. Once
+published, consumers pair Edge `v1.7.0` with `contracts-edge-1.7.0`. See the upgrade
+guide for [1.7.0](docs/upgrade_guide.md#upgrading-to-170),
 [1.6.0](docs/upgrade_guide.md#upgrading-to-160),
 [1.5.0](docs/upgrade_guide.md#upgrading-to-150),
 [1.4.0](docs/upgrade_guide.md#upgrading-to-140),

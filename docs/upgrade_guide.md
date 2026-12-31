@@ -38,9 +38,64 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
-## Unreleased changes
+## Upgrading to 1.7.0
 
-These changes are on `main` and move into the section of the next minor release.
+1.7.0 is a minor release on the 1.x line. The frozen `V001` core database schema
+is unchanged and 1.7.0 adds no forward migrations, so a 1.6.0 database is used as
+is. ConfigSync revision `12` is unchanged; the build identity is now
+`1.7.0+configsync.r12`. The matching `contracts-edge-1.7.0` release is cut from
+the verified `v1.7.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.7.0.
+
+**1.7.0 changes only AI plugins.** They read more of a request and an answer, so
+your rules can match text that 1.6.0 let through without a check. If you use none
+of `ai_response_guard`, `ai_semantic_firewall`, `ai_prompt_shield`,
+`ai_request_guard`, `ai_semantic_cache` and `ai_tool_governor`, no change below
+needs an action.
+
+There are no new `FERRUM_*` settings, and their defaults are unchanged. The default
+list `extraction.response_json_paths` of `ai_semantic_firewall` has one path more,
+`$.candidates[*].groundingMetadata`.
+
+- **Before you upgrade:** Go through the table below. `ferrum-edge validate` cannot
+  see these changes, because they concern the text of requests and answers. Try your
+  rules in a test environment as the linked sections describe, and check that the
+  embedding provider of `ai_semantic_firewall` may receive the additional text.
+- **Upgrading from 1.6.0:** In-place binary/image replacement on the same database.
+  Rebuild and test custom plugins against 1.7.0. Upgrade every CP first, then every
+  DP immediately afterwards, in one maintenance window
+  ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build identity
+  match (`1.7.0+configsync.r12`): an upgraded CP refuses a 1.6.0 DP, which keeps
+  serving its last applied configuration while it has no authoritative CP (bounded by
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order: `MeshSubscribe`
+  refuses a peer on another major.minor version, so a 1.6.0 mesh data plane does not
+  accept a 1.7.0 control plane's slices (it keeps serving its last accepted slice)
+  until it is upgraded too. Recreate the pods with injected sidecars.
+- **Upgrading from 1.5.0 or earlier:** 1.6.0 refuses more settings than 1.5.0. Read
+  [Upgrading to 1.6.0](#upgrading-to-160) first, also for the notes that it names for
+  older releases, and follow its steps with the 1.7.0 artifacts. From 1.4.0 or
+  earlier, back up the database: the first 1.7.0 gateway also applies the migration
+  of 1.5.0.
+- **Rolling back to 1.6.0:** The database needs no change. Roll back every CP and DP
+  together. 1.6.0 refuses the path `$.candidates[*].groundingMetadata`: if you added it
+  to a list of `extraction.response_json_paths`, remove it before you roll back.
+
+### At a glance: 1.7.0
+
+Each row names one change that can need an action. The rows have a section below; the
+other changes are described in the [changelog](../CHANGELOG.md#170---2026-12-31).
+
+| Change | You are affected if |
+|---|---|
+| [AI plugins read citations and the tool parts of Gemini](#ai-plugins-read-citations-and-the-tool-parts-of-gemini) **Breaking.** | a rule matches text that an Anthropic answer cites, or that a tool of Google was given or returned |
+| [AI plugins read the sources of Bedrock and Gemini answers](#ai-plugins-read-the-sources-of-bedrock-and-gemini-answers) **Breaking.** | your routes use citations of Bedrock, or Gemini with search or other sources |
+| [AI plugins read what an earlier answer cites](#ai-plugins-read-what-an-earlier-answer-cites) **Breaking.** | clients send earlier answers with citations or Gemini tool results back in a conversation |
+| [`ai_tool_governor` governs custom tool calls of the Responses API](#ai_tool_governor-governs-custom-tool-calls-of-the-responses-api) **Breaking.** | clients define tools with `"type": "custom"` |
+| [`ai_tool_governor` refuses input after the end of a streamed call](#ai_tool_governor-refuses-input-after-the-end-of-a-streamed-call) **Breaking.** | a proxy or a compatible server of yours sends events in another order than the API |
 
 ### AI plugins read citations and the tool parts of Gemini
 
