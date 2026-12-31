@@ -558,7 +558,7 @@ docker run -d --name ferrum-edge \
   -e FERRUM_DB_TLS_CLIENT_KEY_PATH=/certs/client.key \
   -e FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret" \
   -v /path/to/certs:/certs:ro \
-  docker.io/ferrumedge/ferrum-edge:1.6.0
+  docker.io/ferrumedge/ferrum-edge:1.7.0
 ```
 
 The example publishes only the proxy port. The Admin API binds to loopback
