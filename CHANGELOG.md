@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Inbound PROXY protocol: headers that the specification forbids are now refused, and the connection is closed as for any
+  other malformed header. For v1 this is a `TCP4` / `TCP6` line with more than one space, a tab or a single CR or LF
+  between or after its fields, with data after the destination port, or with a `+` before a port. For v2 it is a `PROXY`
+  header with a reserved transport (`0x3` to `0xF`), which was accepted with the load balancer's address as the client
+  address. This applies to stream proxies with `stream_proxy_protocol: true` and to
+  `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP` / `_HTTPS`. Headers from HAProxy and nginx are not affected. If you build the
+  header yourself, compare it with [the accepted form](docs/tcp_udp_proxy.md#fail-closed-behavior). `UNKNOWN` lines, v2
+  `LOCAL` headers and datagram envelopes are handled as before.
+- SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
+  malformed. It could select a passthrough backend, by its server name or as the default route.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:

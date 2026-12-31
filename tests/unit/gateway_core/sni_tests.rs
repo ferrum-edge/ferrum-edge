@@ -963,6 +963,63 @@ fn test_extract_sni_dtls_rejects_empty_or_odd_cipher_suites_and_empty_compressio
     }
 }
 
+/// `SessionID<0..32>` (RFC 5246 §7.4.1.2, inherited by DTLS). A longer one is
+/// not a ClientHello any DTLS stack accepts, so it must not pick a backend.
+#[test]
+fn test_extract_sni_dtls_enforces_the_session_id_maximum() {
+    let hello_with_session_id = |len: u8, extensions: &[u8]| {
+        let mut record = build_dtls_client_hello_from_parts(&[0x00, 0x2f], &[0x00], extensions);
+        // Record header (13), handshake header (12), version and random (34).
+        let session_id_at = 13 + 12 + 34;
+        assert_eq!(record[session_id_at], 0);
+        record.splice(
+            session_id_at..=session_id_at,
+            std::iter::once(len).chain(vec![0xab; usize::from(len)]),
+        );
+        let handshake_len = record.len() - 13;
+        let body_len = ((handshake_len - 12) as u32).to_be_bytes();
+        record[11..13].copy_from_slice(&(handshake_len as u16).to_be_bytes());
+        record[14..17].copy_from_slice(&body_len[1..]);
+        record[22..25].copy_from_slice(&body_len[1..]);
+        record
+    };
+    let sni = dtls_server_name_extension(&[(0x00, b"tenant.example.com")]);
+    let named = DtlsSniResult::Hostname("tenant.example.com".to_string());
+    for (len, with_name, without_name) in [
+        (0u8, named.clone(), DtlsSniResult::NoSni),
+        (32, named, DtlsSniResult::NoSni),
+        (33, DtlsSniResult::Malformed, DtlsSniResult::Malformed),
+        (255, DtlsSniResult::Malformed, DtlsSniResult::Malformed),
+    ] {
+        assert_eq!(
+            extract_sni_from_dtls_client_hello(&hello_with_session_id(len, &sni)),
+            with_name,
+            "{len}-byte session id with a server_name"
+        );
+        assert_eq!(
+            extract_sni_from_dtls_client_hello(&hello_with_session_id(len, &[])),
+            without_name,
+            "{len}-byte session id without a server_name"
+        );
+    }
+
+    // A first fragment that ends right after the length byte.
+    for (len, expected) in [
+        (32u8, DtlsSniResult::InvalidFragment),
+        (33, DtlsSniResult::Malformed),
+    ] {
+        let mut fragment = hello_with_session_id(len, &sni);
+        fragment.truncate(13 + 12 + 35);
+        fragment[11..13].copy_from_slice(&47u16.to_be_bytes());
+        fragment[22..25].copy_from_slice(&[0, 0, 35]);
+        assert_eq!(
+            extract_sni_from_dtls_client_hello(&fragment),
+            expected,
+            "first fragment declaring a {len}-byte session id"
+        );
+    }
+}
+
 #[test]
 fn test_extract_sni_dtls_wrong_handshake_type() {
     // Other handshake messages are not eligible to create a catch-all session.
@@ -1806,6 +1863,41 @@ fn classify_rejects_malformed_data_after_an_early_valid_sni() {
         ClientHelloSni::Indeterminate(SniPeekFailure::Malformed),
         "a valid early SNI must not hide malformed trailing extension data"
     );
+}
+
+/// `SessionID<0..32>` (RFC 5246 §7.4.1.2, RFC 8446 §4.1.2): a longer one makes
+/// the whole hello malformed, with or without a readable name.
+#[test]
+fn classify_enforces_the_session_id_maximum() {
+    let hello_with_session_id = |len: u8, extensions: &[u8]| {
+        let mut record = build_client_hello_with_extension_block(extensions);
+        // Record header (5), handshake header (4), version and random (34).
+        let session_id_at = 5 + 4 + 34;
+        assert_eq!(record[session_id_at], 0);
+        record.splice(
+            session_id_at..=session_id_at,
+            std::iter::once(len).chain(vec![0xab; usize::from(len)]),
+        );
+        let handshake_len = record.len() - 5;
+        record[3..5].copy_from_slice(&(handshake_len as u16).to_be_bytes());
+        record[6..9].copy_from_slice(&((handshake_len - 4) as u32).to_be_bytes()[1..]);
+        record
+    };
+    let sni = sni_extension_block("tenant.example.com");
+    assert_eq!(
+        classify_client_hello(&hello_with_session_id(32, &sni)),
+        ClientHelloSni::Sni("tenant.example.com".to_string())
+    );
+    assert_eq!(
+        classify_client_hello(&hello_with_session_id(32, &non_sni_extension_block())),
+        ClientHelloSni::NoSni
+    );
+    for extensions in [sni, non_sni_extension_block()] {
+        assert_eq!(
+            classify_client_hello(&hello_with_session_id(33, &extensions)),
+            ClientHelloSni::Indeterminate(SniPeekFailure::Malformed)
+        );
+    }
 }
 
 #[test]
