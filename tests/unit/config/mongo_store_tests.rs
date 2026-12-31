@@ -3291,3 +3291,30 @@ fn pollers_do_not_warn_on_the_standalone_full_reload_path() {
         "the multi-namespace loader must escalate the standalone refusal:\n{escalation}"
     );
 }
+
+/// Compaction runs only when a writer asks for it. Every transaction that can
+/// append change records must ask after its commit, or a deployment that uses
+/// only that endpoint lets the change log of its namespace grow without limit.
+#[test]
+fn every_change_recording_transaction_compacts_after_its_commit() {
+    // These transactions append no change record.
+    const NO_CHANGE_RECORDS: [&str; 3] = [
+        "create_namespace",
+        "batch_insert_api_specs",
+        "apply_api_spec_ownership_from_resources",
+    ];
+    let mut without_compaction: Vec<&str> = Vec::new();
+    let mut transactions = 0;
+    for method in MONGO_STORE_SOURCE.split("\n        async fn ").skip(1) {
+        let body = method.split("\n        fn ").next().unwrap_or(method);
+        let Some(commit) = body.rfind(".and_run(") else {
+            continue;
+        };
+        transactions += 1;
+        if !body[commit..].contains("compact_config_changes_best_effort(") {
+            without_compaction.push(body.split('(').next().unwrap_or(body));
+        }
+    }
+    assert!(transactions > 20, "found only {transactions} transactions");
+    assert_eq!(without_compaction, NO_CHANGE_RECORDS);
+}

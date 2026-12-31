@@ -8375,6 +8375,10 @@ mod inner {
                         }
                         anyhow::Error::new(error)
                     })?;
+                // Only after the confirmed commit, and never as an error: the
+                // deployment is durable whatever the cleanup does.
+                self.compact_config_changes_best_effort(precondition.namespace)
+                    .await;
                 Ok::<_, anyhow::Error>(())
             })
             .await?;

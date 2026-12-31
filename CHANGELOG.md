@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **MongoDB trims the change log after fenced deployment changes.** Replacing an API spec or removing a proxy with a token
+  from `GET /deployment-snapshot` added change records but never started the cleanup that every other write starts. In a
+  namespace that is changed only this way, the change log grew without limit. Other databases are not affected.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:
