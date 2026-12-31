@@ -4546,3 +4546,39 @@ fn configuration_publication_is_fenced_against_cache_rebuilds() {
         }
     }
 }
+
+/// A render miss walks every series under a lock, so `/metrics` must do it on
+/// the blocking pool and not on an async worker shared with the data plane.
+#[test]
+fn metrics_document_is_rendered_on_the_blocking_pool() {
+    let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&started);
+    // A current-thread runtime starts no thread other than a blocking one.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .on_thread_start(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .build()
+        .expect("runtime");
+    let registry = Arc::new(MetricsRegistry::new());
+    registry.record(&make_summary("off-worker", "GET", 200, 15.0, 10.0));
+
+    let document = runtime
+        .block_on(ferrum_edge::_test_support::render_metrics_off_worker_for_test(registry))
+        .expect("render task");
+
+    assert!(document.contains("proxy_id=\"off-worker\""), "{document}");
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+}
+
+/// The handler reaches the registry render only through the off-worker helper.
+#[test]
+fn metrics_handler_never_renders_inline() {
+    const SRC: &str = include_str!("../../../src/admin/mod.rs");
+    let helper = SRC
+        .find("fn render_metrics_document(")
+        .expect("render helper");
+    assert_eq!(SRC.matches("registry.render()").count(), 1);
+    assert!(SRC[helper..].contains("registry.render()"));
+    assert_eq!(SRC.matches("render_metrics_document(").count(), 2);
+}

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Prometheus scrape no longer holds up traffic while it is written.** `GET /metrics` built its answer on a thread
+  that also serves requests, so a gateway with many metric series could delay them during a scrape, and scrapes at the
+  same time blocked more of these threads. It now builds the answer on a separate thread, as `GET /charges` does. If
+  that fails, the answer is `500` with `{"error":"metrics render failed"}`. The metrics do not change.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:
