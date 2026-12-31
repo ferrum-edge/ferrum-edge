@@ -169,6 +169,17 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use self::utils::runtime_bool_gate::GatePolicyStamp;
+use crate::config::types::{
+    BackendScheme, BackendTlsConfig, Consumer, DispatchKind, HttpFlavor, HttpWireTransport, Proxy,
+    ResolvedPortOverride, RetryConfig, Upstream, UpstreamTarget,
+};
+use crate::consumer_index::ConsumerIndex;
+use crate::modes::mesh::MeshTrafficDirection;
+use crate::proxy::grpc_proxy::{
+    GATEWAY_DEADLINE_EXCEEDED_MESSAGE, GATEWAY_DEADLINE_EXCEEDED_STATUS_HEADER,
+};
+
 /// Metadata key that holds the buffered request body for plugins that read it
 /// as text.
 pub(crate) const REQUEST_BODY_METADATA_KEY: &str = "request_body";
@@ -188,17 +199,6 @@ pub(crate) fn clone_metadata_without_request_body(metadata: &MetadataMap) -> Met
     );
     cloned
 }
-
-use self::utils::runtime_bool_gate::GatePolicyStamp;
-use crate::config::types::{
-    BackendScheme, BackendTlsConfig, Consumer, DispatchKind, HttpFlavor, HttpWireTransport, Proxy,
-    ResolvedPortOverride, RetryConfig, Upstream, UpstreamTarget,
-};
-use crate::consumer_index::ConsumerIndex;
-use crate::modes::mesh::MeshTrafficDirection;
-use crate::proxy::grpc_proxy::{
-    GATEWAY_DEADLINE_EXCEEDED_MESSAGE, GATEWAY_DEADLINE_EXCEEDED_STATUS_HEADER,
-};
 
 /// Internal provenance marker set after a request-phase plugin has issued an
 /// external operation whose result must not be replayed from an ambiguous
