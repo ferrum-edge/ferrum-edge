@@ -1142,11 +1142,20 @@ async fn search_suggestions_that_match_are_emptied() {
         }
     }
 
-    // The events of a stream are put together for `scan_fields: all` too.
-    let [_, (content_type, body), _] = answers("<b>A &amp; B</b>");
-    let [_, (_, emptied), _] = answers("");
-    let config = redact("all", "A & B", default);
-    assert_eq!(deliver(config, content_type, &body).await, Ok(emptied));
+    // The frames of a stream are put together for `scan_fields: all` too. A
+    // document is not: it is read as HTML, so it does not match.
+    let shown = "<b>A &amp; B</b>";
+    let [document, events, frames] = answers(shown);
+    let [_, emptied_events, emptied_frames] = answers("");
+    for ((content_type, body), (_, expected)) in [
+        (&document, &document),
+        (&events, &emptied_events),
+        (&frames, &emptied_frames),
+    ] {
+        let config = redact("all", "A & B", default);
+        let delivered = deliver(config, content_type, body).await;
+        assert_eq!(delivered.as_ref(), Ok(expected), "{content_type}");
+    }
 }
 
 #[tokio::test]

@@ -7213,10 +7213,13 @@ impl StreamInspector {
                 },
                 None => evaluation.await,
             };
+            // A lexical match can stand beside the error, which then is not handled.
+            if outcome.provider_error.is_some() {
+                unverified.store(true, Ordering::Relaxed);
+            }
             let provider_error = engine
                 .should_handle_provider_error(&outcome.decision, outcome.provider_error.as_deref());
             if provider_error {
-                unverified.store(true, Ordering::Relaxed);
                 if let Some(error) = outcome.provider_error.as_deref() {
                     tracing::dispatcher::with_default(&dispatch, || {
                         engine.log_stream_provider_error_once(error, &provider_error_logged);
@@ -9565,7 +9568,7 @@ fn extract_prompt_side_texts(
         PromptSideText::Template => (SegmentKind::SystemPrompt, Some("system")),
     };
     visit_prompt_side_texts(json, &mut |kind, path, text| {
-        if kind == wanted {
+        if kind == wanted && !has_too_many_segments(direction, segments) {
             push_segment(
                 direction,
                 segment_kind,
@@ -9702,6 +9705,9 @@ fn extract_context_block(
     segments: &mut Vec<TextSegment>,
 ) -> bool {
     visit_context_block(block, &mut |kind, path, value| {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         push_segment(
             direction,
             context_segment_kind(kind),
@@ -10072,18 +10078,22 @@ fn push_structured_segment(
 /// different ones is not inspected, so once that is certain no more are held:
 /// `segments` then stays longer than [`MAX_COLLECTED_REQUEST_SEGMENTS`].
 fn add_segment(segment: TextSegment, segments: &mut Vec<TextSegment>) {
-    if segment.direction == Direction::Request {
-        if segments.len() > MAX_COLLECTED_REQUEST_SEGMENTS {
-            return;
-        }
-        if segments.len() == MAX_COLLECTED_REQUEST_SEGMENTS {
-            let is_first = first_occurrences(segments);
-            if is_first.iter().filter(|is_first| **is_first).count() <= MAX_INSPECTED_SEGMENTS {
-                *segments = keep_segments(std::mem::take(segments), is_first);
-            }
+    if has_too_many_segments(segment.direction, segments) {
+        return;
+    }
+    if segment.direction == Direction::Request && segments.len() == MAX_COLLECTED_REQUEST_SEGMENTS {
+        let is_first = first_occurrences(segments);
+        if is_first.iter().filter(|is_first| **is_first).count() <= MAX_INSPECTED_SEGMENTS {
+            *segments = keep_segments(std::mem::take(segments), is_first);
         }
     }
     segments.push(segment);
+}
+
+/// Whether a request is certain to be refused for its number of texts, so that
+/// nothing needs to be built for another one (see [`add_segment`]).
+fn has_too_many_segments(direction: Direction, segments: &[TextSegment]) -> bool {
+    direction == Direction::Request && segments.len() > MAX_COLLECTED_REQUEST_SEGMENTS
 }
 
 /// Drop repeated `(direction, kind, json_path, text)` segments, keeping the

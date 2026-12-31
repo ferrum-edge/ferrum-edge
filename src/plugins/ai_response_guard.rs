@@ -1643,7 +1643,7 @@ impl AiResponseGuard {
         }
         let mut redacted = original.clone();
         let budget = RedactionBudget::for_response(body_len, ceiling);
-        self.redact_all_strings_with_argument_shield(&mut redacted, &budget);
+        self.redact_all_document_strings(&mut redacted, &budget);
         if budget.is_exhausted() {
             return true;
         }
@@ -2113,6 +2113,17 @@ impl AiResponseGuard {
         }
         rewritten.shrink_to_fit();
         *value = Value::String(rewritten);
+    }
+
+    /// `ScanMode::All` redaction of a JSON body. The frames of a stream are read as
+    /// a client shows them, like the events of [`Self::redact_sse_event`].
+    fn redact_all_document_strings(&self, json: &mut Value, budget: &RedactionBudget) {
+        if stream_frame_array(json).is_some() {
+            for frame in json.as_array_mut().into_iter().flatten() {
+                self.redact_shown_markup(frame);
+            }
+        }
+        self.redact_all_strings_with_argument_shield(json, budget);
     }
 
     /// `ScanMode::All` raw string redaction with tool/function argument
@@ -5821,7 +5832,7 @@ impl AiResponseGuard {
             if self.redact_leaves_residual(&json, body.len(), ceiling) {
                 return None;
             }
-            self.redact_all_strings_with_argument_shield(&mut json, &budget);
+            self.redact_all_document_strings(&mut json, &budget);
         } else {
             let texts = self.extract_completion_texts(&json);
             *detected = self.detect_matches(&texts);
