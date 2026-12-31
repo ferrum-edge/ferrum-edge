@@ -4143,6 +4143,97 @@ async fn sqlite_uniqueness_store() -> (DatabaseStore, tempfile::TempDir) {
     (store, temp_dir)
 }
 
+/// A bulk proxy insert reads each route bucket once and checks the rest in
+/// memory. For every pair of host lists it must decide what `hosts_overlap`,
+/// and so the point check of a single write, decides: whether the first proxy
+/// is already stored or arrives in the same batch.
+#[tokio::test]
+async fn bulk_proxy_insert_finds_the_route_conflicts_the_point_check_finds() {
+    let (store, _tmp) = sqlite_uniqueness_store().await;
+    let mode = ferrum_edge::config::db_backend::BatchConfigWriteMode::Admission;
+    let host_lists: [&[&str]; 8] = [
+        &[],
+        &["a.example.com"],
+        &["b.example.com", "a.example.com"],
+        &["example.com"],
+        &["*.example.com"],
+        &["*.a.example.com"],
+        &["x.a.example.com", "other.test"],
+        &["other.test", "*.other.test"],
+    ];
+    let conflict = ferrum_edge::config::db_backend::PROXY_ROUTE_CONFLICT_ERROR;
+
+    for (row, first) in host_lists.iter().enumerate() {
+        for (column, second) in host_lists.iter().enumerate() {
+            let case = format!("{first:?} then {second:?}");
+            let namespace = format!("ns-{row}-{column}");
+            let proxy = |id: &str, namespace: &str, hosts: &[&str]| {
+                http_route_proxy(id, namespace, Some("/"), hosts)
+            };
+            let expected = !ferrum_edge::config::types::hosts_overlap(
+                &proxy("first", &namespace, first).hosts,
+                &proxy("second", &namespace, second).hosts,
+            );
+
+            let batch = [
+                proxy("first", &namespace, first),
+                proxy("second", &namespace, second),
+            ];
+            let written = store
+                .batch_create_proxies_without_plugins(&batch, &mode)
+                .await;
+            assert_eq!(written.is_ok(), expected, "same batch: {case}");
+            if let Err(error) = written {
+                assert!(format!("{error:#}").contains(conflict), "{case}: {error:#}");
+                store
+                    .batch_create_proxies_without_plugins(&batch[..1], &mode)
+                    .await
+                    .unwrap_or_else(|error| panic!("rolled back: {case}: {error:#}"));
+                let unique = store
+                    .check_listen_path_unique(&namespace, None, Some("/"), &batch[1].hosts, None)
+                    .await
+                    .unwrap();
+                assert!(!unique, "point check: {case}");
+                let error = store
+                    .batch_create_proxies_without_plugins(&batch[1..], &mode)
+                    .await
+                    .expect_err("conflict with a stored proxy");
+                assert!(format!("{error:#}").contains(conflict), "{case}: {error:#}");
+            }
+        }
+    }
+
+    // The path and the port are part of the bucket, and a stream proxy is in none.
+    let mut other_port = http_route_proxy("other-port", "buckets", Some("/"), &[]);
+    other_port.listen_port = Some(18_081);
+    let mut stream = http_route_proxy("stream", "buckets", None, &[]);
+    stream.backend_scheme = Some(ferrum_edge::config::types::BackendScheme::Tcp);
+    stream.listen_port = Some(18_082);
+    let batch = [
+        http_route_proxy("root", "buckets", Some("/"), &[]),
+        http_route_proxy("path", "buckets", Some("/api"), &[]),
+        http_route_proxy("upper", "buckets", Some("/API"), &[]),
+        http_route_proxy("host-only", "buckets", None, &["a.example.com"]),
+        other_port,
+        stream,
+    ];
+    assert_eq!(
+        store
+            .batch_create_proxies_without_plugins(&batch, &mode)
+            .await
+            .expect("distinct buckets"),
+        batch.len()
+    );
+    let error = store
+        .batch_create_proxies_without_plugins(
+            &[http_route_proxy("nothing", "empty", None, &[])],
+            &mode,
+        )
+        .await
+        .expect_err("neither a path nor a host");
+    assert!(format!("{error:#}").contains(conflict), "{error:#}");
+}
+
 #[tokio::test]
 async fn check_listen_path_unique_rejects_catch_all_and_isolates_namespaces() {
     let (store, _tmp) = sqlite_uniqueness_store().await;

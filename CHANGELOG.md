@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Importing many proxies on one path is faster on a SQL database.** `POST /batch` and a restore checked each new
+  proxy for a route conflict by reading all stored proxies with the same port and path again, so 1,000 proxies on `/`
+  with different hosts read about 500,000 rows. Each path is now read once for every 1,000 proxies. The rules for a
+  conflict and the error do not change.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:

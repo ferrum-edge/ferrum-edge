@@ -512,6 +512,56 @@ fn demote_row_decode_rejection(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+/// The hosts already routed in one `(namespace, listen_port, listen_path)`
+/// bucket, for a bulk insert that checks many proxies against it.
+///
+/// [`Self::overlaps`] answers what [`crate::config::types::hosts_overlap`]
+/// against each routed proxy in turn would, without walking all of them for a
+/// plain hostname.
+#[derive(Default)]
+struct RouteBucketHosts {
+    /// A routed proxy has no hosts, so it takes every host.
+    catch_all: bool,
+    hosts: HashSet<String>,
+    /// The `*.` entries of `hosts`.
+    wildcards: Vec<String>,
+}
+
+impl RouteBucketHosts {
+    fn add(&mut self, hosts: Vec<String>) {
+        self.catch_all |= hosts.is_empty();
+        for host in hosts {
+            if host.starts_with("*.") && !self.hosts.contains(&host) {
+                self.wildcards.push(host.clone());
+            }
+            self.hosts.insert(host);
+        }
+    }
+
+    fn overlaps(&self, hosts: &[String]) -> bool {
+        use crate::config::types::wildcard_matches;
+
+        if self.catch_all {
+            return true;
+        }
+        if hosts.is_empty() {
+            return !self.hosts.is_empty();
+        }
+        hosts.iter().any(|host| {
+            self.hosts.contains(host)
+                || self
+                    .wildcards
+                    .iter()
+                    .any(|wildcard| wildcard_matches(wildcard, host))
+                || (host.starts_with("*.")
+                    && self
+                        .hosts
+                        .iter()
+                        .any(|routed| wildcard_matches(host, routed)))
+        })
+    }
+}
+
 /// The JSON text columns of one `consumers` row.
 struct ConsumerJsonColumns {
     labels: String,
@@ -1382,23 +1432,13 @@ impl DatabaseStore {
         }
 
         for row in rows {
-            // Defense in depth against case-/accent-insensitive collations on
-            // pre-existing MySQL schemas: verify byte-exact path equality before
-            // treating a candidate row as a collision.
-            if let Some(expected_path) = listen_path {
-                let existing_path = optional_utf8_text_column(row, "listen_path")?;
-                if existing_path.as_deref() != Some(expected_path) {
-                    continue;
-                }
+            if !Self::listen_path_row_matches(listen_path, row)? {
+                continue;
             }
             if listen_path.is_some() && hosts.is_empty() {
                 return Ok(false);
             }
-            let existing_hosts_raw = required_utf8_text_column(row, "hosts")?;
-            let existing_hosts: Vec<String> = config_decode::from_json_str(&existing_hosts_raw)
-                .map_err(|error| {
-                    anyhow::anyhow!("failed to parse hosts JSON during uniqueness check: {error}")
-                })?;
+            let existing_hosts = Self::listen_path_row_hosts(row)?;
 
             if crate::config::types::hosts_overlap(hosts, &existing_hosts) {
                 return Ok(false);
@@ -1406,6 +1446,29 @@ impl DatabaseStore {
         }
 
         Ok(true)
+    }
+
+    /// Whether a candidate row really has `listen_path`.
+    ///
+    /// Defense in depth against case-/accent-insensitive collations on
+    /// pre-existing MySQL schemas: verify byte-exact path equality before
+    /// treating a candidate row as a collision.
+    fn listen_path_row_matches(
+        listen_path: Option<&str>,
+        row: &AnyRow,
+    ) -> Result<bool, anyhow::Error> {
+        let Some(expected_path) = listen_path else {
+            return Ok(true);
+        };
+        let existing_path = optional_utf8_text_column(row, "listen_path")?;
+        Ok(existing_path.as_deref() == Some(expected_path))
+    }
+
+    fn listen_path_row_hosts(row: &AnyRow) -> Result<Vec<String>, anyhow::Error> {
+        let hosts = required_utf8_text_column(row, "hosts")?;
+        config_decode::from_json_str(&hosts).map_err(|error| {
+            anyhow::anyhow!("failed to parse hosts JSON during uniqueness check: {error}")
+        })
     }
 
     async fn lock_proxy_route_bucket_tx(
@@ -2024,6 +2087,35 @@ impl DatabaseStore {
         }
 
         Ok(())
+    }
+
+    /// Lock one route bucket and read the hosts it already routes, for
+    /// [`Self::insert_proxies_in_tx`]. The lock is held until the transaction
+    /// ends, so the caller keeps the result current by adding its own inserts.
+    async fn lock_and_load_route_bucket_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        proxy: &Proxy,
+    ) -> Result<RouteBucketHosts, anyhow::Error> {
+        let listen_path = proxy.listen_path.as_deref();
+        self.lock_proxy_route_bucket_tx(tx, &proxy.namespace, listen_path)
+            .await?;
+        let rows = self
+            .listen_path_candidate_rows_tx(
+                tx,
+                &proxy.namespace,
+                proxy.listen_port,
+                listen_path,
+                None,
+            )
+            .await?;
+        let mut bucket = RouteBucketHosts::default();
+        for row in &rows {
+            if Self::listen_path_row_matches(listen_path, row)? {
+                bucket.add(Self::listen_path_row_hosts(row)?);
+            }
+        }
+        Ok(bucket)
     }
 
     async fn delete_consumer_credential_index_tx(
@@ -8964,9 +9056,36 @@ impl DatabaseStore {
     ) -> Result<(), anyhow::Error> {
         let insert_sql = self.q(Self::PROXY_INSERT_SQL);
 
+        // The same decision as `ensure_proxy_route_unique_tx` per proxy, but
+        // each route bucket is locked and read once. Many proxies commonly
+        // share one path and differ by host, and re-reading the bucket for
+        // each of them made a large import quadratic.
+        let mut route_buckets: HashMap<(&str, Option<u16>, Option<&str>), RouteBucketHosts> =
+            HashMap::new();
+
         for proxy in proxies {
-            self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
-                .await?;
+            if !proxy.effective_scheme().is_stream() {
+                let listen_path = proxy.listen_path.as_deref();
+                let bucket = match route_buckets.entry((
+                    proxy.namespace.as_str(),
+                    proxy.listen_port,
+                    listen_path,
+                )) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(self.lock_and_load_route_bucket_tx(&mut *tx, proxy).await?)
+                    }
+                };
+                // Neither a path nor a host: never a valid route.
+                if (listen_path.is_none() && proxy.hosts.is_empty())
+                    || bucket.overlaps(&proxy.hosts)
+                {
+                    anyhow::bail!(PROXY_ROUTE_CONFLICT_ERROR);
+                }
+                // Only read again after this proxy's insert succeeded: any
+                // failure below abandons the transaction and this map with it.
+                bucket.add(proxy.hosts.clone());
+            }
 
             let circuit_breaker_json = proxy
                 .circuit_breaker
