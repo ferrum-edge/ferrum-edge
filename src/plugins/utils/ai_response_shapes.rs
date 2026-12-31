@@ -750,34 +750,42 @@ fn visit_source_member<'a>(name: &str, member: &'a Value, visit: &mut dyn FnMut(
 }
 
 /// Rewriting twin of [`visit_candidate_sources`]: every value it hands over is a
-/// string. HTML is not put together again: if a text that it shows is rewritten,
-/// all of it goes.
-pub fn visit_candidate_sources_mut(candidate: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+/// string. HTML is not put together again: all of it goes if `matches` a text that
+/// it shows.
+pub fn visit_candidate_sources_mut(
+    candidate: &mut Value,
+    matches: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&mut Value),
+) {
     for holder in CANDIDATE_SOURCE_MEMBERS {
         if let Some(sources) = candidate.get_mut(holder).filter(|value| value.is_object()) {
-            visit_source_strings_mut(sources, visit);
+            visit_source_strings_mut(sources, matches, visit);
         }
     }
 }
 
-fn visit_source_strings_mut(value: &mut Value, visit: &mut dyn FnMut(&mut Value)) {
+fn visit_source_strings_mut(
+    value: &mut Value,
+    matches: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&mut Value),
+) {
     match value {
         Value::String(_) => visit(value),
         Value::Array(items) => {
             for item in items {
-                visit_source_strings_mut(item, visit);
+                visit_source_strings_mut(item, matches, visit);
             }
         }
         Value::Object(members) => {
             for (name, member) in members.iter_mut() {
                 match member {
                     Value::String(markup) if RENDERED_CONTENT_KEYS.contains(&name.as_str()) => {
-                        if rewrites_shown_text(markup, visit) {
+                        if shows_match(markup, matches) {
                             markup.clear();
                         }
                     }
                     _ if is_source_plumbing(name) => {}
-                    _ => visit_source_strings_mut(member, visit),
+                    _ => visit_source_strings_mut(member, matches, visit),
                 }
             }
         }
@@ -915,18 +923,9 @@ fn is_tag_name(tag: &str, name: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(name))
 }
 
-/// Hand every text that `markup` shows to `visit`. Returns whether it rewrote one.
-fn rewrites_shown_text(markup: &str, visit: &mut dyn FnMut(&mut Value)) -> bool {
-    let mut is_rewritten = false;
-    for (is_text, piece) in markup_pieces(markup) {
-        if is_text {
-            let shown = html_entity_decode(piece);
-            let mut text = Value::String(shown.to_string());
-            visit(&mut text);
-            is_rewritten |= text.as_str() != Some(shown.as_ref());
-        }
-    }
-    is_rewritten
+/// Whether `matches` a text that `markup` shows.
+fn shows_match(markup: &str, matches: &dyn Fn(&str) -> bool) -> bool {
+    markup_pieces(markup).any(|(is_text, piece)| is_text && matches(&html_entity_decode(piece)))
 }
 
 /// Whether a JSON document is a Responses API response, rather than an error

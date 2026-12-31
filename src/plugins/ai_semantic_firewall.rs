@@ -271,6 +271,10 @@ const MAX_PROVIDER_REQUEST_TIMEOUT_MS: u64 = 60_000;
 /// provider calls. Above the bound the body is uninspectable.
 const MAX_INSPECTED_SEGMENTS: usize = 1024;
 
+/// Segments of one request that are held while it is read. Configured paths can
+/// overlap, so it is more than [`MAX_INSPECTED_SEGMENTS`] (see [`add_segment`]).
+const MAX_COLLECTED_REQUEST_SEGMENTS: usize = 4 * MAX_INSPECTED_SEGMENTS;
+
 /// Admission ceilings for operator rule material. Every example is embedded
 /// once when the rule index is built, so these bound that work.
 const MAX_RULES_PER_LIST: usize = 64;
@@ -6602,6 +6606,8 @@ struct StreamInspector {
     /// Shared by every detached detect evaluation for this response so provider
     /// outages emit one sanitized warning rather than one per window.
     detect_provider_error_logged: Arc<AtomicBool>,
+    /// Set when a detached evaluation ended without a verdict.
+    detect_unverified: Arc<AtomicBool>,
     /// Absolute hold-deadline state. `Some` only when `streaming.max_hold_ms`
     /// is configured, so the unbounded path pays nothing per chunk.
     hold: Option<HoldState>,
@@ -6688,6 +6694,7 @@ impl StreamInspector {
                 ))
             }),
             detect_provider_error_logged: Arc::new(AtomicBool::new(false)),
+            detect_unverified: Arc::new(AtomicBool::new(false)),
             hold,
             hold_timeout_logged: Arc::new(AtomicBool::new(false)),
             client_line_open: false,
@@ -7122,6 +7129,10 @@ impl StreamInspector {
     /// detached task, so a slow embedding call never stalls the stream — detect is
     /// release-then-detect and must add no client-visible latency.
     fn detect_window(&mut self) {
+        // An earlier window had no verdict, so a copy of its text is new.
+        if self.detect_unverified.swap(false, Ordering::Relaxed) {
+            self.window.forget_known_texts();
+        }
         let segments = self.window_segments();
         let at_cap = self.inspections_used >= self.config.max_inspections;
         let skips_content = at_cap && !segments.is_empty() && !self.window_is_overlap();
@@ -7140,6 +7151,7 @@ impl StreamInspector {
         let proxy_hops = self.proxy_hops;
         let concurrency = self.detect_concurrency.clone();
         let provider_error_logged = Arc::clone(&self.detect_provider_error_logged);
+        let unverified = Arc::clone(&self.detect_unverified);
         let max_hold = self.config.max_hold;
         let hold_stats = self.hold.as_ref().map(|hold| Arc::clone(&hold.stats));
         let hold_timeout_logged = Arc::clone(&self.hold_timeout_logged);
@@ -7178,6 +7190,7 @@ impl StreamInspector {
                 Some(budget) => match tokio::time::timeout(budget, evaluation).await {
                     Ok(outcome) => outcome,
                     Err(_) => {
+                        unverified.store(true, Ordering::Relaxed);
                         if let Some(stats) = hold_stats {
                             stats.record(HoldTimeoutAction::DetectAbandoned);
                         }
@@ -7203,6 +7216,7 @@ impl StreamInspector {
             let provider_error = engine
                 .should_handle_provider_error(&outcome.decision, outcome.provider_error.as_deref());
             if provider_error {
+                unverified.store(true, Ordering::Relaxed);
                 if let Some(error) = outcome.provider_error.as_deref() {
                     tracing::dispatcher::with_default(&dispatch, || {
                         engine.log_stream_provider_error_once(error, &provider_error_logged);
@@ -10016,14 +10030,17 @@ fn push_segment(
     if trimmed.is_empty() {
         return;
     }
-    segments.push(TextSegment {
-        direction,
-        kind,
-        role,
-        json_path,
-        text: trimmed.to_string(),
-        structured: false,
-    });
+    add_segment(
+        TextSegment {
+            direction,
+            kind,
+            role,
+            json_path,
+            text: trimmed.to_string(),
+            structured: false,
+        },
+        segments,
+    );
 }
 
 /// [`push_segment`] for a JSON value of the request, given as one of its strings
@@ -10038,14 +10055,35 @@ fn push_structured_segment(
     if lines.trim().is_empty() {
         return;
     }
-    segments.push(TextSegment {
-        direction,
-        kind,
-        role: None,
-        json_path: Some(json_path),
-        text: lines,
-        structured: true,
-    });
+    add_segment(
+        TextSegment {
+            direction,
+            kind,
+            role: None,
+            json_path: Some(json_path),
+            text: lines,
+            structured: true,
+        },
+        segments,
+    );
+}
+
+/// Collect a segment. A request with more than [`MAX_INSPECTED_SEGMENTS`]
+/// different ones is not inspected, so once that is certain no more are held:
+/// `segments` then stays longer than [`MAX_COLLECTED_REQUEST_SEGMENTS`].
+fn add_segment(segment: TextSegment, segments: &mut Vec<TextSegment>) {
+    if segment.direction == Direction::Request {
+        if segments.len() > MAX_COLLECTED_REQUEST_SEGMENTS {
+            return;
+        }
+        if segments.len() == MAX_COLLECTED_REQUEST_SEGMENTS {
+            let is_first = first_occurrences(segments);
+            if is_first.iter().filter(|is_first| **is_first).count() <= MAX_INSPECTED_SEGMENTS {
+                *segments = keep_segments(std::mem::take(segments), is_first);
+            }
+        }
+    }
+    segments.push(segment);
 }
 
 /// Drop repeated `(direction, kind, json_path, text)` segments, keeping the
@@ -10053,23 +10091,30 @@ fn push_structured_segment(
 /// does not count: the frames of one stream repeat it. Keys borrow the segments
 /// (issue #7132), so no extracted text is copied to deduplicate it.
 fn dedupe_segments(segments: Vec<TextSegment>) -> Vec<TextSegment> {
-    let keep: Vec<bool> = {
-        let mut seen = HashSet::with_capacity(segments.len());
-        segments
-            .iter()
-            .map(|segment| {
-                let is_source = segment.direction == Direction::Response
-                    && segment.kind == SegmentKind::GenericText;
-                let path = segment.json_path.as_deref().filter(|_| !is_source);
-                seen.insert((
-                    segment.direction.as_str(),
-                    segment.kind.as_str(),
-                    path.unwrap_or_default(),
-                    segment.text.as_str(),
-                ))
-            })
-            .collect()
-    };
+    let is_first = first_occurrences(&segments);
+    keep_segments(segments, is_first)
+}
+
+/// Whether each segment is the first of its kind (see [`dedupe_segments`]).
+fn first_occurrences(segments: &[TextSegment]) -> Vec<bool> {
+    let mut seen = HashSet::with_capacity(segments.len());
+    segments
+        .iter()
+        .map(|segment| {
+            let is_source = segment.direction == Direction::Response
+                && segment.kind == SegmentKind::GenericText;
+            let path = segment.json_path.as_deref().filter(|_| !is_source);
+            seen.insert((
+                segment.direction.as_str(),
+                segment.kind.as_str(),
+                path.unwrap_or_default(),
+                segment.text.as_str(),
+            ))
+        })
+        .collect()
+}
+
+fn keep_segments(segments: Vec<TextSegment>, keep: Vec<bool>) -> Vec<TextSegment> {
     segments
         .into_iter()
         .zip(keep)

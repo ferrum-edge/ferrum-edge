@@ -1947,9 +1947,20 @@ impl AiResponseGuard {
 
     /// Mirror of the Gemini sources that `collect_block_side_texts` reads.
     fn redact_candidate_sources(&self, candidate: &mut Value, budget: &RedactionBudget) {
-        visit_candidate_sources_mut(candidate, &mut |text| {
+        let matches = |text: &str| self.has_finding(text);
+        visit_candidate_sources_mut(candidate, &matches, &mut |text| {
             self.redact_string_value(text, budget);
         });
+    }
+
+    /// Empty the search suggestions of each Gemini candidate that show a match.
+    /// Their HTML can hide it from a scan of the string itself.
+    fn redact_shown_markup(&self, frame: &mut Value) {
+        let candidates = frame.get_mut("candidates").and_then(Value::as_array_mut);
+        let matches = |text: &str| self.has_finding(text);
+        for candidate in candidates.into_iter().flatten() {
+            visit_candidate_sources_mut(candidate, &matches, &mut |_| {});
+        }
     }
 
     fn redact_annotation(&self, annotation: &mut Value, budget: &RedactionBudget) {
@@ -2871,6 +2882,7 @@ impl AiResponseGuard {
         let event = sse_event_name_of(lines);
         rewrite_sse_json_event_into(output, lines, |json| {
             if self.scan_mode == ScanMode::All {
+                self.redact_shown_markup(json);
                 self.redact_all_strings_with_argument_shield(json, budget);
             } else {
                 self.redact_sse_frame(event, json, budget);

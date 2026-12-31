@@ -4044,6 +4044,7 @@ fn analyze_multimodal_usage(openai_body: &Value) -> MultimodalUsage {
             continue;
         };
 
+        let parts_before = usage.non_text_parts;
         for part in parts {
             if part.get("type").and_then(Value::as_str) == Some("text")
                 && part.get("text").and_then(Value::as_str).is_some()
@@ -4052,12 +4053,14 @@ fn analyze_multimodal_usage(openai_body: &Value) -> MultimodalUsage {
             }
 
             usage.non_text_parts += 1;
-            usage.roles.insert(bounded_error_value(role));
             usage.types.insert(bounded_error_value(
                 part.get("type")
                     .and_then(Value::as_str)
                     .unwrap_or("unknown"),
             ));
+        }
+        if usage.non_text_parts > parts_before {
+            usage.roles.insert(bounded_error_value(role));
         }
     }
 

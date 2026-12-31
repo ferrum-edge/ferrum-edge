@@ -55,7 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - `ai_semantic_firewall`: the metadata key `ai_semantic_firewall.roles` reports a message `role` that no supported API
-  defines as `other`.
+  defines as `other`, and `ai_semantic_firewall.json_paths` shows a member name of more than 64 bytes as `*`.
 - `ai_semantic_cache`: a part of a Gemini request that has `toolCall` or `toolResponse` beside a `text` is compared
   exactly, like one with `functionCall`.
 - `ai_response_guard` and `ai_semantic_firewall`: a Bedrock Converse answer that consists of cited parts alone is read. It

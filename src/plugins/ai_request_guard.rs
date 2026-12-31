@@ -528,9 +528,11 @@ enum SupportedSchema {
 
 /// What the request path tells the guard about the request.
 struct RequestRoute {
-    /// The models the path selects (see [`path_model_candidates`]); empty when
-    /// no model policy is configured.
-    models: Vec<String>,
+    /// The path selects a model (see [`path_model_candidates`]); `false` when no
+    /// model policy is configured.
+    has_model: bool,
+    /// What the model policy says about it, for every entry of a batch.
+    model_verdict: Result<(), PolicyRejection>,
     /// The path is an Ollama native generation endpoint.
     ollama: bool,
 }
@@ -769,12 +771,16 @@ impl AiRequestGuard {
     }
 
     fn request_route(&self, path: &str) -> RequestRoute {
+        let models = if self.has_model_policy() {
+            path_model_candidates(path)
+        } else {
+            Vec::new()
+        };
         RequestRoute {
-            models: if self.has_model_policy() {
-                path_model_candidates(path)
-            } else {
-                Vec::new()
-            },
+            has_model: !models.is_empty(),
+            model_verdict: models
+                .iter()
+                .try_for_each(|model| self.check_model_name(model)),
             ollama: is_ollama_generation_path(path),
         }
     }
@@ -837,9 +843,7 @@ impl AiRequestGuard {
         // a path model satisfies the "model must be present" requirement for
         // bodies that legitimately omit `model`.
         if self.has_model_policy() {
-            for path_model in &route.models {
-                self.check_model_name(path_model)?;
-            }
+            route.model_verdict.clone()?;
             match json.get("model") {
                 Some(Value::String(model)) => {
                     // A present-but-empty/whitespace string is supplied but
@@ -871,7 +875,7 @@ impl AiRequestGuard {
                         INVALID_MODEL_FIELD_TITLE,
                     ));
                 }
-                None if route.models.is_empty() && self.require_model_for_model_policy => {
+                None if !route.has_model && self.require_model_for_model_policy => {
                     return Err(model_field_rejection(
                         "missing_model",
                         MISSING_MODEL_FIELD_TITLE,
@@ -1507,6 +1511,7 @@ fn model_field_rejection(reason: &'static str, error: &'static str) -> PolicyRej
 
 /// One policy rejection: a fixed-cardinality `reason` code published as
 /// decision metadata, plus the client-facing `error` title and `details`.
+#[derive(Clone)]
 struct PolicyRejection {
     reason: &'static str,
     error: String,

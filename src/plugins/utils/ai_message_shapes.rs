@@ -195,7 +195,15 @@ impl<'p> TextPath<'p> {
         step: PathStep::Root,
     };
 
+    /// A document can name its members freely, and a caller renders the path of
+    /// each text below one. A name longer than any API defines is shown as `*`.
     pub(super) fn member(&'p self, name: &'p str) -> TextPath<'p> {
+        const MAX_NAME_BYTES: usize = 64;
+        let name = if name.len() > MAX_NAME_BYTES {
+            "*"
+        } else {
+            name
+        };
         TextPath {
             parent: Some(self),
             step: PathStep::Member(name),

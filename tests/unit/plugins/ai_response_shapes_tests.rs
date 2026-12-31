@@ -1,6 +1,8 @@
 //! `plugins::utils::ai_response_shapes`: framing and field knowledge shared by
 //! the AI response plugins.
 
+use std::cell::RefCell;
+
 use ferrum_edge::plugins::utils::ai_response_shapes::{
     CandidateText, MessageField, MessageSideText, OutputItemField, RecordField,
     RecordTextAssembler, answer_parts, carries_unread_text, is_json_record_stream,
@@ -432,10 +434,16 @@ fn source_texts(candidate: &Value) -> Vec<(CandidateText, &'static str, String)>
     visit_candidate_sources(candidate, &mut |member, kind, text| {
         read.push((kind, member, text.to_string()));
     });
-    let mut rewritten = Vec::new();
-    visit_candidate_sources_mut(&mut candidate.clone(), &mut |text| {
-        rewritten.push(text.as_str().expect("a string").to_string());
+    let rewritten = RefCell::new(Vec::new());
+    let shown = |text: &str| {
+        rewritten.borrow_mut().push(text.to_string());
+        false
+    };
+    visit_candidate_sources_mut(&mut candidate.clone(), &shown, &mut |text| {
+        let text = text.as_str().expect("a string").to_string();
+        rewritten.borrow_mut().push(text);
     });
+    let mut rewritten = rewritten.into_inner();
     let mut texts: Vec<&String> = read.iter().map(|(_, _, text)| text).collect();
     texts.sort();
     rewritten.sort();
@@ -615,7 +623,7 @@ fn the_text_of_search_suggestions_is_what_a_page_shows() {
 
 /// HTML is delivered as it came, or not at all: no part of it is written anew.
 #[test]
-fn search_suggestions_go_if_a_text_in_them_is_rewritten() {
+fn search_suggestions_go_if_a_text_in_them_matches() {
     let markup = "<b>a &amp; b&nbsp;</b><i>c &mdash; d</i>";
     // The member is read alike wherever it is.
     for holder in [None, Some("searchEntryPoint"), Some("added")] {
@@ -627,19 +635,17 @@ fn search_suggestions_go_if_a_text_in_them_is_rewritten() {
         let mut candidate = json!({"groundingMetadata": metadata});
 
         let before = candidate.clone();
-        visit_candidate_sources_mut(&mut candidate, &mut |text| {
+        let mut rewrite = |text: &mut Value| {
             if text == "e" {
                 *text = json!("[seen]");
             }
-        });
+        };
+        visit_candidate_sources_mut(&mut candidate, &|_| false, &mut rewrite);
         let rewritten = before.to_string().replace("\"e\"", "\"[seen]\"");
         assert_eq!(candidate.to_string(), rewritten);
 
-        visit_candidate_sources_mut(&mut candidate, &mut |text| {
-            if text.as_str().is_some_and(|text| text.starts_with("c ")) {
-                *text = json!("[seen]");
-            }
-        });
+        let matches = |text: &str| text.starts_with("c ");
+        visit_candidate_sources_mut(&mut candidate, &matches, &mut rewrite);
         let markup = json!(markup).to_string();
         assert_eq!(candidate.to_string(), rewritten.replace(&markup, "\"\""));
     }

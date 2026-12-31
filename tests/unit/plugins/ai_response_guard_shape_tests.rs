@@ -1111,6 +1111,44 @@ async fn the_sources_of_a_gemini_answer_are_redacted() {
     }
 }
 
+/// Search suggestions are emptied for the match itself: a placeholder is neither
+/// built for them nor compared with them.
+#[tokio::test]
+async fn search_suggestions_that_match_are_emptied() {
+    let answers = |markup: &str| {
+        let rendered = json!({"searchEntryPoint": {"renderedContent": markup}});
+        gemini_answers_from(&json!({"groundingMetadata": rendered}))
+    };
+    let redact = |scan: &str, phrase: &str, placeholder: &str| {
+        json!({
+            "blocked_phrases": [phrase],
+            "action": "redact",
+            "scan_fields": scan,
+            "redaction_placeholder": placeholder
+        })
+    };
+    let default = "[REDACTED:{type}]";
+    let many = format!("<b>{}</b>", "x".repeat(5000));
+    for (markup, config) in [
+        // The placeholders for these matches are longer than an answer may grow.
+        (many.as_str(), redact("content", "x", default)),
+        // The match and its placeholder are the same text.
+        ("<b>0</b>", redact("content", "0", "0")),
+        ("<b>A &amp; B</b>", redact("content", "A & B", default)),
+    ] {
+        for ((content_type, body), (_, emptied)) in answers(markup).iter().zip(answers("")) {
+            let delivered = deliver(config.clone(), content_type, body).await;
+            assert_eq!(delivered, Ok(emptied), "{content_type} {config}");
+        }
+    }
+
+    // The events of a stream are put together for `scan_fields: all` too.
+    let [_, (content_type, body), _] = answers("<b>A &amp; B</b>");
+    let [_, (_, emptied), _] = answers("");
+    let config = redact("all", "A & B", default);
+    assert_eq!(deliver(config, content_type, &body).await, Ok(emptied));
+}
+
 #[tokio::test]
 async fn the_links_and_identifiers_of_gemini_sources_are_left_alone() {
     let sources = gemini_sources("a page", &format!("https://example.com/{SSN}"));
