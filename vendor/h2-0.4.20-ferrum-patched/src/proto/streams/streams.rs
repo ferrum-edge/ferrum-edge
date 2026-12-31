@@ -1,3 +1,4 @@
+use super::prioritize::StallCheck;
 use super::recv::RecvHeaderBlockError;
 use super::store::{self, Entry, Resolve, Store};
 use super::{Buffer, BufferStatus, Config, Counts, Prioritized, Recv, Send, Stream, StreamId};
@@ -35,9 +36,8 @@ where
     /// been shown to be necessary.
     send_buffer: Arc<SendBuffer<B>>,
 
-    /// FERRUM PATCH 003: `poll_complete` saw that a stalled-send check is due.
-    /// It is kept here so that asking takes no lock.
-    stall_check_due: bool,
+    /// FERRUM PATCH 003: see `StallCheck`.
+    stall_check: Arc<StallCheck>,
 
     _p: ::std::marker::PhantomData<P>,
 }
@@ -126,10 +126,13 @@ where
     pub fn new(config: Config) -> Self {
         let peer = P::r#dyn();
 
+        let inner = Inner::new(peer, config);
+        let stall_check = inner.lock().unwrap().actions.send.stall_check();
+
         Streams {
-            inner: Inner::new(peer, config),
+            inner,
             send_buffer: Arc::new(SendBuffer::new()),
-            stall_check_due: false,
+            stall_check,
             _p: ::std::marker::PhantomData,
         }
     }
@@ -202,12 +205,18 @@ where
     {
         loop {
             // Make any required socket progress before taking stream locks.
-            ready!(dst.poll_ready(cx))?;
+            match dst.poll_ready(cx)? {
+                Poll::Ready(()) => {}
+                Poll::Pending => {
+                    // FERRUM PATCH 003: a producer can still report a stall.
+                    self.stall_check.register_blocked(cx.waker());
+                    return Poll::Pending;
+                }
+            }
 
             let status = {
                 let mut me = self.inner.lock().unwrap();
                 let status = me.buffer_pending(&self.send_buffer, dst)?;
-                self.stall_check_due |= me.actions.send.take_stall_check();
 
                 // Register the task while holding the same lock used to
                 // observe that all pending frames have been buffered. A
@@ -231,9 +240,7 @@ where
 
             let reclaimed = {
                 let mut me = self.inner.lock().unwrap();
-                let reclaimed = me.reclaim_written_frame(&self.send_buffer, dst);
-                self.stall_check_due |= me.actions.send.take_stall_check();
-                reclaimed
+                me.reclaim_written_frame(&self.send_buffer, dst)
             };
 
             if !reclaimed {
@@ -270,7 +277,19 @@ where
 
     // FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
     pub fn take_stalled_send_check(&mut self) -> bool {
-        std::mem::take(&mut self.stall_check_due)
+        self.stall_check.take()
+    }
+
+    /// The streams, and the received events, that the connection still holds.
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self) -> (usize, usize) {
+        let me = self.inner.lock().unwrap();
+        (me.store.len_for_test(), me.actions.recv.buffered_for_test())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
+        self.inner.lock().unwrap().counts.stream_counts_for_test()
     }
 
     // FERRUM PATCH 003: see `server::Connection::reset_stalled_sends`.
@@ -1079,7 +1098,13 @@ impl Inner {
         if self
             .actions
             .send
-            .buffer_pending(send_buffer, &mut self.store, &mut self.counts, dst)?
+            .buffer_pending(
+                send_buffer,
+                &mut self.store,
+                &mut self.counts,
+                &mut self.actions.recv,
+                dst,
+            )?
             == BufferStatus::CodecFull
         {
             return Ok(BufferStatus::CodecFull);
@@ -1189,7 +1214,7 @@ where
         let Self {
             inner,
             send_buffer,
-            stall_check_due: _,
+            stall_check: _,
             _p,
         } = self;
         DynStreams {
@@ -1247,7 +1272,7 @@ where
         Streams {
             inner: self.inner.clone(),
             send_buffer: self.send_buffer.clone(),
-            stall_check_due: false,
+            stall_check: self.stall_check.clone(),
             _p: ::std::marker::PhantomData,
         }
     }
@@ -1867,18 +1892,23 @@ fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Cou
         // Server is allowed to early respond without fully consuming the client input stream
         // But per the RFC, must send a RST_STREAM(NO_ERROR) in such cases. https://www.rfc-editor.org/rfc/rfc7540#section-8.1
         // Some other http2 implementation may interpret other error code as fatal if not respected (i.e: nginx https://trac.nginx.org/nginx/ticket/2376)
-        let reason = if counts.peer().is_server()
-            && stream.state.is_send_closed()
-            && stream.state.is_recv_streaming()
-        {
-            Reason::NO_ERROR
-        } else {
-            Reason::CANCEL
-        };
+        //
+        // FERRUM PATCH 003: that reset must follow the whole response, so
+        // `Prioritize::pop_frame` decides on it once it has sent everything else.
+        // Until then this is an ordinary stream that the client may still finish
+        // or reset, and whose DATA may still stall.
+        if counts.peer().is_server() && stream.state.is_early_response() {
+            if stream.owes_early_reset(counts.peer()) {
+                actions
+                    .send
+                    .schedule_early_reset(stream, counts, &mut actions.task);
+            }
+            return;
+        }
 
         actions
             .send
-            .schedule_implicit_reset(stream, reason, counts, &mut actions.task);
+            .schedule_implicit_reset(stream, Reason::CANCEL, counts, &mut actions.task);
         actions.recv.enqueue_reset_expiration(stream, counts);
     }
 }

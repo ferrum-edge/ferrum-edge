@@ -200,6 +200,16 @@ where
         self.inner.settings.send_settings(settings)
     }
 
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self) -> (usize, usize) {
+        self.inner.streams.held_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
+        self.inner.streams.stream_counts_for_test()
+    }
+
     /// FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
     pub(crate) fn take_stalled_send_check(&mut self) -> bool {
         self.inner.streams.take_stalled_send_check()

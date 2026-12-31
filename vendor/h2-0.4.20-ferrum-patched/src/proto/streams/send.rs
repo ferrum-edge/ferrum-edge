@@ -1,6 +1,7 @@
+use super::prioritize::StallCheck;
 use super::{
-    store, Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Store,
-    Stream, StreamId, StreamIdOverflow, WindowSize,
+    store, Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Recv,
+    Store, Stream, StreamId, StreamIdOverflow, WindowSize,
 };
 use crate::codec::UserError;
 use crate::frame::{self, Reason};
@@ -11,6 +12,7 @@ use tokio::io::AsyncWrite;
 
 use std::cmp::Ordering;
 use std::io;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 /// Manages state transitions related to outbound frames.
@@ -294,6 +296,18 @@ impl Send {
         self.prioritize.schedule_send(stream, task);
     }
 
+    /// FERRUM PATCH 003: gives a stream that owes an early reset its turn in
+    /// `Prioritize::pop_frame`, and leaves it open until then.
+    pub fn schedule_early_reset(
+        &mut self,
+        stream: &mut store::Ptr,
+        counts: &mut Counts,
+        task: &mut Option<Waker>,
+    ) {
+        self.prioritize.reclaim_reserved_capacity(stream, counts);
+        self.prioritize.schedule_send(stream, task);
+    }
+
     pub fn send_data<B>(
         &mut self,
         frame: frame::Data<B>,
@@ -349,13 +363,15 @@ impl Send {
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
         counts: &mut Counts,
+        recv: &mut Recv,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        self.prioritize.buffer_pending(buffer, store, counts, dst)
+        self.prioritize
+            .buffer_pending(buffer, store, counts, recv, dst)
     }
 
     pub fn reclaim_written_frame<T, B>(
@@ -441,9 +457,9 @@ impl Send {
         self.prioritize.request_stall_check_after_in_flight();
     }
 
-    // FERRUM PATCH 003: see `Prioritize::take_stall_check`.
-    pub fn take_stall_check(&mut self) -> bool {
-        self.prioritize.take_stall_check()
+    // FERRUM PATCH 003: see `Prioritize::stall_check`.
+    pub fn stall_check(&self) -> Arc<StallCheck> {
+        self.prioritize.stall_check()
     }
 
     pub fn poll_reset(

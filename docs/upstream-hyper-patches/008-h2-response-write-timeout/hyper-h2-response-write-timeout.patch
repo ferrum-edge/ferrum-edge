@@ -770,7 +770,7 @@ index 67d6d9b..ab94f5a 100644
 +    }
 +}
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index 2e31f8d..e68cbb3 100644
+index 2e31f8d..1c46c91 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -2,7 +2,7 @@ use std::error::Error as StdError;
@@ -1022,7 +1022,7 @@ index 2e31f8d..e68cbb3 100644
                      } else {
                          reply!(me, res, true);
                          return Poll::Ready(Ok(()));
-@@ -625,3 +746,934 @@ where
+@@ -625,3 +746,971 @@ where
          })
      }
  }
@@ -1942,12 +1942,15 @@ index 2e31f8d..e68cbb3 100644
 +        // Window for one more chunk each time, most of a bound apart.
 +        let mut received = 0;
 +        let mut window = 0;
++        let mut grants = 0;
 +        let ended = loop {
 +            match tokio::time::timeout(TIMEOUT * 3 / 4, stream.data()).await {
 +                Ok(Some(data)) => received += data.expect("the stream is never reset").len(),
 +                Ok(None) => break true,
-+                Err(_) if window < CHUNKS * CHUNK => {
-+                    window = window.max(received) + CHUNK;
++                Err(_) if received < CHUNKS * CHUNK => {
++                    assert!(received >= window, "a grant let nothing more through");
++                    window = received + CHUNK;
++                    grants += 1;
 +                    settings.send(window as u32).expect("driver alive");
 +                }
 +                Err(_) => break false,
@@ -1955,6 +1958,40 @@ index 2e31f8d..e68cbb3 100644
 +        };
 +        assert!(ended, "the response ends");
 +        assert_eq!(received, CHUNKS * CHUNK);
++        assert!(grants >= 4, "the tail stalled only {grants} times");
++    }
++
++    /// FERRUM PATCH 008: a service may end its response before the client has
++    /// ended the request. h2 then owes the client a `NO_ERROR` reset after the
++    /// queued tail, which must not hide the tail from the bound.
++    #[tokio::test(start_paused = true)]
++    async fn a_queued_tail_of_an_early_response_is_reset_too() {
++        use std::sync::atomic::AtomicUsize;
++
++        const WINDOW: u32 = 8 * 1024 * 1024;
++        let (client_io, server_io) = tokio::io::duplex(CHUNK);
++        let requests = AtomicUsize::new(0);
++        serve(server_io, true, Some(TIMEOUT), None, move || {
++            match requests.fetch_add(1, Ordering::SeqCst) {
++                1 => Full::new(Bytes::from(vec![b'e'; 16 * CHUNK])).boxed(),
++                _ => Full::new(Bytes::new()).boxed(),
++            }
++        });
++        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
++        let _ = get(&mut sender).await;
++
++        set_paused(true);
++        let request = http::Request::post("http://t/").body(()).unwrap();
++        let (response, _upload) = sender.send_request(request, false).expect("send request");
++        tokio::time::sleep(TIMEOUT / 4).await;
++        settings.send(0).expect("driver alive");
++        tokio::time::sleep(TIMEOUT / 10).await;
++        set_paused(false);
++
++        let mut stream = response.await.expect("response head").into_body();
++        let (received, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
++        assert!(received < 16 * CHUNK, "the client took the window back");
++        assert_eq!(reset, Some(h2::Reason::CANCEL));
 +    }
 +}
 diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs

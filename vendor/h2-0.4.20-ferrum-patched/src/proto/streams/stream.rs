@@ -260,6 +260,17 @@ impl Stream {
             self.buffered_send_data == 0
     }
 
+    /// FERRUM PATCH 003: whether only the `NO_ERROR` reset of an early response
+    /// is left to send. No handle is left, all frames of the response went to
+    /// the codec, and the client has not ended the request.
+    pub fn owes_early_reset(&self, peer: peer::Dyn) -> bool {
+        peer.is_server()
+            && self.is_canceled_interest()
+            && self.state.is_early_response()
+            && self.pending_send.is_empty()
+            && self.buffered_send_data == 0
+    }
+
     /// Returns true if the stream is no longer in use
     pub fn is_released(&self) -> bool {
         // The stream is closed and fully flushed

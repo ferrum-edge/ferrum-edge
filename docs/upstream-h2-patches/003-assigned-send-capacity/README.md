@@ -63,7 +63,10 @@ and a lock-atomic conditional reset on `SendStream`, and a stalled-send check on
   `pending_send` into the codec (debiting flow control), `buffered_send_data`
   drops even if the codec chains the frame under transport backpressure;
   `in_flight` (from h2's own `in_flight_data_frame`) says that the codec is
-  still writing one.
+  still writing one. The codec chains only large DATA frames. It copies smaller
+  ones into its write buffer (about 64 KiB, see patch 001) and is done with them
+  at once, so for those `in_flight` is false although the transport may still
+  have to take the bytes.
 - `SendStream::reset_if_no_capacity(reason, require_zero_assigned, expected_buffered, before_reset)`
   (`src/share.rs`, `src/proto/streams/streams.rs`) performs the final
   flow-control stall check (including total assigned window covering queued
@@ -78,14 +81,50 @@ and a lock-atomic conditional reset on `SendStream`, and a stalled-send check on
   producer (it has an open TODO in `Send::apply_remote_settings`). The peer can
   also do so between a producer reading its capacity and calling `send_data()`,
   so `send_data()` reports it too, on server connections, and wakes the
-  connection. `poll_complete` copies the flag out under the lock it already
-  holds, so reading it takes none.
+  connection. The flag and a waker are shared with the connection outside the
+  lock, so asking takes none, and a codec that another stream's frames keep busy
+  delays neither.
 - `server::Connection::reset_stalled_sends(now, timeout, reason)` resets every
   stream whose queued DATA has had no assigned window for `timeout`, and returns
   when to call again. The caller supplies the clock. Any window assigned to a
   stream ends its stall. For a stream with a frame still in the codec, the stall
   counts from the end of that frame, which `take_stalled_send_check()` reports.
+  h2 reports nothing when a stream uses up its last window, so while some is
+  left the next look is a whole `timeout` later, and the reset can come up to two
+  timeouts after the window ran out.
   `SendStream::exempt_from_stall_resets()` leaves a stream out.
+
+### Early responses
+
+A server may end its response before the client has ended the request. Once the
+last handle is gone, h2 owes the client a `NO_ERROR` reset after the whole
+response. Stock h2 schedules that reset as soon as the handle is dropped, which
+already counts as a reset stream: a stalled tail is skipped by
+`reset_stalled_sends()`, a client reset or a finished upload no longer ends the
+stream cleanly, and the time it is remembered can run out before the reset is
+sent. Hyper patch 008 used to avoid that by holding each response's handle until
+its DATA was written, and no longer does.
+
+So `maybe_cancel` (`src/proto/streams/streams.rs`) leaves the stream open, and
+`Prioritize::pop_frame` sends the reset on the stream's next turn after the last
+frame, if the client is still uploading then. Until that turn the client can
+finish or reset the stream, and its DATA can stall, as for any other stream. A
+finished upload needs no reset at all.
+
+h2 remembers a reset stream for `reset_stream_duration` (one second), in up to
+`max_concurrent_reset_streams` places, because request trailers that cross the
+reset would otherwise name a forgotten stream, which is a connection error and
+ends every other stream too. An early response takes its place when its reset goes
+to the codec. h2 does not see the transport: if that stays blocked for longer than
+`reset_stream_duration` with the reset in the write buffer, or if all places are
+taken, trailers that cross the reset still end the connection, as in stock h2.
+
+A stream can now outlive its last handle, so two clean-ups that relied on the
+handle moved into h2. `Recv::recv_trailers` drops trailers once the request body's
+handle is gone, and `Prioritize::assign_connection_capacity` hands a closed stream
+that only waited for connection window to `pop_frame`, which removes it at the
+connection's next activity. By then a late frame can have given the same id a new
+entry, so `Ptr::unlink` (`src/proto/streams/store.rs`) removes only its own.
 
 `capacity()`, `reserve_capacity()`, `poll_capacity()`, flow control and
 framing are unchanged.
@@ -105,6 +144,19 @@ rather than polling a fixed number of times.
 `data_queued_just_after_its_window_was_taken_back_is_reported` and
 `an_exempt_stream_is_never_reset_for_a_stall` cover the stalled-send check on a
 finished response whose `SendStream` is gone.
+`a_stall_is_reported_while_the_transport_is_blocked` covers the flag's
+independence from the codec. For early responses,
+`an_early_response_whose_window_was_taken_back_is_reset_after_the_bound`,
+`an_early_response_whose_window_returns_ends_with_no_error`,
+`a_client_reset_of_a_stranded_early_response_frees_its_slot`,
+`an_upload_that_ends_before_the_early_response_is_sent_needs_no_reset`,
+`a_reset_response_that_waited_for_connection_window_is_freed`,
+`an_early_response_is_reset_without_a_place_to_remember_it`,
+`a_closed_connection_leaves_no_stranded_early_response_counted`,
+`an_early_response_is_remembered_from_when_its_reset_is_sent`,
+`trailers_that_cross_a_late_reset_do_not_break_the_connection` and
+`trailers_that_arrive_before_a_blocked_reset_do_not_break_the_connection` check
+the outcome and h2's stream counts.
 
 ```bash
 cargo test --manifest-path vendor/h2-0.4.20-ferrum-patched/Cargo.toml --lib ferrum_assigned_capacity

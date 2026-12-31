@@ -520,6 +520,16 @@ where
         self.connection.poll(cx).map_err(Into::into)
     }
 
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self) -> (usize, usize) {
+        self.connection.held_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
+        self.connection.stream_counts_for_test()
+    }
+
     /// FERRUM PATCH 003: whether, since the last call, some stream was left
     /// with queued DATA that no assigned window covers, or a DATA frame that
     /// [`reset_stalled_sends`](Self::reset_stalled_sends) was waiting for has
@@ -527,9 +537,9 @@ where
     ///
     /// The peer uncovers queued DATA by lowering
     /// `SETTINGS_INITIAL_WINDOW_SIZE`. h2 wakes no stream task for that, and a
-    /// response whose `SendStream` is gone has none. This reads a plain field
-    /// that polling the connection updates, and takes no lock, so it is cheap
-    /// to call after every poll.
+    /// response whose `SendStream` is gone has none. This reads one flag and
+    /// takes no lock, so it is cheap to call after every poll, and it does not
+    /// wait for a blocked transport.
     pub fn take_stalled_send_check(&mut self) -> bool {
         self.connection.take_stalled_send_check()
     }
@@ -539,10 +549,16 @@ where
     /// again, or `None` once window covers all queued DATA.
     ///
     /// A stall counts from the first call that finds it, or from the end of
-    /// the stream's DATA frame the codec was still writing then. Any window
-    /// assigned to the stream ends it. The check and the reset share one
-    /// acquisition of the streams lock, so a `WINDOW_UPDATE` never loses to
-    /// the timeout.
+    /// the stream's DATA frame the codec was still writing then. A call that
+    /// finds some window left asks to look again after `timeout`, so a reset
+    /// can come up to two timeouts after that window is used up. Any window
+    /// assigned to the stream ends the stall. The check and the reset share
+    /// one acquisition of the streams lock, so a `WINDOW_UPDATE` never loses
+    /// to the timeout.
+    ///
+    /// The codec copies small and medium DATA frames into its write buffer
+    /// (about 64 KiB) and is then done with them. Such bytes count as sent here,
+    /// though the transport may still have to take them.
     pub fn reset_stalled_sends(
         &mut self,
         now: Instant,

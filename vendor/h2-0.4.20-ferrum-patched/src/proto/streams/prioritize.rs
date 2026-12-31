@@ -6,10 +6,15 @@ use crate::frame::Reason;
 use crate::codec::UserError;
 use crate::codec::UserError::*;
 
+use atomic_waker::AtomicWaker;
 use bytes::buf::Take;
 use std::{
     cmp::{self, Ordering},
     fmt, io, mem,
+    sync::{
+        atomic::{self, AtomicBool},
+        Arc,
+    },
     task::Waker,
 };
 
@@ -56,19 +61,39 @@ pub(super) struct Prioritize {
 
     /// FERRUM PATCH 003: whether the connection must look for queued DATA
     /// without window.
-    stall_check: StallCheck,
+    stall_check: Arc<StallCheck>,
+
+    /// FERRUM PATCH 003: whether that becomes due once the DATA frame in the
+    /// codec has been written.
+    stall_check_after_in_flight: bool,
 
     /// The maximum amount of bytes a stream should buffer.
     max_buffer_size: usize,
 }
 
-/// FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StallCheck {
-    Idle,
-    /// Due once the DATA frame in the codec has been written.
-    AfterInFlight,
-    Due,
+/// FERRUM PATCH 003: tells the connection to look for queued DATA without
+/// window. It is shared with `Streams`, so that the connection can ask without a
+/// lock, and is told also while its codec is blocked.
+#[derive(Debug, Default)]
+pub(super) struct StallCheck {
+    due: AtomicBool,
+    /// The connection's task, registered when it waits for the codec.
+    /// `Actions::task` is registered only once everything is in the codec.
+    blocked: AtomicWaker,
+}
+
+impl StallCheck {
+    /// Whether a check became due since the last call.
+    pub fn take(&self) -> bool {
+        // Almost always false, and then this writes nothing.
+        self.due.load(atomic::Ordering::Acquire) && self.due.swap(false, atomic::Ordering::AcqRel)
+    }
+
+    /// Wake `waker` when a producer makes a check due. The connection asks
+    /// `take` after this, so a check that came first is not missed.
+    pub fn register_blocked(&self, waker: &Waker) {
+        self.blocked.register(waker);
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -113,7 +138,8 @@ impl Prioritize {
             flow,
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
-            stall_check: StallCheck::Idle,
+            stall_check: Arc::default(),
+            stall_check_after_in_flight: false,
             max_buffer_size: config.local_max_buffer_size,
         }
     }
@@ -240,6 +266,7 @@ impl Prioritize {
             if let Some(task) = task.take() {
                 task.wake();
             }
+            self.stall_check.blocked.wake();
         }
 
         Ok(())
@@ -408,7 +435,7 @@ impl Prioritize {
 
         // Assign newly acquired capacity to streams pending capacity.
         while self.flow.available() > 0 {
-            let stream = match self.pending_capacity.pop(store) {
+            let mut stream = match self.pending_capacity.pop(store) {
                 Some(stream) => stream,
                 None => return,
             };
@@ -418,6 +445,12 @@ impl Prioritize {
             // capacity, and so we shouldn't "transition" on it, but just evict
             // it and continue the loop.
             if !(stream.state.is_send_streaming() || stream.buffered_send_data > 0) {
+                // FERRUM PATCH 003: with no handle left, this queue was all that
+                // kept the stream. The caller may still be using it, so let
+                // `pop_frame` remove it, as it does other dangling streams.
+                if stream.is_released() {
+                    self.pending_send.push(&mut stream);
+                }
                 continue;
             }
 
@@ -534,6 +567,7 @@ impl Prioritize {
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
         counts: &mut Counts,
+        recv: &mut Recv,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
@@ -558,7 +592,7 @@ impl Prioritize {
                 self.try_assign_capacity(&mut stream);
             }
 
-            match self.pop_frame(buffer, store, max_frame_len, counts) {
+            match self.pop_frame(buffer, store, max_frame_len, counts, recv) {
                 Some(frame) => {
                     tracing::trace!(?frame, "writing");
 
@@ -589,22 +623,18 @@ impl Prioritize {
 
     /// FERRUM PATCH 003: ask for a stalled-send check now.
     pub fn request_stall_check(&mut self) {
-        self.stall_check = StallCheck::Due;
+        self.stall_check.due.store(true, atomic::Ordering::Release);
     }
 
     /// FERRUM PATCH 003: ask for one once the DATA frame in the codec has been
     /// written.
     pub fn request_stall_check_after_in_flight(&mut self) {
-        self.stall_check = StallCheck::AfterInFlight;
+        self.stall_check_after_in_flight = true;
     }
 
-    /// FERRUM PATCH 003: whether a check became due since the last call.
-    pub fn take_stall_check(&mut self) -> bool {
-        let due = self.stall_check == StallCheck::Due;
-        if due {
-            self.stall_check = StallCheck::Idle;
-        }
-        due
+    /// FERRUM PATCH 003: what `request_stall_check` sets.
+    pub fn stall_check(&self) -> Arc<StallCheck> {
+        Arc::clone(&self.stall_check)
     }
 
     pub fn reclaim_written_frame<T, B>(
@@ -665,8 +695,8 @@ impl Prioritize {
         let key = frame.payload().stream;
 
         // FERRUM PATCH 003: the frame a stalled-send check waited for is out.
-        if self.stall_check == StallCheck::AfterInFlight {
-            self.stall_check = StallCheck::Due;
+        if mem::take(&mut self.stall_check_after_in_flight) {
+            self.request_stall_check();
         }
 
         match mem::replace(&mut self.in_flight_data_frame, InFlightData::Nothing) {
@@ -761,6 +791,7 @@ impl Prioritize {
         store: &mut Store,
         max_len: usize,
         counts: &mut Counts,
+        recv: &mut Recv,
     ) -> Option<Frame<Prioritized<B>>>
     where
         B: Buf,
@@ -919,6 +950,13 @@ impl Prioritize {
 
                         let frame = frame::Reset::new(stream.id, reason);
                         Frame::Reset(frame)
+                    } else if stream.owes_early_reset(counts.peer()) {
+                        // FERRUM PATCH 003: the whole response is sent and the
+                        // client is still uploading. The stream was open until
+                        // now, so it is remembered from here.
+                        stream.set_reset(Reason::NO_ERROR, Initiator::Library);
+                        recv.enqueue_reset_expiration(&mut stream, counts);
+                        Frame::Reset(frame::Reset::new(stream.id, Reason::NO_ERROR))
                     } else {
                         // If the stream receives a RESET from the peer, it may have
                         // had data buffered to be sent, but all the frames are cleared
@@ -941,7 +979,10 @@ impl Prioritize {
                 self.last_opened_id = stream.id;
             }
 
-            if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
+            if !stream.pending_send.is_empty()
+                || stream.state.is_scheduled_reset()
+                || stream.owes_early_reset(counts.peer())
+            {
                 // TODO: Only requeue the sender IF it is ready to send
                 // the next frame. i.e. don't requeue it if the next
                 // frame is a data frame and the stream does not have

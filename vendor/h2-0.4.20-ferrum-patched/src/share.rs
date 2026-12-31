@@ -759,9 +759,11 @@ mod ferrum_assigned_capacity_tests {
         // While queued DATA is covered by assigned window (total_assigned > 0),
         // `reset_if_no_capacity` does not reset.
         let mut hook_ran = false;
-        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, true, Some(BUFFERED), || {
-            hook_ran = true;
-        }));
+        assert!(
+            !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(BUFFERED), || {
+                hook_ran = true;
+            })
+        );
         assert!(!hook_ran);
 
         drop(stream);
@@ -850,9 +852,11 @@ mod ferrum_assigned_capacity_tests {
 
         // With no progress (buffered == 512, assigned == 0), reset fires and
         // invokes `before_reset` before sending `RST_STREAM`.
-        assert!(stream.reset_if_no_capacity(Reason::CANCEL, true, Some(512), || {
-            hook_ran = true;
-        }));
+        assert!(
+            stream.reset_if_no_capacity(Reason::CANCEL, true, Some(512), || {
+                hook_ran = true;
+            })
+        );
         assert!(hook_ran);
 
         drop(stream);
@@ -907,9 +911,11 @@ mod ferrum_assigned_capacity_tests {
         assert_eq!(peer_reason, Some(Reason::REFUSED_STREAM));
 
         let mut hook_ran = false;
-        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
-            hook_ran = true;
-        }));
+        assert!(
+            !stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
+                hook_ran = true;
+            })
+        );
         assert!(!hook_ran);
         assert_eq!(
             match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
@@ -949,9 +955,7 @@ mod ferrum_assigned_capacity_tests {
             matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
         })
         .await;
-        let request = http::Request::get("https://example.com/")
-            .body(())
-            .unwrap();
+        let request = http::Request::get("https://example.com/").body(()).unwrap();
         let (mut resp_fut, mut stream) = client.send_request(request, true).unwrap();
 
         let mut got_response = false;
@@ -970,9 +974,11 @@ mod ferrum_assigned_capacity_tests {
         .await;
 
         let mut hook_ran = false;
-        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
-            hook_ran = true;
-        }));
+        assert!(
+            !stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
+                hook_ran = true;
+            })
+        );
         assert!(!hook_ran);
 
         drop(stream);
@@ -1002,21 +1008,64 @@ mod ferrum_assigned_capacity_tests {
         assert!(Pin::new(client).poll(&mut cx).is_pending());
     }
 
+    #[derive(Default)]
+    struct Woken(std::sync::atomic::AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// The parts of a connection holding one finished response whose DATA is
     /// still queued, with its `SendStream` gone.
     struct Stranded {
         server: ServerConn,
         client: ClientConn,
         body: crate::RecvStream,
-        // Keeps the client connection open.
-        _requests: crate::client::SendRequest<Bytes>,
+        // The client's half of the request, unfinished in an early response.
+        upload: SendStream<Bytes>,
+        // Also keeps the client connection open.
+        requests: crate::client::SendRequest<Bytes>,
+    }
+
+    struct Setup {
+        exempt: bool,
+        /// Whether the client ends its request, or is still uploading when
+        /// the response ends.
+        request_ended: bool,
+        io_size: usize,
+        /// The client's first stream window, and its largest frame.
+        window: usize,
+        server: crate::server::Builder,
+    }
+
+    impl Default for Setup {
+        fn default() -> Self {
+            Setup {
+                exempt: false,
+                request_ended: true,
+                io_size: 1 << 20,
+                window: TAIL,
+                server: crate::server::Builder::new(),
+            }
+        }
+    }
+
+    impl Setup {
+        fn early_response() -> Self {
+            Setup {
+                request_ended: false,
+                ..Setup::default()
+            }
+        }
     }
 
     impl Stranded {
         /// The client lowers its stream window from `TAIL` to zero before the
         /// server writes any of the queued DATA.
-        async fn new(exempt: bool) -> Self {
-            let (mut stranded, mut stream) = Self::open(exempt).await;
+        async fn new(setup: Setup) -> Self {
+            let (mut stranded, mut stream) = Self::open(setup).await;
             // Queued while window covers it; the connection then reads the
             // SETTINGS before it writes the DATA.
             stream.reserve_capacity(TAIL);
@@ -1031,21 +1080,20 @@ mod ferrum_assigned_capacity_tests {
         }
 
         /// A response whose head the client has, with no DATA queued yet.
-        async fn open(exempt: bool) -> (Self, SendStream<Bytes>) {
-            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+        async fn open(setup: Setup) -> (Self, SendStream<Bytes>) {
+            let (client_io, server_io) = tokio::io::duplex(setup.io_size);
             let (client, server) = tokio::join!(
                 crate::client::Builder::new()
-                    .initial_window_size(TAIL as u32)
+                    .initial_window_size(setup.window as u32)
+                    .max_frame_size(setup.window.max(1 << 14) as u32)
                     .handshake::<_, Bytes>(client_io),
-                crate::server::handshake(server_io),
+                setup.server.handshake::<_, Bytes>(server_io),
             );
             let (mut requests, mut client) = client.unwrap();
             let mut server: ServerConn = server.unwrap();
 
-            let request = http::Request::get("https://example.com/")
-                .body(())
-                .unwrap();
-            let (response, _) = requests.send_request(request, true).unwrap();
+            let request = http::Request::get("https://example.com/").body(()).unwrap();
+            let (response, upload) = requests.send_request(request, setup.request_ended).unwrap();
             let mut respond = None;
             for _ in 0..16 {
                 poll_client(&mut client);
@@ -1055,7 +1103,7 @@ mod ferrum_assigned_capacity_tests {
                 .expect("the request arrives")
                 .send_response(http::Response::new(()), false)
                 .unwrap();
-            if exempt {
+            if setup.exempt {
                 stream.exempt_from_stall_resets();
             }
             assert!(poll_server(&mut server).is_none());
@@ -1066,7 +1114,8 @@ mod ferrum_assigned_capacity_tests {
                 server,
                 client,
                 body,
-                _requests: requests,
+                upload,
+                requests,
             };
             (stranded, stream)
         }
@@ -1105,7 +1154,7 @@ mod ferrum_assigned_capacity_tests {
     /// after a whole bound without window, never sooner.
     #[tokio::test]
     async fn a_tail_whose_window_was_taken_back_is_reset_after_the_bound() {
-        let mut tail = Stranded::new(false).await;
+        let mut tail = Stranded::new(Setup::default()).await;
         assert!(tail.server.take_stalled_send_check());
         assert!(!tail.server.take_stalled_send_check(), "reported once");
 
@@ -1123,7 +1172,7 @@ mod ferrum_assigned_capacity_tests {
     /// its own start.
     #[tokio::test]
     async fn window_given_back_ends_the_stall_of_a_tail() {
-        let mut tail = Stranded::new(false).await;
+        let mut tail = Stranded::new(Setup::default()).await;
         let start = Instant::now();
         assert_eq!(tail.check(start), Some(start + BOUND));
 
@@ -1147,20 +1196,13 @@ mod ferrum_assigned_capacity_tests {
     /// queueing the DATA must, and must wake the connection to look.
     #[tokio::test]
     async fn data_queued_just_after_its_window_was_taken_back_is_reported() {
-        struct Woken(std::sync::atomic::AtomicBool);
-        impl std::task::Wake for Woken {
-            fn wake(self: Arc<Self>) {
-                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-
-        let (mut tail, mut stream) = Stranded::open(false).await;
+        let (mut tail, mut stream) = Stranded::open(Setup::default()).await;
         stream.reserve_capacity(TAIL);
         assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
         tail.set_window(0);
         assert!(!tail.server.take_stalled_send_check(), "nothing is queued");
 
-        let woken = Arc::new(Woken(Default::default()));
+        let woken = Arc::new(Woken::default());
         let waker = std::task::Waker::from(Arc::clone(&woken));
         let mut cx = Context::from_waker(&waker);
         assert!(tail.server.poll_accept(&mut cx).is_pending());
@@ -1181,13 +1223,319 @@ mod ferrum_assigned_capacity_tests {
     /// A stream that opted out (a tunnel) is neither reported nor reset.
     #[tokio::test]
     async fn an_exempt_stream_is_never_reset_for_a_stall() {
-        let mut tail = Stranded::new(true).await;
+        let mut tail = Stranded::new(Setup {
+            exempt: true,
+            ..Setup::default()
+        })
+        .await;
         assert!(!tail.server.take_stalled_send_check());
         let start = Instant::now();
         for bounds in 0..3 {
             assert_eq!(tail.check(start + BOUND * bounds), None);
         }
         assert_eq!(tail.received(), (0, None));
+    }
+
+    /// A server may end its response while the client still uploads. h2 then
+    /// owes the client a `NO_ERROR` reset after the queued DATA, and the bound
+    /// must still reach that DATA.
+    #[tokio::test]
+    async fn an_early_response_whose_window_was_taken_back_is_reset_after_the_bound() {
+        let mut tail = Stranded::new(Setup::early_response()).await;
+        assert!(tail.server.take_stalled_send_check());
+        assert_eq!(tail.server.stream_counts_for_test().0, 1);
+
+        let start = Instant::now();
+        assert_eq!(tail.check(start), Some(start + BOUND));
+        assert_eq!(tail.received(), (0, None));
+        assert_eq!(tail.check(start + BOUND), None);
+        assert_eq!(tail.received(), (0, Some(Reason::CANCEL)));
+        assert_eq!(tail.server.stream_counts_for_test().0, 0);
+    }
+
+    /// An early response whose window comes back is delivered whole, and only
+    /// then does a reset tell the client to stop uploading.
+    #[tokio::test]
+    async fn an_early_response_whose_window_returns_ends_with_no_error() {
+        let mut tail = Stranded::new(Setup::early_response()).await;
+        let start = Instant::now();
+        assert_eq!(tail.check(start), Some(start + BOUND));
+        tail.set_window(TAIL);
+        assert_eq!(tail.check(start + BOUND), None);
+        assert_eq!(tail.received().0, TAIL);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            tail.upload.poll_reset(&mut cx),
+            Poll::Ready(Ok(Reason::NO_ERROR))
+        ));
+        assert_eq!(tail.server.stream_counts_for_test().0, 0);
+    }
+
+    /// The client gives up on an early response whose DATA has no window. The
+    /// stream is in no send queue then, and must still give up its slot.
+    #[tokio::test]
+    async fn a_client_reset_of_a_stranded_early_response_frees_its_slot() {
+        let mut tail = Stranded::new(Setup::early_response()).await;
+        assert_eq!(tail.server.stream_counts_for_test().0, 1);
+        tail.upload.send_reset(Reason::CANCEL);
+        poll_client(&mut tail.client);
+        assert!(poll_server(&mut tail.server).is_none());
+        assert_eq!(tail.server.stream_counts_for_test().0, 0);
+    }
+
+    /// The client finishes its upload before the early response is sent. That
+    /// is a clean end of the stream, with nothing left to reset or remember.
+    #[tokio::test]
+    async fn an_upload_that_ends_before_the_early_response_is_sent_needs_no_reset() {
+        for trailers in [false, true] {
+            let mut tail = Stranded::new(Setup::early_response()).await;
+            if trailers {
+                tail.upload.send_trailers(http::HeaderMap::new()).unwrap();
+            } else {
+                tail.upload.send_data(Bytes::new(), true).unwrap();
+            }
+            tail.set_window(TAIL);
+            assert_eq!(tail.received(), (TAIL, None));
+            assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
+            assert_eq!(tail.server.held_for_test(), (0, 0));
+        }
+    }
+
+    /// The same when the client's connection ends instead of the stream.
+    #[tokio::test]
+    async fn a_closed_connection_leaves_no_stranded_early_response_counted() {
+        let tail = Stranded::new(Setup::early_response()).await;
+        let Stranded {
+            mut server,
+            client,
+            body,
+            upload,
+            requests,
+        } = tail;
+        drop((client, body, upload, requests));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        while let Poll::Ready(Some(_)) = server.poll_accept(&mut cx) {}
+        assert_eq!(server.stream_counts_for_test(), (0, 0));
+    }
+
+    /// h2 remembers a stream it reset for a while, in a limited number of
+    /// places. An early response takes one only once its reset is sent, however
+    /// long it waited for window, and then gives it back.
+    #[tokio::test]
+    async fn an_early_response_is_remembered_from_when_its_reset_is_sent() {
+        const MEMORY: Duration = Duration::from_millis(400);
+        let mut server = crate::server::Builder::new();
+        server.reset_stream_duration(MEMORY);
+        let mut tail = Stranded::new(Setup {
+            server,
+            ..Setup::early_response()
+        })
+        .await;
+        std::thread::sleep(MEMORY * 5 / 4);
+        assert!(poll_server(&mut tail.server).is_none());
+        assert_eq!(tail.server.stream_counts_for_test(), (1, 0));
+
+        tail.set_window(TAIL);
+        assert_eq!(tail.server.stream_counts_for_test(), (0, 1));
+        std::thread::sleep(MEMORY * 5 / 4);
+        assert!(poll_server(&mut tail.server).is_none());
+        assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
+    }
+
+    /// The client's request trailers can cross the reset of an early response.
+    /// h2 must still know the stream then, however long the response waited
+    /// for window: trailers for a forgotten stream are a connection error,
+    /// which would take every other stream down too.
+    #[tokio::test]
+    async fn trailers_that_cross_a_late_reset_do_not_break_the_connection() {
+        const MEMORY: Duration = Duration::from_millis(400);
+        let mut server = crate::server::Builder::new();
+        server.reset_stream_duration(MEMORY);
+        let mut tail = Stranded::new(Setup {
+            server,
+            io_size: 4096,
+            ..Setup::early_response()
+        })
+        .await;
+        std::thread::sleep(MEMORY * 5 / 4);
+        assert!(poll_server(&mut tail.server).is_none());
+
+        // The client gives window back and then sends trailers that do not fit
+        // the transport. The server reads the SETTINGS and part of the
+        // trailers, so it sends the DATA and the reset before it has them all.
+        tail.client.set_initial_window_size(TAIL as u32).unwrap();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-fill", "~".repeat(3000).parse().unwrap());
+        tail.upload.send_trailers(trailers).unwrap();
+        poll_client(&mut tail.client);
+        assert!(poll_server(&mut tail.server).is_none());
+        assert_eq!(
+            tail.server.stream_counts_for_test().0,
+            0,
+            "the reset is sent"
+        );
+        std::thread::sleep(MEMORY / 2);
+        assert!(poll_server(&mut tail.server).is_none());
+        for _ in 0..8 {
+            poll_client(&mut tail.client);
+            assert!(poll_server(&mut tail.server).is_none());
+        }
+
+        let next = http::Request::get("https://example.com/").body(()).unwrap();
+        let _next = tail.requests.send_request(next, true).unwrap();
+        poll_client(&mut tail.client);
+        assert!(
+            poll_server(&mut tail.server).is_some(),
+            "the connection still serves requests"
+        );
+    }
+
+    /// The same while the transport takes the last DATA: h2 has no DATA left to
+    /// send then, only the reset, and must still know the stream.
+    #[tokio::test]
+    async fn trailers_that_arrive_before_a_blocked_reset_do_not_break_the_connection() {
+        const MEMORY: Duration = Duration::from_millis(20);
+        // Too large for the codec to copy, so nothing follows it until the
+        // transport has taken it.
+        const LARGE: usize = 65_535;
+        for (places, late_drop) in [(0, false), (50, false), (0, true)] {
+            let mut server = crate::server::Builder::new();
+            server.reset_stream_duration(MEMORY);
+            server.max_concurrent_reset_streams(places);
+            let (mut tail, mut stream) = Stranded::open(Setup {
+                server,
+                io_size: 4096,
+                window: LARGE,
+                ..Setup::early_response()
+            })
+            .await;
+            stream.reserve_capacity(LARGE);
+            assert_eq!(stream.capacity_and_assigned().1, LARGE);
+            stream
+                .send_data(Bytes::from(vec![b'l'; LARGE]), true)
+                .unwrap();
+            // The handle can go before h2 takes the DATA, or while the codec
+            // still writes it.
+            if late_drop {
+                assert!(poll_server(&mut tail.server).is_none());
+            }
+            drop(stream);
+            assert!(poll_server(&mut tail.server).is_none());
+            std::thread::sleep(MEMORY * 2);
+            assert!(poll_server(&mut tail.server).is_none());
+            assert_eq!(tail.server.stream_counts_for_test(), (1, 0));
+
+            tail.upload.send_trailers(http::HeaderMap::new()).unwrap();
+            for _ in 0..64 {
+                poll_client(&mut tail.client);
+                assert!(poll_server(&mut tail.server).is_none());
+                // The transport stops once a task's turn is used up.
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(tail.received(), (LARGE, None));
+            assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
+            assert_eq!(tail.server.held_for_test(), (0, 0));
+        }
+    }
+
+    /// A finished response can wait for connection window that another stream
+    /// holds. If the client resets it then, h2 must still free it once that
+    /// window comes back: its handle is gone and nothing else will.
+    #[tokio::test]
+    async fn a_reset_response_that_waited_for_connection_window_is_freed() {
+        let (mut tail, mut stream) = Stranded::open(Setup {
+            window: 65_535,
+            ..Setup::early_response()
+        })
+        .await;
+        let other = http::Request::get("https://example.com/").body(()).unwrap();
+        let _other = tail.requests.send_request(other, true).unwrap();
+        poll_client(&mut tail.client);
+        let mut holder = poll_server(&mut tail.server)
+            .expect("the second request arrives")
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        holder.reserve_capacity(65_535);
+        assert_eq!(holder.capacity_and_assigned().1, 65_535);
+
+        stream
+            .send_data(Bytes::from(vec![b't'; TAIL]), true)
+            .unwrap();
+        drop(stream);
+        assert!(poll_server(&mut tail.server).is_none());
+        tail.upload.send_reset(Reason::CANCEL);
+        poll_client(&mut tail.client);
+        assert!(poll_server(&mut tail.server).is_none());
+        assert_eq!(tail.server.stream_counts_for_test().0, 1);
+
+        holder.reserve_capacity(0);
+        assert!(poll_server(&mut tail.server).is_none());
+        assert_eq!(tail.server.held_for_test().0, 1, "only the other stream");
+    }
+
+    /// The client still learns of an early response's end when h2 has no place
+    /// to remember the reset.
+    #[tokio::test]
+    async fn an_early_response_is_reset_without_a_place_to_remember_it() {
+        let mut server = crate::server::Builder::new();
+        server.max_concurrent_reset_streams(0);
+        let mut tail = Stranded::new(Setup {
+            server,
+            ..Setup::early_response()
+        })
+        .await;
+        tail.set_window(TAIL);
+        assert_eq!(tail.received().0, TAIL);
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(
+            tail.upload.poll_reset(&mut cx),
+            Poll::Ready(Ok(Reason::NO_ERROR))
+        ));
+        assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
+        assert_eq!(tail.server.held_for_test(), (0, 0));
+    }
+
+    /// The report does not wait for the transport: another stream's frames can
+    /// keep the codec busy while DATA is queued without window.
+    #[tokio::test]
+    async fn a_stall_is_reported_while_the_transport_is_blocked() {
+        let (mut tail, mut stream) = Stranded::open(Setup {
+            io_size: 4096,
+            ..Setup::default()
+        })
+        .await;
+        let other = http::Request::get("https://example.com/").body(()).unwrap();
+        let _other = tail.requests.send_request(other, true).unwrap();
+        poll_client(&mut tail.client);
+        let mut other = poll_server(&mut tail.server).expect("the second request arrives");
+        stream.reserve_capacity(TAIL);
+        assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
+        tail.set_window(0);
+
+        // The client stops reading, and the other response's head fills the
+        // codec and the transport.
+        let head = http::Response::builder()
+            .header("x-fill", "~".repeat(16_000))
+            .body(())
+            .unwrap();
+        let _other_stream = other.send_response(head, false).unwrap();
+        let woken = Arc::new(Woken::default());
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        assert!(tail
+            .server
+            .poll_accept(&mut Context::from_waker(&waker))
+            .is_pending());
+        assert!(!tail.server.take_stalled_send_check());
+
+        assert!(!woken.0.load(std::sync::atomic::Ordering::SeqCst));
+        stream
+            .send_data(Bytes::from(vec![b't'; TAIL]), true)
+            .unwrap();
+        assert!(
+            woken.0.load(std::sync::atomic::Ordering::SeqCst),
+            "the connection is woken although the transport is blocked"
+        );
+        assert!(tail.server.take_stalled_send_check());
     }
 
     fn poll_ready_now<B: Buf>(

@@ -129,13 +129,23 @@ The connection times that case (`Serving::poll_queued_stalls` in
 
 - `take_stalled_send_check()` reports that such a SETTINGS left queued DATA
   without window, or that a response queued DATA just after its window went. It
-  reads one field and takes no lock, and it is all that a connection pays until
+  reads one flag and takes no lock, and it is all that a connection pays until
   a client does this. While a check waits for a DATA frame the codec was still
   writing, it also reports that the frame is out, so a stall counts from there;
 - `reset_stalled_sends()` then resets with `CANCEL` each stream whose queued
   DATA has had no window for a whole bound, under h2's streams lock, so a
   `WINDOW_UPDATE` never loses to the bound. It returns when to look again. The
   connection keeps one sleep for that until window covers all queued DATA.
+
+The bound is a minimum, not an exact deadline. A stall counts from when the
+connection first finds it, and while some window is left it looks again one bound
+later, so a reset comes between one and about two bounds after the window ran
+out. h2 also counts DATA it has copied into its write buffer (about 64 KiB) as
+sent, so on a transport that takes longer than the bound to drain that buffer, the
+clock can run before the client has the bytes it would answer.
+
+The bound also applies to a response that ends before its request. h2 patch 003
+sends the `NO_ERROR` reset for the request only after the response.
 
 DATA with window waits only on the transport, which is bounded below hyper, and
 never trips this bound. A stream that carries an accepted CONNECT is no response
@@ -191,6 +201,8 @@ h2 client on tokio's paused clock:
   window covers part of the tail. That part arrives, then the stream is reset;
 - `a_queued_tail_whose_window_returns_in_time_is_delivered`: a shrunken window
   that keeps reopening within the bound delivers the whole tail;
+- `a_queued_tail_of_an_early_response_is_reset_too`: the same bound for a
+  response that ends while the client is still uploading;
 - `queued_data_while_body_is_pending_with_exact_window_survives_transport_backpressure`
   and `queued_eos_tail_with_exact_window_survives_transport_backpressure`:
   covered DATA behind a blocked transport is never reset;
