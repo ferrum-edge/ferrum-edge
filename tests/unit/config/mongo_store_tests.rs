@@ -3304,11 +3304,12 @@ fn transactional_bulk_writes_record_their_changes_in_batches() {
     );
     assert!(recorder.contains(".insert_many(docs)"));
 
-    // Trust bundles and API specs are one record each and keep the single form.
+    // A trust bundle and an unchanged deployment are one record each and keep
+    // the single form.
     for (marker, batches, singles) in [
         (
             "        async fn write_atomic_batch_graph_in_session(",
-            1,
+            4,
             1,
         ),
         (

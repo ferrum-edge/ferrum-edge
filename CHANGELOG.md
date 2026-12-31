@@ -10,10 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Large configuration writes to a MongoDB replica set make fewer round trips.** `POST /batch`, a restore, a namespace
-  rename, clearing a namespace and replacing an API spec deployment now record their changes for the gateways in a few
-  operations. Before, each resource took two operations of its own, one after the other in the same transaction, while
-  the counter that all namespaces share stayed locked. What the gateways load does not change. A standalone MongoDB
-  server is not affected.
+  rename, clearing a namespace and a guarded (`deployment-v1`) change of an API spec deployment now record their changes
+  for the gateways in a few operations. Before, each resource took two operations of its own, one after the other in
+  the same transaction, while the counter that all namespaces share stayed locked. What the gateways load does not
+  change. A standalone MongoDB server is not affected.
 
 ## [1.7.0] - 2026-12-31
 
