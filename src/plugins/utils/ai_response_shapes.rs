@@ -27,6 +27,8 @@ use std::collections::BTreeMap;
 use super::ai_message_shapes::{TextPath, one_or_many};
 use super::ai_request_schemas::Position;
 use super::sse::is_gemini_stream_frame;
+use crate::plugins::request_termination::xml_escape;
+use crate::plugins::waf::html_entity_decode;
 
 /// Media types whose body is a sequence of JSON documents: newline-delimited
 /// JSON under its various labels (Ollama sends `application/x-ndjson`), and
@@ -534,16 +536,17 @@ pub fn cited_answer_parts_mut(block: &mut Value) -> &mut [Value] {
 /// The parts of a content array in the order a client shows them. An answer that
 /// cites is split into plain and cited parts, so a cited part continues the text
 /// of the part before it.
-pub fn answer_parts(blocks: &[Value]) -> impl Iterator<Item = &Value> {
-    blocks.iter().flat_map(|block| {
+///
+/// A block with cited parts is itself a part only if the caller `reads_text` in
+/// it, so that a member beside `citationsContent` neither hides a text nor comes
+/// between two parts of the answer.
+pub fn answer_parts(
+    blocks: &[Value],
+    reads_text: impl Fn(&Value) -> bool,
+) -> impl Iterator<Item = &Value> {
+    blocks.iter().flat_map(move |block| {
         let cited = cited_answer_parts(block);
-        // Another member must not hide a text of the block.
-        let has_text = || {
-            CONTENT_PART_TEXT_MEMBERS
-                .iter()
-                .any(|name| block.get(*name).is_some())
-        };
-        (cited.is_empty() || has_text())
+        (cited.is_empty() || reads_text(block))
             .then_some(block)
             .into_iter()
             .chain(cited)
@@ -557,12 +560,20 @@ pub fn answer_parts(blocks: &[Value]) -> impl Iterator<Item = &Value> {
 /// An entry of another kind in a list called `content` can have `citations` that
 /// no model wrote, so only those of a text block are read.
 pub fn visit_block_citations<'a>(block: &'a Value, visit: &mut impl FnMut(&TextPath<'_>, &'a str)) {
-    let root = TextPath::ROOT;
     if is_text_block(block) {
-        visit_citations(block.get("citations"), &root.member("citations"), visit);
+        let path = TextPath::ROOT.member("citations");
+        visit_citations(block.get("citations"), &path, visit);
     }
+    visit_cited_answer_sources(block, visit);
+}
+
+/// The part of [`visit_block_citations`] for a Bedrock Converse block.
+pub fn visit_cited_answer_sources<'a>(
+    block: &'a Value,
+    visit: &mut impl FnMut(&TextPath<'_>, &'a str),
+) {
     if let Some(cited) = block.get(BEDROCK_CITED_ANSWER) {
-        let path = root.member(BEDROCK_CITED_ANSWER);
+        let path = TextPath::ROOT.member(BEDROCK_CITED_ANSWER);
         visit_citations(cited.get("citations"), &path.member("citations"), visit);
     }
 }
@@ -652,6 +663,9 @@ fn is_source_plumbing(name: &str) -> bool {
     matches!(
         name,
         "id" | "key"
+            | "uri"
+            | "url"
+            | "token"
             | "domain"
             | "license"
             | "documentName"
@@ -660,89 +674,87 @@ fn is_source_plumbing(name: &str) -> bool {
             | "file_search_store"
             | "sdkBlob"
             | "sdk_blob"
-    ) || ["uri", "Uri", "Id", "_id", "Token", "_token"]
+    ) || ["Uri", "_uri", "Url", "_url", "Id", "_id", "Token", "_token"]
         .iter()
         .any(|suffix| name.ends_with(suffix))
 }
 
 /// Visit every text that a Gemini candidate holds beside its `content` to say
-/// where the answer comes from, with its path below the candidate: the titles
-/// and passages of its sources, the searches it ran, and the parts of the answer
-/// that a source supports.
+/// where the answer comes from, with the member of the candidate that holds it:
+/// the titles and passages of its sources, the searches it ran, and the parts of
+/// the answer that a source supports.
+///
+/// The names below that member can come from the document, so they are no part of
+/// what a caller may report.
 pub fn visit_candidate_sources<'a>(
     candidate: &'a Value,
-    visit: &mut impl FnMut(&TextPath<'_>, CandidateText, &'a str),
+    visit: &mut impl FnMut(&'static str, CandidateText, Cow<'a, str>),
 ) {
-    let root = TextPath::ROOT;
-    for name in CANDIDATE_SOURCE_MEMBERS {
-        let members = candidate.get(name).and_then(Value::as_object);
-        let path = root.member(name);
+    for holder in CANDIDATE_SOURCE_MEMBERS {
+        let members = candidate.get(holder).and_then(Value::as_object);
         for (name, member) in members.into_iter().flatten() {
-            if is_source_plumbing(name) {
-                continue;
-            }
-            let path = path.member(name);
             let supports = member
                 .as_array()
                 .filter(|_| GROUNDING_SUPPORT_KEYS.contains(&name.as_str()));
             let Some(supports) = supports else {
-                visit_source_strings(member, &path, &mut |path, text| {
-                    visit(path, CandidateText::Source, text);
+                visit_source_member(name, member, &mut |text| {
+                    visit(holder, CandidateText::Source, text);
                 });
                 continue;
             };
-            for (index, support) in supports.iter().enumerate() {
+            for support in supports {
                 let copy = repeated_answer(candidate, support);
-                visit_source_strings(support, &path.index(index), &mut |path, text| {
-                    let kind = if copy == Some(text) {
+                visit_source_strings(support, &mut |text| {
+                    // Another string of the entry can only look like the copy.
+                    let is_copy = copy.is_some_and(|copy| std::ptr::eq(copy, &*text));
+                    let kind = if is_copy {
                         CandidateText::AnswerCopy
                     } else {
                         CandidateText::Source
                     };
-                    visit(path, kind, text);
+                    visit(holder, kind, text);
                 });
             }
         }
     }
 }
 
-fn visit_source_strings<'a>(
-    value: &'a Value,
-    path: &TextPath<'_>,
-    visit: &mut dyn FnMut(&TextPath<'_>, &'a str),
-) {
+fn visit_source_strings<'a>(value: &'a Value, visit: &mut dyn FnMut(Cow<'a, str>)) {
     match value {
-        Value::String(text) => visit(path, text),
+        Value::String(text) => visit(Cow::Borrowed(text)),
         Value::Array(items) => {
-            for (index, item) in items.iter().enumerate() {
-                visit_source_strings(item, &path.index(index), visit);
+            for item in items {
+                visit_source_strings(item, visit);
             }
         }
         Value::Object(members) => {
             for (name, member) in members {
-                let path = path.member(name);
-                match member {
-                    Value::String(markup) if RENDERED_CONTENT_KEYS.contains(&name.as_str()) => {
-                        for (is_text, piece) in markup_pieces(markup) {
-                            if is_text {
-                                visit(&path, piece);
-                            }
-                        }
-                    }
-                    _ if is_source_plumbing(name) => {}
-                    _ => visit_source_strings(member, &path, visit),
-                }
+                visit_source_member(name, member, visit);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
     }
 }
 
+fn visit_source_member<'a>(name: &str, member: &'a Value, visit: &mut dyn FnMut(Cow<'a, str>)) {
+    match member {
+        Value::String(markup) if RENDERED_CONTENT_KEYS.contains(&name) => {
+            for (is_text, piece) in markup_pieces(markup) {
+                if is_text {
+                    visit(html_entity_decode(piece));
+                }
+            }
+        }
+        _ if is_source_plumbing(name) => {}
+        _ => visit_source_strings(member, visit),
+    }
+}
+
 /// Rewriting twin of [`visit_candidate_sources`]: every value it hands over is a
 /// string.
 pub fn visit_candidate_sources_mut(candidate: &mut Value, visit: &mut impl FnMut(&mut Value)) {
-    for name in CANDIDATE_SOURCE_MEMBERS {
-        if let Some(sources) = candidate.get_mut(name).filter(|value| value.is_object()) {
+    for holder in CANDIDATE_SOURCE_MEMBERS {
+        if let Some(sources) = candidate.get_mut(holder).filter(|value| value.is_object()) {
             visit_source_strings_mut(sources, visit);
         }
     }
@@ -795,30 +807,23 @@ fn repeated_answer<'a>(candidate: &Value, support: &'a Value) -> Option<&'a str>
 }
 
 /// Split HTML into what a page shows (`true`) and everything else: tags, whose
-/// attributes are links and drawings, the content of a `style` element, and white
-/// space. A `<` that opens no tag, and an unfinished tag or style, is read as text,
-/// so that nothing can hide behind it.
+/// attributes are links and drawings, comments, the content of a `style` element,
+/// and white space. A `<` that opens no tag, and an unfinished tag, comment, or
+/// style, is read as text, so that nothing can hide behind it.
 fn markup_pieces(markup: &str) -> impl Iterator<Item = (bool, &str)> {
     let mut rest = markup;
     std::iter::from_fn(move || {
         if rest.is_empty() {
             return None;
         }
-        let markup_len = opens_tag(rest).then(|| {
-            let tag = rest.find('>')? + 1;
-            if !is_style_tag(&rest[..tag]) {
-                return Some(tag);
-            }
-            Some(tag + rest[tag..].find("</")?)
-        });
-        let (is_markup, len) = match markup_len {
-            Some(Some(len)) => (true, len),
-            Some(None) => (false, rest.len()),
-            None => {
-                let mut opens = rest.match_indices('<').map(|(index, _)| index);
-                let next = opens.find(|&index| index > 0);
-                (false, next.unwrap_or(rest.len()))
-            }
+        let (is_markup, len) = if !opens_tag(rest) {
+            let mut opens = rest.match_indices('<').map(|(index, _)| index);
+            let next = opens.find(|&index| index > 0);
+            (false, next.unwrap_or(rest.len()))
+        } else if let Some(len) = hidden_markup_len(rest) {
+            (true, len)
+        } else {
+            (false, rest.len())
         };
         let (piece, after) = rest.split_at(len);
         rest = after;
@@ -834,13 +839,74 @@ fn opens_tag(markup: &str) -> bool {
     })
 }
 
-/// Whether a complete tag opens a `style` element.
-fn is_style_tag(tag: &str) -> bool {
-    let name = tag
-        .trim_start_matches('<')
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .next();
-    name.is_some_and(|name| name.eq_ignore_ascii_case("style"))
+/// The length of the tag or comment that `markup` starts with, and of the content
+/// of a `style` element. `None` if it has no end.
+fn hidden_markup_len(markup: &str) -> Option<usize> {
+    if markup.starts_with("<!--") {
+        // `<!-->` is a whole comment, and `--!>` ends one too.
+        let rest = &markup["<!".len()..];
+        let ends = ["-->", "--!>"].map(|end| rest.find(end).map(|index| index + end.len()));
+        return Some("<!".len() + ends.into_iter().flatten().min()?);
+    }
+    let tag = tag_len(markup)?;
+    // In a drawing, `<style/>` has no content.
+    if !is_tag_name(&markup[1..tag], "style") || markup[..tag].ends_with("/>") {
+        return Some(tag);
+    }
+    let content = &markup[tag..];
+    let mut ends = content.match_indices("</").map(|(index, _)| index);
+    let end = ends.find(|index| is_tag_name(&content[index + 2..], "style"))?;
+    Some(tag + end)
+}
+
+/// Where [`tag_len`] is in a tag.
+enum TagPart {
+    TagName,
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeValue,
+    Unquoted,
+    Quoted(u8),
+}
+
+/// The length of the tag that `markup` starts with, as a browser reads it: only a
+/// `>` in a quoted attribute value does not end the tag.
+fn tag_len(markup: &str) -> Option<usize> {
+    let name = markup
+        .strip_prefix("</")
+        .or_else(|| markup.strip_prefix('<'))?;
+    if !name.starts_with(|next: char| next.is_ascii_alphabetic()) {
+        // `<!doctype>` and `<?xml?>` have no attributes.
+        return Some(markup.find('>')? + 1);
+    }
+    let mut part = TagPart::TagName;
+    for (index, &byte) in name.as_bytes().iter().enumerate() {
+        let is_space = byte.is_ascii_whitespace();
+        part = match part {
+            TagPart::Quoted(quote) if byte == quote => TagPart::BeforeName,
+            TagPart::Quoted(quote) => TagPart::Quoted(quote),
+            _ if byte == b'>' => return Some(markup.len() - name.len() + index + 1),
+            TagPart::BeforeValue if is_space => TagPart::BeforeValue,
+            TagPart::BeforeValue if matches!(byte, b'"' | b'\'') => TagPart::Quoted(byte),
+            TagPart::BeforeValue => TagPart::Unquoted,
+            TagPart::Unquoted if !is_space => TagPart::Unquoted,
+            TagPart::Name | TagPart::AfterName if byte == b'=' => TagPart::BeforeValue,
+            TagPart::Name | TagPart::AfterName if is_space => TagPart::AfterName,
+            TagPart::TagName if !is_space && byte != b'/' => TagPart::TagName,
+            _ if is_space || byte == b'/' => TagPart::BeforeName,
+            _ => TagPart::Name,
+        };
+    }
+    None
+}
+
+/// Whether the name that `tag` starts with is `name`.
+fn is_tag_name(tag: &str, name: &str) -> bool {
+    let end = |next: char| next.is_ascii_whitespace() || matches!(next, '/' | '>');
+    tag.split(end)
+        .next()
+        .is_some_and(|start| start.eq_ignore_ascii_case(name))
 }
 
 /// Hand every text that `markup` shows to `visit`, and put back what it leaves.
@@ -851,9 +917,14 @@ fn rewrite_markup(markup: &mut String, visit: &mut dyn FnMut(&mut Value)) {
             rewritten.push_str(piece);
             continue;
         }
-        let mut text = Value::String(piece.to_string());
+        let shown = html_entity_decode(piece);
+        let mut text = Value::String(shown.to_string());
         visit(&mut text);
-        rewritten.push_str(text.as_str().unwrap_or_default());
+        match text.as_str() {
+            Some(text) if text == shown => rewritten.push_str(piece),
+            Some(text) => rewritten.push_str(&xml_escape(text)),
+            None => {}
+        }
     }
     if rewritten != *markup {
         *markup = rewritten;

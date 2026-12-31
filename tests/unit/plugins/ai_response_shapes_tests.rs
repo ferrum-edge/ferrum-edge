@@ -383,12 +383,14 @@ fn a_citation_repeats_and_names_its_source() {
 }
 
 /// A cited part continues the text of the part before it, and nothing else in its
-/// block hides it.
+/// block hides it or comes between.
 #[test]
 fn the_cited_parts_of_an_answer_are_among_its_other_parts() {
     let cited = |parts: Value| json!({"citationsContent": {"content": parts}});
     let mut both = cited(json!([{"text": "e"}]));
     both["text"] = json!("d");
+    let mut unset = cited(json!([{"text": "g"}]));
+    unset["text"] = Value::Null;
     let blocks = [
         json!({"text": "a"}),
         cited(json!([{"text": "b"}, {"text": "c"}])),
@@ -396,10 +398,16 @@ fn the_cited_parts_of_an_answer_are_among_its_other_parts() {
         json!({"toolUse": {}}),
         cited(json!([])),
         json!("f"),
+        unset,
     ];
-    let texts: Vec<Option<&str>> = answer_parts(&blocks)
-        .map(|part| part.get("text").unwrap_or(part).as_str())
+    let text = |part: &Value| {
+        let text = part.get("text").unwrap_or(part).as_str();
+        text.map(str::to_string)
+    };
+    let read: Vec<Option<String>> = answer_parts(&blocks, |part| text(part).is_some())
+        .map(text)
         .collect();
+    let texts: Vec<Option<&str>> = read.iter().map(Option::as_deref).collect();
     assert_eq!(
         texts,
         [
@@ -410,17 +418,19 @@ fn the_cited_parts_of_an_answer_are_among_its_other_parts() {
             Some("e"),
             None,
             None,
-            Some("f")
+            Some("f"),
+            Some("g")
         ]
     );
 }
 
-/// The texts that say where the answer of `candidate` comes from, with their
-/// paths. The rewriting twin must be handed the same ones.
-fn source_texts(candidate: &Value) -> Vec<(CandidateText, String, String)> {
+/// The texts that say where the answer of `candidate` comes from, with the member
+/// of the candidate that holds them. The rewriting twin must be handed the same
+/// ones.
+fn source_texts(candidate: &Value) -> Vec<(CandidateText, &'static str, String)> {
     let mut read = Vec::new();
-    visit_candidate_sources(candidate, &mut |path, kind, text| {
-        read.push((kind, path.to_string(), text.to_string()));
+    visit_candidate_sources(candidate, &mut |member, kind, text| {
+        read.push((kind, member, text.to_string()));
     });
     let mut rewritten = Vec::new();
     visit_candidate_sources_mut(&mut candidate.clone(), &mut |text| {
@@ -461,24 +471,17 @@ fn a_gemini_candidate_names_its_sources() {
     });
     let mut read = source_texts(&candidate);
     read.sort_by(|a, b| a.2.cmp(&b.2));
-    let paths: Vec<&str> = read.iter().map(|(_, path, _)| path.as_str()).collect();
-    assert_eq!(
-        paths,
-        [
-            ".groundingMetadata.webSearchQueries[0]",
-            ".groundingMetadata.groundingChunks[0].web.title",
-            ".groundingMetadata.groundingChunks[1].image.title",
-            ".groundingMetadata.groundingChunks[2].retrievedContext.title",
-            ".groundingMetadata.groundingChunks[2].retrievedContext.text",
-            ".groundingMetadata.groundingChunks[2].retrievedContext.customMetadata[0].stringListValue.values[0]",
-            ".groundingMetadata.groundingChunks[3].maps.title",
-            ".groundingMetadata.groundingChunks[3].maps.text",
-            ".groundingMetadata.groundingChunks[3].maps.placeAnswerSources.reviewSnippets[0].title",
-            ".groundingMetadata.searchEntryPoint.renderedContent",
-            ".citationMetadata.citations[0].title",
-        ]
-    );
+    let texts: String = read.iter().map(|(_, _, text)| text.as_str()).collect();
+    assert_eq!(texts, "abcdefghijk");
     assert!(read.iter().all(|(kind, _, _)| *kind == Source));
+    // A caller may report the member of the candidate, and no name below it.
+    for (_, member, text) in &read {
+        let expected = match text.as_str() {
+            "k" => "citationMetadata",
+            _ => "groundingMetadata",
+        };
+        assert_eq!(*member, expected, "{text}");
+    }
 
     // Positions count bytes, and a zero is left out.
     let support = |segment: Value| {
@@ -522,26 +525,32 @@ fn a_gemini_candidate_names_its_sources() {
         ),
         (json!({"text": "x"}), Source),
     ] {
-        let path = ".groundingMetadata.groundingSupports[0].segment.text";
         let mut read = support(segment.clone());
-        read.retain(|text| text.1 == path);
+        // Not a position given as a string.
+        read.retain(|(_, _, text)| segment["text"] == **text);
         assert_eq!(read.len(), 1, "{segment}");
         assert_eq!(read[0].0, kind, "{segment}");
     }
     // Only the text of the segment repeats the answer.
     let mut candidate = candidate.clone();
     candidate["groundingMetadata"] = json!({"grounding_supports": [
-        {"segment": {"end_index": 1, "text": "x"}, "note": "y"}
+        {"segment": {"end_index": 1, "text": "x"}, "note": "x"}
     ]});
     candidate["citationMetadata"] = Value::Null;
-    let mut kinds: Vec<_> = source_texts(&candidate)
+    let kinds: Vec<_> = source_texts(&candidate)
         .into_iter()
-        .map(|(kind, _, text)| (text, kind))
+        .map(|(kind, _, _)| kind)
         .collect();
-    kinds.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(kinds.len(), 2);
+    assert!(kinds.contains(&AnswerCopy) && kinds.contains(&Source));
+
+    // Links, identifiers, and tokens of a member that Google may add.
+    let added = json!({"groundingMetadata": {"added": [{
+        "url": "x", "pageUrl": "x", "page_url": "x", "token": "x", "next_token": "x", "note": "a"
+    }]}});
     assert_eq!(
-        kinds,
-        [("x".to_string(), AnswerCopy), ("y".to_string(), Source)]
+        source_texts(&added),
+        [(Source, "groundingMetadata", "a".to_string())]
     );
 
     for none in [
@@ -577,6 +586,43 @@ fn the_text_of_search_suggestions_is_read_and_rewritten_in_place() {
         ("<<b>é</b><", &["<", "é", "<"], "[seen]<b>[seen]</b>[seen]"),
         ("<!-- a -->é", &["é"], "<!-- a -->[seen]"),
         ("é<br>ü", &["é", "ü"], "[seen]<br>[seen]"),
+        // The name of a tag is all of it, and a drawing closes its `style` at once.
+        (
+            "<style-chip>a</style-chip>",
+            &["a"],
+            "<style-chip>[seen]</style-chip>",
+        ),
+        (
+            "<svg><style/><text>a</text></svg>",
+            &["a"],
+            "<svg><style/><text>[seen]</text></svg>",
+        ),
+        (
+            "<style>x</styled>x</b>x</Style >a",
+            &["a"],
+            "<style>x</styled>x</b>x</Style >[seen]",
+        ),
+        // Only a quoted value can hold the end of a tag.
+        (
+            "<a title=\"1 > 0\" href = '>'>a</a>",
+            &["a"],
+            "<a title=\"1 > 0\" href = '>'>[seen]</a>",
+        ),
+        ("<a b\"=x>a\"</a>", &["a\""], "<a b\"=x>[seen]</a>"),
+        ("<a b=c\">a\"</a>", &["a\""], "<a b=c\">[seen]</a>"),
+        ("<a \"b>a\"</a>", &["a\""], "<a \"b>[seen]</a>"),
+        ("<a b='>a", &["<a b='>a"], "[seen]"),
+        ("<br/>a", &["a"], "<br/>[seen]"),
+        ("<!doctype html>a", &["a"], "<!doctype html>[seen]"),
+        ("<!-- x > x -->a", &["a"], "<!-- x > x -->[seen]"),
+        ("<!-->a<!--->b", &["a", "b"], "<!-->[seen]<!--->[seen]"),
+        (
+            "<!-- x --!>a<!-- x -->",
+            &["a"],
+            "<!-- x --!>[seen]<!-- x -->",
+        ),
+        ("<!-- a", &["<!-- a"], "[seen]"),
+        ("a &amp; b&#33;", &["a & b!"], "[seen]"),
         (
             "<svg><path d=\"M 1 2\"/></svg>\n",
             &[],
@@ -598,6 +644,32 @@ fn the_text_of_search_suggestions_is_read_and_rewritten_in_place() {
             "{markup}"
         );
     }
+}
+
+/// What a page shows is written as HTML again, and only where it was rewritten.
+#[test]
+fn a_rewritten_search_suggestion_stays_markup() {
+    let markup = "<b>a &amp; b&nbsp;</b><i>c &lt; d</i>";
+    let mut candidate = json!({"groundingMetadata": {"renderedContent": markup}});
+    let rendered = |candidate: &Value| candidate["groundingMetadata"]["renderedContent"].clone();
+
+    visit_candidate_sources_mut(&mut candidate, &mut |_| {});
+    assert_eq!(rendered(&candidate), json!(markup));
+
+    visit_candidate_sources_mut(&mut candidate, &mut |text| {
+        if text == "c < d" {
+            *text = json!("<seen> & d");
+        }
+    });
+    assert_eq!(
+        rendered(&candidate),
+        json!("<b>a &amp; b&nbsp;</b><i>&lt;seen&gt; &amp; d</i>")
+    );
+    let texts: Vec<String> = source_texts(&candidate)
+        .into_iter()
+        .map(|(_, _, text)| text)
+        .collect();
+    assert_eq!(texts[1], "<seen> & d");
 }
 
 /// Only a Responses API document has a message in place of an answer. An error

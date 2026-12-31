@@ -26,15 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and searches in `groundingMetadata` and `citationMetadata`. `max_completion_length` of the guard counts the cited parts
   of a Bedrock answer, but no source. The firewall reads the Gemini sources through a new default path,
   `$.candidates[*].groundingMetadata`. An instance that lists `extraction.response_json_paths` itself does not read them
-  until you add it. The firewall sends this text to its embedding provider, and each different text counts towards the
-  limit of 1024 texts. See
+  until you add it. The firewall sends this text to its embedding provider, and in a buffered answer each different text
+  counts towards the limit of 1024 texts. See
   [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-the-sources-of-bedrock-and-gemini-answers).
 - **`ai_prompt_shield`, `ai_semantic_firewall` and `ai_request_guard` read more of an earlier answer in a request
   (Breaking).** They now read `citationsContent` of a Bedrock Converse block, and the `toolCall.args` and
   `toolResponse.response` of a Gemini part. The shield and the firewall also read the `citations[]` of an Anthropic text
   block. `max_prompt_characters` of the request guard does not count those, as Anthropic does not count them as input.
-  A request that spells one of these member names in another letter case is refused, as with the other names that the
-  plugins read. See
+  A request that spells one of these member names in another letter case is handled like one that does so with
+  [any other name](docs/plugins.md#member-names-in-another-letter-case) that the plugins read. See
   [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-what-an-earlier-answer-cites).
 - **`ai_tool_governor` refuses input after the end of a streamed call (Breaking).** With `mode: enforce`, a call of an
   Anthropic stream that gets input after its `content_block_stop`, or of a Cohere v2 stream after its `tool-call-end`, is
@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ai_semantic_cache`: a part of a Gemini request that has `toolCall` or `toolResponse` beside a `text` is compared
+  exactly, like one with `functionCall`.
 - `ai_response_guard` and `ai_semantic_firewall`: a Bedrock Converse answer that consists of cited parts alone is read. It
   was refused as an answer without readable text.
 - `ai_semantic_firewall`: a source that a Responses API stream cites again with other white space around its title is not

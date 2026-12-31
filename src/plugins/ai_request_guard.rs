@@ -141,7 +141,7 @@ use super::utils::ai_request_schemas::{
     replayed_tool_lists, request_conflict, structured_members, tool_lists,
 };
 use super::utils::ai_response_shapes::{
-    TOOL_CALL_WRAPPERS, cited_answer_parts, visit_block_citations,
+    TOOL_CALL_WRAPPERS, cited_answer_parts, visit_cited_answer_sources,
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
@@ -2382,7 +2382,7 @@ fn count_cited_answer(block: &Value, total: &mut u64) {
     for part in cited_answer_parts(block) {
         count_text_value(Some(part), total);
     }
-    visit_block_citations(block, &mut |_, text| add_chars(total, text));
+    visit_cited_answer_sources(block, &mut |_, text| add_chars(total, text));
 }
 
 /// Counts the tool exchange of a Cohere v1 body or history turn.

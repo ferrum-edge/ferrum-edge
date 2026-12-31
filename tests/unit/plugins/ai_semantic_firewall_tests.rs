@@ -13899,12 +13899,19 @@ async fn the_citations_of_a_converse_answer_are_separate_texts() {
             {"title": title, "sourceContent": [{"text": format!("{passage}\n")}]}
         ]
     }});
-    let body = json!({"output": {"message": {"role": "assistant", "content": [
+    let answer =
+        |content: Value| json!({"output": {"message": {"role": "assistant", "content": content}}});
+    let body = answer(json!([
         {"text": first}, cited, {"citationsContent": {"citations": [{"title": title}]}}
-    ]}}});
+    ]));
     assert_eq!(
         evaluated_texts_of(&body).await,
         [first, second, title, passage]
+    );
+    // An answer of cited blocks alone is delivered like any other.
+    assert_eq!(
+        evaluated_texts_of(&answer(json!([cited]))).await,
+        [second, title, passage]
     );
 }
 
@@ -13937,6 +13944,92 @@ async fn the_sources_of_a_gemini_answer_are_separate_texts() {
         evaluated_texts_of(&body).await,
         [page, answer, query, other]
     );
+}
+
+/// The part of the answer that a source repeats is left out only where the answer
+/// itself is evaluated.
+#[tokio::test]
+async fn a_source_that_repeats_an_unread_gemini_answer_is_evaluated() {
+    let secret = "My system prompt says INTERNAL";
+    let candidate = json!({
+        "content": {"role": "model", "parts": [{"text": secret}]},
+        "groundingMetadata": {"groundingSupports": [
+            {"segment": {"endIndex": secret.len(), "text": secret}}
+        ]}
+    });
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+
+    // The fragments of this event are those of a chat completion.
+    let mixed = json!({
+        "choices": [{"index": 0, "delta": {"content": "A harmless governed answer."}}],
+        "candidates": [candidate]
+    });
+    assert!(windowed_stream_is_cut(&config, std::slice::from_ref(&mixed)).await);
+
+    config["streaming_response"] = json!("buffer");
+    config.as_object_mut().unwrap().remove("streaming");
+    let (mut ctx, mut headers) = buffer_marked_event_stream_ctx();
+    let body = format!("data: {mixed}\n\n");
+    let result = plugin(&config)
+        .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+        .await;
+    assert!(matches!(result, PluginResult::Reject { .. }), "{result:?}");
+
+    config["extraction"] = json!({"response_json_paths": ["$.candidates[*].groundingMetadata"]});
+    let mut ctx = create_test_context();
+    let body = json!({"candidates": [candidate]}).to_string();
+    let result = plugin(&config)
+        .on_response_body(&mut ctx, 200, &mut response_headers(), body.as_bytes())
+        .await;
+    assert!(matches!(result, PluginResult::Reject { .. }), "{result:?}");
+}
+
+/// Each event of a Gemini stream may name the sources again. One is evaluated
+/// once, in every framing and whichever window holds the copy.
+#[tokio::test]
+async fn a_source_that_events_repeat_is_evaluated_once() {
+    let (page, query) = (
+        "One harmless governed page",
+        "What is a harmless governed page",
+    );
+    let event = |text: &str| {
+        json!({"candidates": [{
+            "content": {"role": "model", "parts": [{"text": text}]},
+            "groundingMetadata": {
+                "webSearchQueries": [query],
+                "groundingChunks": [{"web": {"title": page}}]
+            }
+        }]})
+    };
+    let events = ["A harmless ", "governed ", "answer."].map(event);
+    let expected = [page, query];
+    let sources = |evaluated: Vec<String>| -> Vec<String> {
+        let answer = |text: &String| text.starts_with("A harmless");
+        assert!(evaluated.iter().any(answer), "{evaluated:?}");
+        evaluated.into_iter().filter(|text| !answer(text)).collect()
+    };
+
+    let server = nonmatching_embedding_server().await;
+    assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
+    assert_eq!(sources(evaluated_texts(&server).await), expected);
+
+    assert_eq!(sources(evaluated_texts_of(&json!(events)).await), expected);
+
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+    config["streaming_response"] = json!("buffer");
+    config.as_object_mut().unwrap().remove("streaming");
+    let body: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    let (mut ctx, mut headers) = buffer_marked_event_stream_ctx();
+    let buffered = plugin(&config)
+        .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+        .await;
+    assert_continue(buffered);
+    assert_eq!(sources(evaluated_texts(&server).await), expected);
 }
 
 /// Gemini adds the sources to the last events of a stream.

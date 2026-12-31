@@ -994,6 +994,7 @@ async fn a_value_split_across_the_cited_parts_of_an_answer_is_refused() {
     let cited = |parts: Value| json!({"citationsContent": {"content": parts, "citations": []}});
     for blocks in [
         json!([{"text": first}, cited(json!([{"text": second}]))]),
+        json!([{"text": first}, {"text": null, "citationsContent": {"content": [{"text": second}]}}]),
         json!([cited(json!([{"text": first}])), {"text": second}]),
         json!([cited(json!([{"text": first}, {"text": second}]))]),
         json!([

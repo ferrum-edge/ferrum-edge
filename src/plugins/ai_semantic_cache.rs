@@ -5086,6 +5086,10 @@ fn is_gemini_text_part(part: &Value) -> bool {
         && part.get("function_call").is_none()
         && part.get("functionResponse").is_none()
         && part.get("function_response").is_none()
+        && part.get("toolCall").is_none()
+        && part.get("tool_call").is_none()
+        && part.get("toolResponse").is_none()
+        && part.get("tool_response").is_none()
 }
 
 fn append_canonical_multimodal_value(buffer: &mut String, value: &Value) {

@@ -6669,9 +6669,7 @@ fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str
     }
     let candidates = document.get("candidates").and_then(Value::as_array);
     for candidate in candidates.into_iter().flatten() {
-        visit_candidate_sources(candidate, &mut |_, _, text| {
-            texts.push(Cow::Borrowed(text));
-        });
+        visit_candidate_sources(candidate, &mut |_, _, text| texts.push(text));
     }
     let blocks = [document.get("content"), converse]
         .into_iter()
@@ -6891,7 +6889,8 @@ fn collect_content_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, s
 }
 
 fn collect_content_parts<'a>(parts: &'a [Value], texts: &mut Vec<Cow<'a, str>>) {
-    push_joined_adjacent_texts(answer_parts(parts).map(content_part_text), texts);
+    let answer = answer_parts(parts, |part| content_part_text(part).is_some());
+    push_joined_adjacent_texts(answer.map(content_part_text), texts);
     // A reasoning part carries its text under `thinking`: a string (Cohere v2)
     // or nested text parts (Mistral). Rendered apart from the answer, so it is
     // not joined with the text parts beside it.

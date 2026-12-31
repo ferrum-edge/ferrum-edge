@@ -662,7 +662,7 @@ fn validate_xml_1_0_message(message: &str) -> Result<(), String> {
 /// escaped — the message is rendered as element character content, where only
 /// `&`, `<`, `>` are required, plus `"` to be safe in case the operator wraps
 /// the rendered body in an attribute.
-fn xml_escape(s: &str) -> String {
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

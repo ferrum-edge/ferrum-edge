@@ -1859,6 +1859,10 @@ async fn the_citations_of_a_replayed_anthropic_answer_are_read_but_not_counted()
         assert_refused("firewall", name, semantic_firewall_match(&body).await);
         assert_refused("shield", name, prompt_shield_result(&body).await);
         assert_passes("guard", name, request_guard_result(&body).await);
+        // Neither does an unset member of Bedrock beside them.
+        let mut unset = body.clone();
+        unset["messages"][1]["content"][0]["citationsContent"] = Value::Null;
+        assert_passes("guard", name, request_guard_result(&unset).await);
 
         let redacted = redact
             .transform_request_body(
@@ -1889,6 +1893,8 @@ async fn the_name_of_a_hosted_gemini_tool_is_read_by_the_firewall() {
     for call in [
         json!({"toolCall": {"toolType": "MCP_SERVER", "toolName": MARKER}}),
         json!({"tool_call": {"tool_type": "MCP_SERVER", "tool_name": MARKER}}),
+        json!({"toolCall": {"tool_name": MARKER}}),
+        json!({"tool_call": {"toolName": MARKER}}),
     ] {
         let body = json!({"contents": [{"role": "model", "parts": [call]}]});
         assert_refused("firewall", "name", semantic_firewall_match(&body).await);

@@ -1263,13 +1263,13 @@ impl AiPromptShield {
         let mut boundaries = Vec::new();
         let mut part_count = 0usize;
 
-        for item in answer_parts(items) {
-            let text = if strings_are_parts {
-                content_entry_text(item)
-            } else {
-                text_content_part_text(item)
-            };
-            let Some(text) = text else {
+        let part_text = if strings_are_parts {
+            content_entry_text
+        } else {
+            text_content_part_text
+        };
+        for item in answer_parts(items, |item| part_text(item).is_some()) {
+            let Some(text) = part_text(item) else {
                 if part_count > 1 {
                     self.mark_joined_boundary_hits(&joined, &boundaries, hit);
                 }

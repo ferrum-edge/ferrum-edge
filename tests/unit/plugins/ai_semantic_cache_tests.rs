@@ -5309,6 +5309,18 @@ async fn reject_mode_detects_provider_native_multimodal_shapes() {
         ),
         (
             json!({
+                "contents": [{"parts": [{"text": "plain Gemini text", "toolCall": {"toolName": "lookup"}}]}]
+            }),
+            true,
+        ),
+        (
+            json!({
+                "contents": [{"parts": [{"text": "plain Gemini text", "tool_response": {"response": {}}}]}]
+            }),
+            true,
+        ),
+        (
+            json!({
                 "contents": [{"parts": [{"text": "plain Gemini text"}]}],
                 "systemInstruction": {
                     "parts": [{"inlineData": {"mimeType": "image/png", "data": "aaa"}}]

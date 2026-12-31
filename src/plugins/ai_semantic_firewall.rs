@@ -137,6 +137,13 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     "$.requests[*].params",
 ];
 
+/// The text of a Gemini answer.
+const GEMINI_ANSWER_PATH: &str = "$.candidates[*].content.parts[*].text";
+/// The sources of a Gemini answer, and the searches the model ran. Read by
+/// [`extract_candidate_sources`] in a document and by [`visit_finished_texts`] in
+/// a stream event, not by [`extract_known_path`].
+const GEMINI_SOURCES_PATH: &str = "$.candidates[*].groundingMetadata";
+
 /// Supported response extraction paths, and the default set. Provider-native
 /// response shapes are listed for the same reason as the request list above.
 pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
@@ -176,8 +183,7 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.candidates[*].content.parts[*].text",
     "$.candidates[*].content.parts[*].functionCall.name",
     "$.candidates[*].content.parts[*].functionCall.args",
-    // The sources of a Gemini answer, and the searches the model ran.
-    "$.candidates[*].groundingMetadata",
+    GEMINI_SOURCES_PATH,
     // Anthropic Messages completion — a buffered response, and the document a
     // streamed one is reassembled into by `SseReassembler`.
     "$.content[*].text",
@@ -4400,7 +4406,14 @@ fn extract_response_segments_from_json(
     prefix: Option<String>,
     segments: &mut Vec<TextSegment>,
 ) {
-    for response_path in &extraction.response_json_paths {
+    let paths = &extraction.response_json_paths;
+    // Only then is the part of the answer that a source repeats evaluated.
+    let reads_answer = paths.iter().any(|path| path == GEMINI_ANSWER_PATH);
+    for response_path in paths {
+        if response_path == GEMINI_SOURCES_PATH {
+            extract_candidate_sources(json, reads_answer, prefix.as_deref(), segments);
+            continue;
+        }
         extract_known_path(
             json,
             Direction::Response,
@@ -7546,6 +7559,7 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
         ),
         SseTextKind::ResponsesArguments => (&["$.output[*].arguments"], SegmentKind::ToolArguments),
         SseTextKind::ResponsesToolResult => (&["$.output[*].output"], SegmentKind::GenericText),
+        SseTextKind::GeminiSource => (&[GEMINI_SOURCES_PATH], SegmentKind::GenericText),
         SseTextKind::ResponsesToolName => (&["$.output[*].name"], SegmentKind::ToolCall),
         SseTextKind::ResponsesRefusal => (
             &["$.output[*].content[*].refusal"],
@@ -8209,9 +8223,6 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        "$.candidates[*].groundingMetadata" => {
-            extract_candidate_sources(json, direction, prefix, segments);
-        }
         // Anthropic Messages non-streaming completion, and the sources it cites.
         "$.content[*].text" => {
             extract_content_block_text(
@@ -8470,6 +8481,8 @@ fn extract_gemini_prompt_parts(
             ("function_call", "name", SegmentKind::ToolCall),
             ("function_call", "args", SegmentKind::ToolArguments),
             ("toolCall", "toolName", SegmentKind::ToolCall),
+            ("toolCall", "tool_name", SegmentKind::ToolCall),
+            ("tool_call", "toolName", SegmentKind::ToolCall),
             ("tool_call", "tool_name", SegmentKind::ToolCall),
         ] {
             if let Some(call) = part.get(key) {
@@ -9106,31 +9119,32 @@ fn extract_block_citations(
 
 /// Push the titles and passages of the sources of a Gemini answer, and the
 /// searches the model ran. Like [`extract_output_annotations`], each is a text of
-/// its own that is pushed only where it is first. A part of the answer that the
-/// entry of a source repeats is evaluated with the answer.
+/// its own that is pushed only where it is first. With `reads_answer`, a part of
+/// the answer that the entry of a source repeats is evaluated with the answer.
 fn extract_candidate_sources(
     json: &Value,
-    direction: Direction,
+    reads_answer: bool,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let candidates = json.get("candidates").and_then(Value::as_array);
     for (candidate_index, candidate) in candidates.into_iter().flatten().enumerate() {
-        visit_candidate_sources(candidate, &mut |path, kind, text| {
+        visit_candidate_sources(candidate, &mut |member, kind, text| {
+            let is_evaluated = reads_answer && kind == CandidateText::AnswerCopy;
             // As `push_segment` trims it.
-            if kind == CandidateText::AnswerCopy || !seen.insert(text.trim()) {
+            if is_evaluated || !seen.insert(text.trim().to_string()) {
                 return;
             }
             push_segment(
-                direction,
+                Direction::Response,
                 SegmentKind::GenericText,
                 Some("assistant".to_string()),
                 Some(prefixed_json_path(
                     prefix,
-                    format!("$.candidates[{candidate_index}]{path}"),
+                    format!("$.candidates[{candidate_index}].{member}"),
                 )),
-                text,
+                &text,
                 segments,
             );
         });
@@ -10010,18 +10024,22 @@ fn push_structured_segment(
 }
 
 /// Drop repeated `(direction, kind, json_path, text)` segments, keeping the
-/// first. Keys borrow the segments (issue #7132), so no extracted text is
-/// copied to deduplicate it.
+/// first. A source of an answer is a text of its own wherever it is, so its path
+/// does not count: the frames of one stream repeat it. Keys borrow the segments
+/// (issue #7132), so no extracted text is copied to deduplicate it.
 fn dedupe_segments(segments: Vec<TextSegment>) -> Vec<TextSegment> {
     let keep: Vec<bool> = {
         let mut seen = HashSet::with_capacity(segments.len());
         segments
             .iter()
             .map(|segment| {
+                let is_source = segment.direction == Direction::Response
+                    && segment.kind == SegmentKind::GenericText;
+                let path = segment.json_path.as_deref().filter(|_| !is_source);
                 seen.insert((
                     segment.direction.as_str(),
                     segment.kind.as_str(),
-                    segment.json_path.as_deref().unwrap_or_default(),
+                    path.unwrap_or_default(),
                     segment.text.as_str(),
                 ))
             })

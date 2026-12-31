@@ -22,6 +22,7 @@ mod exemptions;
 mod grpc;
 mod json_doc;
 mod normalize;
+pub(crate) use normalize::html_entity_decode;
 mod rules;
 mod scan;
 mod stream;

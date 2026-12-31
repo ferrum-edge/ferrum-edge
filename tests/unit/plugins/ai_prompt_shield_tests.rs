@@ -1367,6 +1367,9 @@ async fn test_a_match_across_the_cited_parts_of_an_answer_is_detected() {
     let cited = |parts: serde_json::Value| json!({"citationsContent": {"content": parts}});
     for content in [
         json!([{"text": "alice@"}, cited(json!([{"text": "example.com"}]))]),
+        json!([{"text": "alice@"}, {"text": null, "refusal": "no", "citationsContent": {
+            "content": [{"text": "example.com"}]
+        }}]),
         json!([cited(json!([{"text": "alice@"}])), {"text": "example.com"}]),
         json!([cited(json!([{"text": "alice@"}, {"text": "example.com"}]))]),
         json!([

@@ -672,6 +672,11 @@ pub enum SseTextKind {
     /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
     /// produces it.
     ResponsesToolResult,
+    /// A source of a Gemini answer, or a search the model ran
+    /// (`$.candidates[*].groundingMetadata`). Each event holds it whole, so only
+    /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
+    /// produces it.
+    GeminiSource,
     /// Responses-API tool name, announced by `response.output_item.*`
     /// (`$.output[*].name`). Extended shapes only.
     ResponsesToolName,

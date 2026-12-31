@@ -88,11 +88,13 @@ A match there has the same effect as one in other text. In `ai_response_guard`,
 
 **You are affected if** your routes use citations of Bedrock, or Gemini with Google Search, Google
 Maps, file search or a Vertex data store, and a rule matches a text of these sources. For example, a
-page that Google Search finds can have a telephone number in its title. `ferrum-edge validate` cannot
-see this.
+page that Google Search finds can have a telephone number in its title. Without a match, a Bedrock
+answer can now be longer than `max_completion_length`, and the embedding provider of the firewall gets
+more text for each answer. `ferrum-edge validate` cannot see this.
 
 `ai_semantic_firewall` sends this text to its embedding provider, also in `mode: dry_run`. Check that
-the provider may receive it. Each different text counts towards the limit of 1024 texts in one answer.
+the provider may receive it. In a buffered answer, each different text counts towards the limit of
+1024 texts.
 
 **Operator action:**
 
@@ -124,8 +126,9 @@ sends the same answer again. With `action: redact`, `ai_prompt_shield` rewrites 
 `citations[]` of Anthropic that changes a passage that the client sends back, so try this first with
 the models that you use. The firewall sends this text to its embedding provider.
 
-A request with one of these member names in another letter case, such as `ToolCall`, is refused with
-400, like the names that the plugins already read.
+A request with one of these member names in another letter case, such as `ToolCall`, is handled like
+one with any other name that the plugins read. The plugin and its mode decide whether it is refused:
+see [Member names in another letter case](plugins.md#member-names-in-another-letter-case).
 
 **Operator action:** none if your rules should apply to this text. If long conversations are refused,
 raise `max_prompt_characters`.

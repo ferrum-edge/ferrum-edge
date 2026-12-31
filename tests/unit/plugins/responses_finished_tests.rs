@@ -107,6 +107,12 @@ fn the_text_of_a_done_event_has_its_document_path() {
             SseTextKind::ResponsesToolResult,
             "$.output[1].revised_prompt",
         ),
+        // The names below the member can come from the document.
+        (
+            json!({"candidates": [{"content": {"parts": [{"text": "b"}]}}, {"groundingMetadata": {"b": [{"title": " a\n"}]}}]}),
+            SseTextKind::GeminiSource,
+            "$.candidates[1].groundingMetadata",
+        ),
     ] {
         assert_eq!(finished(&frame), owned(&[(kind, path, "a")]), "{frame}");
     }
