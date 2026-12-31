@@ -4549,7 +4549,9 @@ fn configuration_publication_is_fenced_against_cache_rebuilds() {
 
 /// A render miss walks every series under a lock, so `/metrics` must do it on
 /// the blocking pool and not on an async worker shared with the data plane.
+/// The document includes the process-wide JWKS families.
 #[test]
+#[serial(jwks_remote_global_cache)]
 fn metrics_document_is_rendered_on_the_blocking_pool() {
     let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = Arc::clone(&started);
@@ -4581,4 +4583,18 @@ fn metrics_handler_never_renders_inline() {
     assert_eq!(SRC.matches("registry.render()").count(), 1);
     assert!(SRC[helper..].contains("registry.render()"));
     assert_eq!(SRC.matches("render_metrics_document(").count(), 2);
+
+    // The certificate gauges walk the TLS inventory, so they belong there too.
+    let handler = SRC
+        .find("if path == \"/metrics\" && method == Method::GET {")
+        .expect("handler");
+    let handler = &SRC[handler..];
+    let handler = &handler[..handler.find("text/plain; version=0.0.4").expect("response")];
+    assert!(handler.contains("render_metrics_off_worker("));
+    assert!(!handler.contains("refresh_tls_certificate_inventory("));
+    assert_eq!(
+        SRC.matches("publish_tls_inventory_gauges(registry, source)")
+            .count(),
+        1
+    );
 }

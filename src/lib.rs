@@ -3507,7 +3507,7 @@ pub mod _test_support {
     pub async fn render_metrics_off_worker_for_test(
         registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
     ) -> Result<String, tokio::task::JoinError> {
-        crate::admin::render_metrics_off_worker(registry, None, None).await
+        crate::admin::render_metrics_off_worker(registry, None, None, None).await
     }
 
     /// `GET /charges` exactly as the admin dispatcher answers it for

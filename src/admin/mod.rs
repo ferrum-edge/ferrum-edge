@@ -3109,7 +3109,15 @@ pub(crate) async fn render_metrics_off_worker(
     registry: Arc<plugins::prometheus_metrics::MetricsRegistry>,
     proxy_state: Option<ProxyState>,
     mesh_runtime_state: Option<crate::modes::mesh::runtime::MeshRuntimeState>,
+    tls_inventory: Option<TlsInventoryMetricsSource>,
 ) -> Result<String, tokio::task::JoinError> {
+    // The profilers buffer per thread and a render publishes only its own.
+    #[cfg(feature = "bench-h1-profile")]
+    crate::h1_profile::publish_current_thread();
+    #[cfg(feature = "bench-pool-profile")]
+    crate::pool_profile::publish_current_thread();
+    #[cfg(feature = "bench-udp-profile")]
+    crate::udp_profile::publish_current_thread();
     static RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     // Never closed, so this always holds a permit.
     let slot = RENDER_SLOTS.acquire().await.ok();
@@ -3117,9 +3125,43 @@ pub(crate) async fn render_metrics_off_worker(
         let _slot = slot;
         // Read here and not before the wait, so it is the state at scrape time.
         let mesh_stream_status = mesh_runtime_state.and_then(|rt| rt.config_stream_status());
-        render_metrics_document(&registry, proxy_state.as_ref(), mesh_stream_status)
+        render_metrics_document(
+            &registry,
+            proxy_state.as_ref(),
+            mesh_stream_status,
+            tls_inventory.as_ref(),
+        )
     })
     .await
+}
+
+/// Where a `/metrics` render reads the TLS certificate gauges from.
+pub(crate) struct TlsInventoryMetricsSource {
+    cache: Arc<crate::tls::inventory_cache::TlsInventoryCache>,
+    snapshot_ttl_seconds: u64,
+}
+
+/// Copy the current inventory snapshot into the registry's certificate gauges.
+fn publish_tls_inventory_gauges(
+    registry: &plugins::prometheus_metrics::MetricsRegistry,
+    source: &TlsInventoryMetricsSource,
+) {
+    match source.cache.snapshot() {
+        Some(snapshot) => {
+            let collected_at = snapshot.collected_at.unix_timestamp();
+            registry.refresh_tls_certificate_inventory(&snapshot.inventory);
+            registry.set_tls_inventory_freshness(Some((collected_at, source.snapshot_ttl_seconds)));
+        }
+        None => {
+            // A serving-cycle collector replacement invalidates the prior
+            // cycle's snapshot. Clear any gauges derived from it rather
+            // than exposing stale certificate metadata until the new
+            // generation's background refresh publishes.
+            registry
+                .refresh_tls_certificate_inventory(&crate::tls::inventory::TlsInventory::default());
+            registry.set_tls_inventory_freshness(None);
+        }
+    }
 }
 
 fn render_metrics_document(
@@ -3128,8 +3170,20 @@ fn render_metrics_document(
     mesh_stream_status: Option<
         crate::modes::mesh::config_consumer::stream_lifecycle::MeshConfigStreamStatus,
     >,
+    tls_inventory: Option<&TlsInventoryMetricsSource>,
 ) -> String {
-    let mut metrics_output = registry.render();
+    // Held through the registry render, so a document cannot pair one
+    // snapshot's certificate gauges with the timestamp of another.
+    static TLS_GAUGE_PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let mut metrics_output = {
+        let _publication = TLS_GAUGE_PUBLICATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(source) = tls_inventory {
+            publish_tls_inventory_gauges(registry, source);
+        }
+        registry.render()
+    };
     #[cfg(feature = "bench-h1-profile")]
     metrics_output.push_str(&crate::h1_profile::render_prometheus());
     #[cfg(feature = "bench-pool-profile")]
@@ -5268,27 +5322,15 @@ async fn handle_admin_request_inner(
             let ttl = Duration::from_secs(snapshot_ttl_seconds);
             let _ = tls_inventory_cache(&state).schedule_refresh_if_due(ttl);
         }
-        match tls_inventory_cache(&state).snapshot() {
-            Some(snapshot) => {
-                let collected_at = snapshot.collected_at.unix_timestamp();
-                registry.refresh_tls_certificate_inventory(&snapshot.inventory);
-                registry.set_tls_inventory_freshness(Some((collected_at, snapshot_ttl_seconds)));
-            }
-            None => {
-                // A serving-cycle collector replacement invalidates the prior
-                // cycle's snapshot. Clear any gauges derived from it rather
-                // than exposing stale certificate metadata until the new
-                // generation's background refresh publishes.
-                registry.refresh_tls_certificate_inventory(
-                    &crate::tls::inventory::TlsInventory::default(),
-                );
-                registry.set_tls_inventory_freshness(None);
-            }
-        }
+        let tls_inventory = TlsInventoryMetricsSource {
+            cache: Arc::clone(tls_inventory_cache(&state)),
+            snapshot_ttl_seconds,
+        };
         let metrics_output = match render_metrics_off_worker(
             registry,
             state.proxy_state.clone(),
             state.mesh_runtime_state.clone(),
+            Some(tls_inventory),
         )
         .await
         {
