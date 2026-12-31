@@ -3303,6 +3303,11 @@ fn transactional_bulk_writes_record_their_changes_in_batches() {
         recorder.contains("reserve_config_change_sequences_in_session(session, changes.len())")
     );
     assert!(recorder.contains(".insert_many(docs)"));
+    // One reservation for all, and documents built one chunk at a time.
+    assert!(
+        recorder.find("reserve_config_change_sequences_in_session(")
+            < recorder.find("in changes.chunks(MONGO_CHANGE_RECORD_CHUNK_SIZE)")
+    );
 
     // A trust bundle and an unchanged deployment are one record each and keep
     // the single form.

@@ -175,6 +175,9 @@ mod inner {
     /// individual command payloads well under the 16 MB BSON limit; it does
     /// **not** bound durability, because every chunk shares one transaction.
     const MONGO_ATOMIC_BATCH_CHUNK_SIZE: usize = 1_000;
+    /// Change records built in memory for one `insert_many` of a transaction. A
+    /// namespace clear can record one per stored resource.
+    const MONGO_CHANGE_RECORD_CHUNK_SIZE: usize = 10_000;
     const MONGO_ADMISSION_LOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
     // Dedicated migration-lease pool size. Lease upkeep only issues tiny
     // update_one/delete_one operations, so a couple of connections is ample
@@ -5644,7 +5647,8 @@ mod inner {
         }
 
         /// Record many changes in the caller's transaction with one counter
-        /// update and one insert, whatever their number.
+        /// update, whatever their number, and one insert per
+        /// [`MONGO_CHANGE_RECORD_CHUNK_SIZE`] of them.
         async fn record_config_changes_batch_in_session(
             &self,
             session: &mut ClientSession,
@@ -5656,12 +5660,17 @@ mod inner {
             let latest_sequence = self
                 .reserve_config_change_sequences_in_session(session, changes.len())
                 .await?;
-            let docs = Self::config_change_docs(latest_sequence, changes)
-                .map_err(|error| mongodb::error::Error::custom(error.to_string()))?;
-            self.config_changes()
-                .insert_many(docs)
-                .session(&mut *session)
-                .await?;
+            let mut later = changes.len() as u64;
+            for chunk in changes.chunks(MONGO_CHANGE_RECORD_CHUNK_SIZE) {
+                later -= chunk.len() as u64;
+                // An underflow saturates to 0, which `config_change_docs` refuses.
+                let docs = Self::config_change_docs(latest_sequence.saturating_sub(later), chunk)
+                    .map_err(|error| mongodb::error::Error::custom(error.to_string()))?;
+                self.config_changes()
+                    .insert_many(docs)
+                    .session(&mut *session)
+                    .await?;
+            }
             let mut per_namespace_counts: HashMap<&str, u64> = HashMap::new();
             for change in changes {
                 *per_namespace_counts.entry(change.namespace).or_insert(0) += 1;

@@ -5377,6 +5377,18 @@ async fn assert_mongo_bulk_change_records(db: &dyn DatabaseBackend, raw: &mongod
             .unwrap()
         })
         .collect();
+    // This database belongs to the test, so nothing else moves the counter.
+    let counters = raw.collection::<Document>("config_change_counters");
+    let counter = || async {
+        counters
+            .find_one(doc! { "_id": "global" })
+            .await
+            .unwrap()
+            .expect("change counter")
+            .get_i64("sequence")
+            .unwrap()
+    };
+    let before = counter().await;
     assert_eq!(
         db.batch_create_upstreams(&upstreams, &mode).await.unwrap(),
         ids.len()
@@ -5424,16 +5436,11 @@ async fn assert_mongo_bulk_change_records(db: &dyn DatabaseBackend, raw: &mongod
         .iter()
         .map(|record| record.get_i64("sequence").unwrap())
         .collect();
-    for run in sequences.chunks(ids.len()) {
-        assert!(run.windows(2).all(|pair| pair[1] == pair[0] + 1), "{run:?}");
-    }
-    let counter = raw
-        .collection::<Document>("config_change_counters")
-        .find_one(doc! { "_id": "global" })
-        .await
-        .unwrap()
-        .expect("change counter");
-    assert!(counter.get_i64("sequence").unwrap() >= *sequences.last().unwrap());
+    // The first record comes after every sequence a poller can already hold,
+    // and the last one is the counter.
+    let expected: Vec<i64> = (before + 1..=before + 2 * ids.len() as i64).collect();
+    assert_eq!(sequences, expected);
+    assert_eq!(counter().await, *expected.last().unwrap());
 }
 
 /// MongoDB can retain a spec after a partial/out-of-band proxy deletion. SQL's
