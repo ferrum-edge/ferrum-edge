@@ -169,6 +169,26 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+/// Metadata key that holds the buffered request body for plugins that read it
+/// as text.
+pub(crate) const REQUEST_BODY_METADATA_KEY: &str = "request_body";
+
+/// `metadata.clone()` without the buffered request body, which can be megabytes.
+pub(crate) fn clone_metadata_without_request_body(metadata: &MetadataMap) -> MetadataMap {
+    if !metadata.contains_key(REQUEST_BODY_METADATA_KEY) {
+        return metadata.clone();
+    }
+    let mut cloned =
+        MetadataMap::with_capacity_and_hasher(metadata.len(), metadata.hasher().clone());
+    cloned.extend(
+        metadata
+            .iter()
+            .filter(|(key, _)| key.as_str() != REQUEST_BODY_METADATA_KEY)
+            .map(|(key, value)| (key.clone(), value.clone())),
+    );
+    cloned
+}
+
 use self::utils::runtime_bool_gate::GatePolicyStamp;
 use crate::config::types::{
     BackendScheme, BackendTlsConfig, Consumer, DispatchKind, HttpFlavor, HttpWireTransport, Proxy,
@@ -7084,12 +7104,7 @@ impl RequestContext {
             // memory bandwidth on every buffered request for nothing. The handler
             // carries the original `request_body` across the metadata swap when it
             // writes the hook context back.
-            metadata: self
-                .metadata
-                .iter()
-                .filter(|(k, _)| k.as_str() != "request_body")
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            metadata: clone_metadata_without_request_body(&self.metadata),
             ai_usage_export: self.ai_usage_export.clone(),
             ai_usage_export_token_prefix: self.ai_usage_export_token_prefix.clone(),
             ai_usage_export_cost_prefix: self.ai_usage_export_cost_prefix.clone(),

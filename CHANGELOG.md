@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Access logs no longer copy the request body.** When a plugin reads the request body as text, as the AI plugins do,
-  the gateway kept that text with the request, copied it for the log entry and then removed it from the copy. It now
-  leaves the body out of the copy, so a request with a large body needs less memory and CPU time. The log entries do
-  not change.
+- **Most access log entries no longer copy the request body first.** When a plugin reads the request body as text, as
+  the AI plugins do, the gateway kept that text with the request, copied it for the log entry and then removed it from
+  the copy. It now leaves the body out of the copy, so such a request with a large body needs less memory and CPU time.
+  Streamed HTTP/1.1 and HTTP/2 responses did not make this copy before. Streamed gRPC responses still copy the body.
+  The log entries do not change.
 
 ## [1.7.0] - 2026-12-31
 

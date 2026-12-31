@@ -6052,13 +6052,10 @@ pub(crate) fn effective_request_body_limit_for_protocol(
     )
 }
 
-/// Holds the buffered request body for plugins that read it as text.
-const REQUEST_BODY_METADATA_KEY: &str = "request_body";
-
 pub(crate) fn redact_request_body_from_log_metadata<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
 ) {
-    metadata.remove(REQUEST_BODY_METADATA_KEY);
+    metadata.remove(crate::plugins::REQUEST_BODY_METADATA_KEY);
     metadata.remove(ORIGINAL_RESPONSE_METADATA_STAMPED_KEY);
     metadata.remove(ORIGINAL_RESPONSE_CONTENT_TYPE_METADATA_KEY);
     metadata.remove(ORIGINAL_RESPONSE_CONTENT_LENGTH_METADATA_KEY);
@@ -6088,28 +6085,10 @@ pub(crate) fn redact_request_body_from_log_metadata<MS: std::hash::BuildHasher>(
 }
 
 pub(crate) fn clone_log_metadata(ctx: &RequestContext) -> crate::plugins::MetadataMap {
-    project_log_metadata(ctx, clone_metadata_without_request_body(&ctx.metadata))
-}
-
-/// `metadata.clone()` without the buffered request body, which can be megabytes
-/// and which [`redact_request_body_from_log_metadata`] would drop at once.
-fn clone_metadata_without_request_body(
-    metadata: &crate::plugins::MetadataMap,
-) -> crate::plugins::MetadataMap {
-    if !metadata.contains_key(REQUEST_BODY_METADATA_KEY) {
-        return metadata.clone();
-    }
-    let mut cloned = crate::plugins::MetadataMap::with_capacity_and_hasher(
-        metadata.len(),
-        metadata.hasher().clone(),
-    );
-    cloned.extend(
-        metadata
-            .iter()
-            .filter(|(key, _)| key.as_str() != REQUEST_BODY_METADATA_KEY)
-            .map(|(key, value)| (key.clone(), value.clone())),
-    );
-    cloned
+    project_log_metadata(
+        ctx,
+        crate::plugins::clone_metadata_without_request_body(&ctx.metadata),
+    )
 }
 
 /// [`clone_log_metadata`] for a context whose own metadata map nothing reads
@@ -78539,7 +78518,7 @@ mod tests {
         let metadata = clone_log_metadata(&ctx);
 
         // The body is left out of the copy itself, not copied and then removed.
-        let copied = clone_metadata_without_request_body(&ctx.metadata);
+        let copied = crate::plugins::clone_metadata_without_request_body(&ctx.metadata);
         assert!(!copied.contains_key("request_body"));
         assert_eq!(copied.len(), ctx.metadata.len() - 1);
         assert!(
@@ -78550,7 +78529,7 @@ mod tests {
         let mut without_body = ctx.metadata.clone();
         without_body.remove("request_body");
         assert_eq!(
-            clone_metadata_without_request_body(&without_body),
+            crate::plugins::clone_metadata_without_request_body(&without_body),
             without_body
         );
 
