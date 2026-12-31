@@ -87,6 +87,8 @@ and report, exit; the controller owns post-push CI and review monitoring.
 5. When review handling is assigned, fetch all review threads. Findings may live there rather than
    in the top-level review body. Verify each finding against the code, fix valid ones, and rebut
    false positives with file-and-line evidence.
+   For CodeRabbit, follow the "CodeRabbit review" section of `AGENTS.md`: reply in each thread
+   with the fixing commit or the evidence for declining, then resolve it.
 6. When CI diagnosis is assigned, inspect every red check's logs. Fix deterministic failures;
    rerun only demonstrated infrastructure outages or known flakes.
 7. Never merge, delete the worktree, or delete the branch.
