@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Large configuration writes to a MongoDB replica set make fewer round trips.** `POST /batch`, a restore, a namespace
+  rename and clearing a namespace now record their changes for the gateways with two operations for each kind of
+  resource. Before, each resource took two operations of its own, one after the other in the same transaction, while
+  the counter that all namespaces share stayed locked. What the gateways load does not change. A standalone MongoDB
+  server is not affected.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:

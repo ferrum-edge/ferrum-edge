@@ -881,7 +881,7 @@ fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
     for marker in [
         "        async fn next_config_change_sequence(&self)",
         "        async fn reserve_config_change_sequences(",
-        "        async fn next_config_change_sequence_in_session(",
+        "        async fn reserve_config_change_sequences_in_session(",
     ] {
         let allocator = mongo_fn_body(marker);
         assert!(
@@ -3290,4 +3290,44 @@ fn pollers_do_not_warn_on_the_standalone_full_reload_path() {
             && escalation.contains("is_standalone_mongo_incremental_refusal(&error)"),
         "the multi-namespace loader must escalate the standalone refusal:\n{escalation}"
     );
+}
+
+/// The change-record counter is one document for the whole deployment, and a
+/// transaction that touched it keeps it write-locked. Every bulk write must
+/// reserve its sequences in one update per resource kind, never per resource.
+#[test]
+fn transactional_bulk_writes_record_their_changes_in_batches() {
+    let recorder = mongo_fn_body("        async fn record_config_changes_batch_in_session(");
+    assert_eq!(recorder.matches(".await?").count(), 2, "{recorder}");
+    assert!(
+        recorder.contains("reserve_config_change_sequences_in_session(session, changes.len())")
+    );
+    assert!(recorder.contains(".insert_many(docs)"));
+
+    for (marker, batches) in [
+        (
+            "        async fn attach_proxy_scoped_plugin_configs_in_session(",
+            1,
+        ),
+        (
+            "        async fn delete_all_namespace_resources_in_session(",
+            1,
+        ),
+        ("        async fn batch_create_proxies_without_plugins(", 1),
+        ("        async fn batch_create_consumers(", 1),
+        ("        async fn batch_create_plugin_configs(", 1),
+        ("        async fn batch_create_upstreams(", 1),
+    ] {
+        let body = mongo_fn_body(marker);
+        assert_eq!(
+            body.matches("record_config_changes_batch_in_session(")
+                .count(),
+            batches,
+            "{marker}"
+        );
+        assert!(
+            !body.contains("record_config_change_in_session("),
+            "{marker} records a change per resource"
+        );
+    }
 }

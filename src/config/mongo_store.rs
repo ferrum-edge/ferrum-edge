@@ -274,6 +274,45 @@ mod inner {
         operation: &'a str,
     }
 
+    /// One change per `(namespace, id)` pair, in slice order.
+    fn config_change_writes<'a>(
+        resources: &'a [(String, String)],
+        resource_type: &'a str,
+        operation: &'a str,
+    ) -> Vec<ConfigChangeWrite<'a>> {
+        resources
+            .iter()
+            .map(|(namespace, id)| ConfigChangeWrite {
+                namespace,
+                resource_type,
+                resource_id: id,
+                operation,
+            })
+            .collect()
+    }
+
+    /// A tombstone under the old name and an upsert under the new one for every
+    /// resource that a namespace rename moved.
+    fn rename_change_writes<'a>(
+        current_name: &'a str,
+        new_name: &'a str,
+        resource_type: &'a str,
+        ids: &'a [String],
+    ) -> Vec<ConfigChangeWrite<'a>> {
+        ids.iter()
+            .flat_map(|id| {
+                [(current_name, "delete"), (new_name, "upsert")].map(|(namespace, operation)| {
+                    ConfigChangeWrite {
+                        namespace,
+                        resource_type,
+                        resource_id: id,
+                        operation,
+                    }
+                })
+            })
+            .collect()
+    }
+
     /// Proxy fields needed by the transactional admission guards
     /// (route-bucket lock + uniqueness re-check + upstream reference guard),
     /// extracted once so transaction closures don't clone the whole `Proxy`.
@@ -4640,15 +4679,27 @@ mod inner {
             Self::config_change_sequence_from_counter_doc(&doc)
         }
 
-        async fn next_config_change_sequence_in_session(
+        /// Advance the counter by `count` in the caller's transaction and return
+        /// the last reserved sequence.
+        ///
+        /// The counter document is one for the whole deployment, and the first
+        /// call write-locks it until the transaction ends. Reserve all rows of a
+        /// bulk write at once, after its other writes where possible.
+        async fn reserve_config_change_sequences_in_session(
             &self,
             session: &mut ClientSession,
+            count: usize,
         ) -> mongodb::error::Result<u64> {
+            let count = i64::try_from(count).map_err(|_| {
+                mongodb::error::Error::custom(
+                    "MongoDB config change batch exceeds i64 sequence range",
+                )
+            })?;
             let doc = self
                 .config_change_counters()
                 .find_one_and_update(
                     doc! { "_id": "global" },
-                    doc! { "$inc": { "sequence": 1_i64 } },
+                    doc! { "$inc": { "sequence": count } },
                 )
                 .upsert(true)
                 .return_document(ReturnDocument::After)
@@ -4759,6 +4810,37 @@ mod inner {
             Ok(sequence)
         }
 
+        /// The documents of `changes`, which take the reserved sequences that
+        /// end at `latest_sequence`, in slice order.
+        fn config_change_docs(
+            latest_sequence: u64,
+            changes: &[ConfigChangeWrite<'_>],
+        ) -> Result<Vec<Document>, anyhow::Error> {
+            let before_first = latest_sequence
+                .checked_sub(changes.len() as u64)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "MongoDB config change sequence reservation underflowed for {} changes",
+                        changes.len()
+                    )
+                })?;
+            let created_at = crate::time_compat::UtcTimestamp::now().to_rfc3339();
+            Ok(changes
+                .iter()
+                .zip(before_first + 1..)
+                .map(|(change, sequence)| {
+                    doc! {
+                        "sequence": sequence as i64,
+                        "namespace": change.namespace,
+                        "resource_type": change.resource_type,
+                        "resource_id": change.resource_id,
+                        "operation": change.operation,
+                        "created_at": created_at.clone(),
+                    }
+                })
+                .collect())
+        }
+
         async fn record_config_changes_batch(
             &self,
             changes: &[ConfigChangeWrite<'_>],
@@ -4767,28 +4849,7 @@ mod inner {
                 return Ok(());
             }
             let latest_sequence = self.reserve_config_change_sequences(changes.len()).await?;
-            let count = changes.len() as u64;
-            let first_sequence = latest_sequence.checked_sub(count - 1).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "MongoDB config change sequence reservation underflowed for {} changes",
-                    changes.len()
-                )
-            })?;
-            let created_at = crate::time_compat::UtcTimestamp::now().to_rfc3339();
-            let docs: Vec<Document> = changes
-                .iter()
-                .enumerate()
-                .map(|(idx, change)| {
-                    doc! {
-                        "sequence": (first_sequence + idx as u64) as i64,
-                        "namespace": change.namespace,
-                        "resource_type": change.resource_type,
-                        "resource_id": change.resource_id,
-                        "operation": change.operation,
-                        "created_at": created_at.clone(),
-                    }
-                })
-                .collect();
+            let docs = Self::config_change_docs(latest_sequence, changes)?;
             self.config_changes().insert_many(docs).await?;
 
             // Rows are durable; compaction failures are logged, never
@@ -5466,6 +5527,7 @@ mod inner {
                 .iter()
                 .map(|(namespace, id)| (namespace.as_str(), id.as_str()))
                 .collect();
+            let mut changes = Vec::new();
             for (namespace, proxy_id, plugin_config_ids) in attachments {
                 let result = self
                     .proxies()
@@ -5484,17 +5546,16 @@ mod inner {
                     ));
                 }
                 if !recorded.contains(&(namespace.as_str(), proxy_id.as_str())) {
-                    self.record_config_change_in_session(
-                        &mut *session,
-                        namespace.as_str(),
-                        "proxy",
-                        proxy_id.as_str(),
-                        "upsert",
-                    )
-                    .await?;
+                    changes.push(ConfigChangeWrite {
+                        namespace: namespace.as_str(),
+                        resource_type: "proxy",
+                        resource_id: proxy_id.as_str(),
+                        operation: "upsert",
+                    });
                 }
             }
-            Ok(())
+            self.record_config_changes_batch_in_session(session, &changes)
+                .await
         }
 
         /// Standalone counterpart of
@@ -5580,6 +5641,35 @@ mod inner {
             Ok(())
         }
 
+        /// Record many changes in the caller's transaction with one counter
+        /// update and one insert, whatever their number.
+        async fn record_config_changes_batch_in_session(
+            &self,
+            session: &mut ClientSession,
+            changes: &[ConfigChangeWrite<'_>],
+        ) -> mongodb::error::Result<()> {
+            if changes.is_empty() {
+                return Ok(());
+            }
+            let latest_sequence = self
+                .reserve_config_change_sequences_in_session(session, changes.len())
+                .await?;
+            let docs = Self::config_change_docs(latest_sequence, changes)
+                .map_err(|error| mongodb::error::Error::custom(error.to_string()))?;
+            self.config_changes()
+                .insert_many(docs)
+                .session(&mut *session)
+                .await?;
+            let mut per_namespace_counts: HashMap<&str, u64> = HashMap::new();
+            for change in changes {
+                *per_namespace_counts.entry(change.namespace).or_insert(0) += 1;
+            }
+            for (namespace, count) in per_namespace_counts {
+                self.note_config_changes_written(namespace, count);
+            }
+            Ok(())
+        }
+
         /// In-session variant of
         /// [`Self::record_config_change_returning_sequence`] (issue #3727).
         async fn record_config_change_in_session_returning_sequence(
@@ -5590,7 +5680,9 @@ mod inner {
             resource_id: &str,
             operation: &str,
         ) -> mongodb::error::Result<u64> {
-            let sequence = self.next_config_change_sequence_in_session(session).await?;
+            let sequence = self
+                .reserve_config_change_sequences_in_session(session, 1)
+                .await?;
             let doc =
                 Self::config_change_doc(sequence, namespace, resource_type, resource_id, operation);
             self.config_changes()
@@ -8245,10 +8337,17 @@ mod inner {
                     return Err(DeploymentGraphInvalid.into());
                 }
             }
-            for (resource, id, operation) in changes {
-                self.record_config_change_in_session(session, namespace, resource, &id, operation)
-                    .await?;
-            }
+            let changes: Vec<ConfigChangeWrite<'_>> = changes
+                .iter()
+                .map(|(resource_type, id, operation)| ConfigChangeWrite {
+                    namespace,
+                    resource_type,
+                    resource_id: id.as_str(),
+                    operation,
+                })
+                .collect();
+            self.record_config_changes_batch_in_session(session, &changes)
+                .await?;
             if !self
                 .renew_pinned_restore_lease_in_session(session, namespace, owner, generation)
                 .await?
@@ -8642,16 +8741,11 @@ mod inner {
                     index + 1,
                 )?;
             }
-            for (namespace, id) in &plan.consumer_changes {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace.as_str(),
-                    "consumer",
-                    id.as_str(),
-                    "upsert",
-                )
-                .await?;
-            }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.consumer_changes, "consumer", "upsert"),
+            )
+            .await?;
 
             Self::check_atomic_batch_fault_in_session(plan.fault, AtomicBatchPhase::Upstreams, 0)?;
             for (index, chunk) in plan.upstream_docs.chunks(plan.chunk_size).enumerate() {
@@ -8666,16 +8760,11 @@ mod inner {
                     index + 1,
                 )?;
             }
-            for (namespace, id) in &plan.upstream_changes {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace.as_str(),
-                    "upstream",
-                    id.as_str(),
-                    "upsert",
-                )
-                .await?;
-            }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.upstream_changes, "upstream", "upsert"),
+            )
+            .await?;
 
             Self::check_atomic_batch_fault_in_session(plan.fault, AtomicBatchPhase::Proxies, 0)?;
             self.ensure_batch_proxy_admission_guards_in_session(
@@ -8695,16 +8784,11 @@ mod inner {
                     index + 1,
                 )?;
             }
-            for (namespace, id) in &plan.proxy_changes {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace.as_str(),
-                    "proxy",
-                    id.as_str(),
-                    "upsert",
-                )
-                .await?;
-            }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.proxy_changes, "proxy", "upsert"),
+            )
+            .await?;
 
             Self::check_atomic_batch_fault_in_session(
                 plan.fault,
@@ -8723,16 +8807,11 @@ mod inner {
                     index + 1,
                 )?;
             }
-            for (namespace, id) in &plan.plugin_config_changes {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace.as_str(),
-                    "plugin_config",
-                    id.as_str(),
-                    "upsert",
-                )
-                .await?;
-            }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.plugin_config_changes, "plugin_config", "upsert"),
+            )
+            .await?;
 
             // MongoDB embeds plugin associations in the proxy document, so a
             // proxy's own `plugins` list was written with the proxy above. A
@@ -9356,46 +9435,25 @@ mod inner {
                 &identity_doc_ids,
             )
             .await?;
-            for id in &proxy_ids {
-                self.record_config_change_in_session(
-                    &mut *session,
+            // One counter update for the whole clear, after every delete.
+            let changes: Vec<ConfigChangeWrite<'_>> = [
+                ("proxy", &proxy_ids),
+                ("consumer", &consumer_plain_ids),
+                ("plugin_config", &plugin_config_ids),
+                ("upstream", &upstream_ids),
+            ]
+            .into_iter()
+            .flat_map(|(resource_type, ids)| {
+                ids.iter().map(move |id| ConfigChangeWrite {
                     namespace,
-                    "proxy",
-                    id.as_str(),
-                    "delete",
-                )
+                    resource_type,
+                    resource_id: id.as_str(),
+                    operation: "delete",
+                })
+            })
+            .collect();
+            self.record_config_changes_batch_in_session(&mut *session, &changes)
                 .await?;
-            }
-            for id in &consumer_plain_ids {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace,
-                    "consumer",
-                    id.as_str(),
-                    "delete",
-                )
-                .await?;
-            }
-            for id in &plugin_config_ids {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace,
-                    "plugin_config",
-                    id.as_str(),
-                    "delete",
-                )
-                .await?;
-            }
-            for id in &upstream_ids {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    namespace,
-                    "upstream",
-                    id.as_str(),
-                    "delete",
-                )
-                .await?;
-            }
             Ok(())
         }
 
@@ -9958,24 +10016,11 @@ mod inner {
                     )
                     .await
                     .map_err(anyhow_to_mongo_error)?;
-                for id in &ids {
-                    self.record_config_change_in_session(
-                        &mut *session,
-                        current_name,
-                        resource_type,
-                        id.as_str(),
-                        "delete",
-                    )
-                    .await?;
-                    self.record_config_change_in_session(
-                        &mut *session,
-                        new_name,
-                        resource_type,
-                        id.as_str(),
-                        "upsert",
-                    )
-                    .await?;
-                }
+                self.record_config_changes_batch_in_session(
+                    &mut *session,
+                    &rename_change_writes(current_name, new_name, resource_type, &ids),
+                )
+                .await?;
             }
             // The trust bundle is keyed `_id = namespace`; its change records use
             // the separate `id` field.
@@ -10008,24 +10053,11 @@ mod inner {
                 )
                 .await
                 .map_err(anyhow_to_mongo_error)?;
-            for id in &consumer_ids {
-                self.record_config_change_in_session(
-                    &mut *session,
-                    current_name,
-                    "consumer",
-                    id.as_str(),
-                    "delete",
-                )
-                .await?;
-                self.record_config_change_in_session(
-                    &mut *session,
-                    new_name,
-                    "consumer",
-                    id.as_str(),
-                    "upsert",
-                )
-                .await?;
-            }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &rename_change_writes(current_name, new_name, "consumer", &consumer_ids),
+            )
+            .await?;
             Self::check_namespace_registry_fault_in_session(
                 fault,
                 NamespaceRegistryPhase::RegistryRow,
@@ -16493,16 +16525,11 @@ mod inner {
                                         .ordered(false)
                                         .session(&mut *s)
                                         .await?;
-                                    for (namespace, id) in changes.iter() {
-                                        this.record_config_change_in_session(
-                                            &mut *s,
-                                            namespace.as_str(),
-                                            "proxy",
-                                            id.as_str(),
-                                            "upsert",
-                                        )
-                                        .await?;
-                                    }
+                                    this.record_config_changes_batch_in_session(
+                                        &mut *s,
+                                        &config_change_writes(changes, "proxy", "upsert"),
+                                    )
+                                    .await?;
                                     Ok(result.inserted_ids.len())
                                 })
                             },
@@ -16662,16 +16689,11 @@ mod inner {
                                     .ordered(false)
                                     .session(&mut *s)
                                     .await?;
-                                for (namespace, id) in changes.iter() {
-                                    this.record_config_change_in_session(
-                                        &mut *s,
-                                        namespace.as_str(),
-                                        "consumer",
-                                        id.as_str(),
-                                        "upsert",
-                                    )
-                                    .await?;
-                                }
+                                this.record_config_changes_batch_in_session(
+                                    &mut *s,
+                                    &config_change_writes(changes, "consumer", "upsert"),
+                                )
+                                .await?;
                                 Ok(result.inserted_ids.len())
                             })
                         },
@@ -16973,16 +16995,11 @@ mod inner {
                                         .ordered(false)
                                         .session(&mut *s)
                                         .await?;
-                                    for (namespace, id) in changes.iter() {
-                                        this.record_config_change_in_session(
-                                            &mut *s,
-                                            namespace.as_str(),
-                                            "plugin_config",
-                                            id.as_str(),
-                                            "upsert",
-                                        )
-                                        .await?;
-                                    }
+                                    this.record_config_changes_batch_in_session(
+                                        &mut *s,
+                                        &config_change_writes(changes, "plugin_config", "upsert"),
+                                    )
+                                    .await?;
                                     this.attach_proxy_scoped_plugin_configs_in_session(
                                         &mut *s,
                                         attachments,
@@ -17118,16 +17135,11 @@ mod inner {
                                     .ordered(false)
                                     .session(&mut *s)
                                     .await?;
-                                for (namespace, id) in changes.iter() {
-                                    this.record_config_change_in_session(
-                                        &mut *s,
-                                        namespace.as_str(),
-                                        "upstream",
-                                        id.as_str(),
-                                        "upsert",
-                                    )
-                                    .await?;
-                                }
+                                this.record_config_changes_batch_in_session(
+                                    &mut *s,
+                                    &config_change_writes(changes, "upstream", "upsert"),
+                                )
+                                .await?;
                                 Ok(result.inserted_ids.len())
                             })
                         })
