@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A control plane copies its configuration once less for each update.** When a poll found changes, the control plane
-  made two full copies of the configuration of all namespaces before it published it. It now makes one, so an update
-  needs less CPU time and less memory at its peak. What data planes receive does not change.
+- **A control plane copies its configuration once less for each update.** When a poll applied only the changes, the
+  control plane made two full copies of the configuration of all namespaces before it published it. It now makes one, so
+  such an update needs less CPU time and less memory at its peak. Updates that need a full reload, such as consumer
+  changes, stay as they were. What data planes receive does not change.
 
 ## [1.7.0] - 2026-12-31
 
