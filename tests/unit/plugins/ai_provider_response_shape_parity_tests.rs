@@ -385,9 +385,95 @@ fn tool_result_blocks() -> Vec<(&'static str, Value)> {
             })),
         ),
         (
+            "gemini functionResponse.response",
+            gemini_parts_with(json!({
+                "functionResponse": {"name": "lookup", "response": {"rows": [{"note": MARKER}]}}
+            })),
+        ),
+        (
+            "gemini function_response.response",
+            gemini_parts_with(json!({
+                "function_response": {"name": "lookup", "response": {"note": MARKER}}
+            })),
+        ),
+        (
+            "gemini toolResponse.response",
+            gemini_parts_with(json!({
+                "toolResponse": {
+                    "id": "t", "toolType": "GOOGLE_SEARCH_WEB", "response": {"rows": [MARKER]}
+                }
+            })),
+        ),
+        (
+            "gemini tool_response.response",
+            gemini_parts_with(json!({
+                "tool_response": {"tool_type": "URL_CONTEXT", "response": {"note": MARKER}}
+            })),
+        ),
+        (
+            "gemini toolCall.args",
+            gemini_parts_with(json!({
+                "toolCall": {
+                    "id": "t", "toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": [MARKER]}
+                }
+            })),
+        ),
+        (
+            "gemini tool_call.args",
+            gemini_parts_with(json!({
+                "tool_call": {"tool_type": "GOOGLE_MAPS", "args": {"query": MARKER}}
+            })),
+        ),
+        (
             "gemini codeExecutionResult.output, one part without a list",
             gemini_single_part_with(json!({
                 "codeExecutionResult": {"outcome": "OUTCOME_OK", "output": MARKER}
+            })),
+        ),
+    ]
+}
+
+/// Anthropic answers whose text block cites a source, with the marker in one text
+/// of the citation.
+fn cited_sources() -> Vec<(&'static str, Value)> {
+    let citing = |citation: Value| {
+        anthropic_content_with(json!({"type": "text", "text": ANSWER, "citations": [citation]}))
+    };
+    vec![
+        (
+            "anthropic char_location cited_text",
+            citing(json!({
+                "type": "char_location", "cited_text": MARKER, "document_index": 0,
+                "document_title": "a page", "start_char_index": 0, "end_char_index": 50
+            })),
+        ),
+        (
+            "anthropic page_location document_title",
+            citing(json!({
+                "type": "page_location", "cited_text": "a line", "document_index": 0,
+                "document_title": MARKER, "start_page_number": 1, "end_page_number": 2
+            })),
+        ),
+        (
+            "anthropic content_block_location cited_text",
+            citing(json!({
+                "type": "content_block_location", "cited_text": MARKER, "document_index": 0,
+                "document_title": null, "start_block_index": 0, "end_block_index": 1
+            })),
+        ),
+        (
+            "anthropic web_search_result_location title",
+            citing(json!({
+                "type": "web_search_result_location", "cited_text": "a line",
+                "url": "https://example.com", "title": MARKER, "encrypted_index": "c2VjcmV0"
+            })),
+        ),
+        (
+            "anthropic search_result_location source",
+            citing(json!({
+                "type": "search_result_location", "cited_text": "a line", "source": MARKER,
+                "title": null, "search_result_index": 0, "start_block_index": 0,
+                "end_block_index": 1
             })),
         ),
     ]
@@ -686,6 +772,7 @@ fn response_shapes() -> Vec<ResponseShape> {
     shapes.extend(
         tool_result_blocks()
             .into_iter()
+            .chain(cited_sources())
             .map(|(name, body)| read_by_both(name, body)),
     );
     shapes.push(read_by_both(
@@ -1076,7 +1163,7 @@ async fn non_ai_body_is_not_enforced_by_any_plugin_in_the_table() {
 
 /// A list called `content` is not only a model's answer. A document, a search
 /// result or an unknown block in one is read inside a tool result and nowhere
-/// else.
+/// else, and only a text block has citations.
 #[tokio::test]
 async fn context_shapes_outside_a_tool_result_are_not_read_as_an_answer() {
     let blocks = [
@@ -1088,6 +1175,8 @@ async fn context_shapes_outside_a_tool_result_are_not_read_as_an_answer() {
         json!({"functionResponse": {"name": "lookup", "response": {"note": MARKER}}}),
         json!({"type": "phone_call", "reason": MARKER}),
         json!({"type": "shell_call_output", "stdout": MARKER}),
+        json!({"id": 7, "citations": [{"title": MARKER}]}),
+        json!({"type": "article", "citations": [{"cited_text": MARKER, "source": MARKER}]}),
     ];
     for block in &blocks {
         let body = json!({"id": 7, "content": [block]});

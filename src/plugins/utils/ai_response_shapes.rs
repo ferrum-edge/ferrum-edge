@@ -501,6 +501,61 @@ pub fn visit_annotation_texts_mut(annotation: &mut Value, visit: &mut impl FnMut
     }
 }
 
+/// Members of an Anthropic citation that hold text: the passage it repeats, the
+/// title of its source, and the name that the client gave a search result. The
+/// other members are a link, positions, and references that Anthropic takes back
+/// unchanged only.
+const CITATION_TEXT_MEMBERS: &[&str] = &["cited_text", "document_title", "title", "source"];
+
+/// The citations of one Anthropic text block. An entry of another kind in a list
+/// called `content` can have `citations` that no model wrote.
+pub fn block_citations(block: &Value) -> &[Value] {
+    if !is_text_block(block) {
+        return &[];
+    }
+    block
+        .get("citations")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Rewriting twin of [`block_citations`].
+pub fn block_citations_mut(block: &mut Value) -> &mut [Value] {
+    if !is_text_block(block) {
+        return &mut [];
+    }
+    block
+        .get_mut("citations")
+        .and_then(Value::as_array_mut)
+        .map_or(&mut [], Vec::as_mut_slice)
+}
+
+fn is_text_block(block: &Value) -> bool {
+    block.get("type").and_then(Value::as_str) == Some("text")
+}
+
+/// Visit every text of one Anthropic citation, with the name of its member.
+pub fn visit_citation_texts<'a>(
+    citation: &'a Value,
+    visit: &mut impl FnMut(&'static str, &'a str),
+) {
+    for &name in CITATION_TEXT_MEMBERS {
+        if let Some(text) = citation.get(name).and_then(Value::as_str) {
+            visit(name, text);
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_citation_texts`]: every value it hands over is a
+/// string.
+pub fn visit_citation_texts_mut(citation: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    for &name in CITATION_TEXT_MEMBERS {
+        if let Some(text) = citation.get_mut(name).filter(|text| text.is_string()) {
+            visit(text);
+        }
+    }
+}
+
 /// Whether a JSON document is a Responses API response, rather than an error
 /// body or another API's document.
 fn is_responses_document(document: &Value) -> bool {

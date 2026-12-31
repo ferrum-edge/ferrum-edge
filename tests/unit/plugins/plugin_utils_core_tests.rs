@@ -2483,6 +2483,42 @@ fn anthropic_sse_unknown_delta_type_is_uninspectable() {
     assert!(!inspectable);
 }
 
+/// Citations stream as `citations_delta` events, a delta type that is not read.
+/// A text block that already has some when it starts carries the same content.
+#[test]
+fn anthropic_sse_citations_are_uninspectable_wherever_they_arrive() {
+    let cited = r#"[{"type":"char_location","cited_text":"a passage","document_title":null}]"#;
+    let start = |citations: &str| {
+        format!(
+            r#"{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":"","citations":{citations}}}}}"#
+        )
+    };
+    let envelope = |citations: &str| {
+        format!(
+            r#"{{"type":"message_start","message":{{"content":[{{"type":"text","text":"","citations":{citations}}}]}}}}"#
+        )
+    };
+    let delta = format!(
+        r#"{{"type":"content_block_delta","index":0,"delta":{{"type":"citations_delta","citation":{cited}}}}}"#
+    );
+    for (event, inspectable) in [
+        (start("[]"), true),
+        (start("null"), true),
+        (envelope("[]"), true),
+        (start(cited), false),
+        (envelope(cited), false),
+        (delta, false),
+    ] {
+        let mut reassembler = SseReassembler::with_extended_provider_shapes();
+        reassembler.push_event_frame(None, &serde_json::from_str(&event).unwrap());
+        assert_eq!(
+            !reassembler.provider_stream_uninspectable(),
+            inspectable,
+            "{event}"
+        );
+    }
+}
+
 #[test]
 fn anthropic_sse_discriminator_disagreement_is_uninspectable() {
     // The `event:` line and the JSON `type` describe different events, so at

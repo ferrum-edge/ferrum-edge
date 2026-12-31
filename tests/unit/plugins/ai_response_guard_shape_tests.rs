@@ -857,6 +857,24 @@ fn answers_with_a_tool_result(answer: &str, secret: &str) -> Vec<(&'static str, 
             gemini(json!({"executableCode": {"language": "PYTHON", "code": secret}})),
         ),
         (
+            "functionResponse",
+            gemini(
+                json!({"functionResponse": {"name": "find", "response": {"rows": [{"note": secret}, document]}}}),
+            ),
+        ),
+        (
+            "toolResponse",
+            gemini(
+                json!({"toolResponse": {"id": "t", "toolType": "GOOGLE_SEARCH_WEB", "response": {"note": secret}}}),
+            ),
+        ),
+        (
+            "toolCall",
+            gemini(
+                json!({"toolCall": {"id": "t", "toolType": "GOOGLE_SEARCH_WEB", "args": {"queries": [secret]}}}),
+            ),
+        ),
+        (
             "codeExecutionResult, one part without a list",
             gemini_with_a_single_part(
                 answer,
@@ -870,6 +888,58 @@ fn answers_with_a_tool_result(answer: &str, secret: &str) -> Vec<(&'static str, 
 async fn tool_results_in_content_blocks_are_redacted() {
     for (label, body) in answers_with_a_tool_result("ok", &format!("ssn {SSN}")) {
         assert_every_occurrence_is_governed(label, JSON, &body.to_string()).await;
+    }
+}
+
+/// An Anthropic answer whose text block has `citations`.
+fn anthropic_with_citations(answer: &str, citations: Value) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": answer, "citations": citations}]
+    })
+}
+
+/// A citation repeats a passage of its source, and names the source.
+#[tokio::test]
+async fn the_citations_of_an_anthropic_answer_are_redacted() {
+    let secret = format!("ssn {SSN}");
+    let body = anthropic_with_citations(
+        "ok",
+        json!([
+            {"type": "char_location", "cited_text": secret, "document_index": 0,
+                "document_title": secret, "start_char_index": 0, "end_char_index": 15},
+            {"type": "web_search_result_location", "cited_text": secret, "title": secret,
+                "url": "https://example.com", "encrypted_index": "c2VjcmV0"},
+            {"type": "search_result_location", "cited_text": secret, "title": null,
+                "source": secret, "search_result_index": 0, "start_block_index": 0, "end_block_index": 1}
+        ]),
+    )
+    .to_string();
+    assert_every_occurrence_is_governed("citations", JSON, &body).await;
+}
+
+/// The link and the opaque references of a citation are no text, and Anthropic
+/// takes them back unchanged only.
+#[tokio::test]
+async fn the_references_of_a_citation_are_left_alone() {
+    let link = format!("https://example.com/{SSN}");
+    let body = anthropic_with_citations(
+        "ok",
+        json!([
+            {"type": "page_location", "cited_text": "a line", "document_index": 0,
+                "document_title": null, "file_id": SSN, "start_page_number": 1, "end_page_number": 2},
+            {"type": "web_search_result_location", "cited_text": "a line", "title": null,
+                "url": link, "encrypted_index": SSN}
+        ]),
+    )
+    .to_string();
+    for action in ["reject", "redact"] {
+        assert_eq!(
+            deliver(guard(action), JSON, &body).await,
+            Ok(body.clone()),
+            "{action}"
+        );
     }
 }
 
@@ -1125,6 +1195,24 @@ async fn completion_length_leaves_tool_results_in_content_blocks_out() {
                 "{label}: {answer}"
             );
         }
+    }
+}
+
+/// The passage that a citation repeats comes from its source.
+#[tokio::test]
+async fn completion_length_leaves_citations_out() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    for (answer, within) in [("short", true), ("too long", false)] {
+        let body = anthropic_with_citations(
+            answer,
+            json!([{"type": "char_location", "cited_text": "a long passage", "document_title": "a long title"}]),
+        )
+        .to_string();
+        assert_eq!(
+            deliver(config.clone(), JSON, &body).await.is_ok(),
+            within,
+            "{answer}"
+        );
     }
 }
 

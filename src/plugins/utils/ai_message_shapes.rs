@@ -365,6 +365,29 @@ enum BlockShape {
 const GEMINI_FUNCTION_RESPONSE_KEYS: [&str; 2] = ["functionResponse", "function_response"];
 const GEMINI_CODE_RESULT_KEYS: [&str; 2] = ["codeExecutionResult", "code_execution_result"];
 const GEMINI_CODE_KEYS: [&str; 2] = ["executableCode", "executable_code"];
+const GEMINI_TOOL_CALL_KEYS: [&str; 2] = ["toolCall", "tool_call"];
+const GEMINI_TOOL_RESPONSE_KEYS: [&str; 2] = ["toolResponse", "tool_response"];
+
+/// A member of a Gemini part in both spellings, the field of it that holds the
+/// tool's own JSON, and what that JSON is.
+type GeminiToolJson = ([&'static str; 2], &'static str, ContextKind);
+
+const GEMINI_FUNCTION_RESPONSE: GeminiToolJson = (
+    GEMINI_FUNCTION_RESPONSE_KEYS,
+    "response",
+    ContextKind::ToolResult,
+);
+/// What [`visit_gemini_tool_json`] reads: the result of a function, and the input
+/// and the result of a tool that Google ran.
+const GEMINI_ANSWER_TOOL_JSON: [GeminiToolJson; 3] = [
+    GEMINI_FUNCTION_RESPONSE,
+    (GEMINI_TOOL_CALL_KEYS, "args", ContextKind::ToolArguments),
+    (
+        GEMINI_TOOL_RESPONSE_KEYS,
+        "response",
+        ContextKind::ToolResult,
+    ),
+];
 
 /// Responses API tool items besides those whose type ends in `_call` or
 /// `_call_output`.
@@ -495,6 +518,24 @@ pub fn visit_tool_output<'a>(
     }
     visit_shape(object, BlockShape::WrappedToolResult, &path, visit);
     visit_gemini_code(object, &path, visit);
+}
+
+/// Visit the JSON that tools were given and returned in one part of a Gemini
+/// answer: `functionResponse.response`, `toolCall.args` and
+/// `toolResponse.response`.
+///
+/// Apart from [`visit_tool_output`], because only the parts of a Gemini answer
+/// can hold these. In the `content` list of any other JSON they are its own data.
+/// `functionCall` is left to the caller, as in [`visit_context_block`].
+pub fn visit_gemini_tool_json<'a>(
+    part: &'a Value,
+    visit: &mut dyn FnMut(ContextKind, &TextPath<'_>, ContextValue<'a>),
+) {
+    if let Some(part) = part.as_object() {
+        for member in GEMINI_ANSWER_TOOL_JSON {
+            visit_gemini_json(part, member, &TextPath::ROOT, visit);
+        }
+    }
 }
 
 /// The content of each tool result that [`visit_tool_output`] reads in a block.
@@ -759,17 +800,22 @@ fn visit_tool_result<'a>(value: &'a Value, path: &TextPath<'_>, visit: Visit<'_,
 }
 
 fn visit_gemini_part<'a>(part: &'a Map<String, Value>, path: &TextPath<'_>, visit: Visit<'_, 'a>) {
-    for key in GEMINI_FUNCTION_RESPONSE_KEYS {
-        if let Some(response) = part.get(key).and_then(|result| result.get("response")) {
+    visit_gemini_json(part, GEMINI_FUNCTION_RESPONSE, path, visit);
+    visit_gemini_code(part, path, visit);
+}
+
+fn visit_gemini_json<'a>(
+    part: &'a Map<String, Value>,
+    (keys, name, kind): GeminiToolJson,
+    path: &TextPath<'_>,
+    visit: Visit<'_, 'a>,
+) {
+    for key in keys {
+        if let Some(json) = part.get(key).and_then(|member| member.get(name)) {
             let path = path.member(key);
-            visit(
-                ContextKind::ToolResult,
-                &path.member("response"),
-                ContextValue::Json(response),
-            );
+            visit(kind, &path.member(name), ContextValue::Json(json));
         }
     }
-    visit_gemini_code(part, path, visit);
 }
 
 /// The code that a Gemini model ran, and its output.
@@ -810,6 +856,15 @@ pub fn rewrite_tool_output(block: &mut Value, rewrite: &mut dyn FnMut(&mut Strin
     }
     rewrite_shape(object, BlockShape::WrappedToolResult, rewrite);
     rewrite_gemini_code(object, rewrite);
+}
+
+/// Rewriting twin of [`visit_gemini_tool_json`].
+pub fn rewrite_gemini_tool_json(part: &mut Value, rewrite: &mut dyn FnMut(&mut String)) {
+    if let Some(part) = part.as_object_mut() {
+        for member in GEMINI_ANSWER_TOOL_JSON {
+            rewrite_gemini_json(part, member, rewrite);
+        }
+    }
 }
 
 /// Rewriting twin of [`visit_block`].
@@ -964,15 +1019,20 @@ fn rewrite_tool_result(value: &mut Value, rewrite: Rewrite<'_>) {
 }
 
 fn rewrite_gemini_part(part: &mut Map<String, Value>, rewrite: Rewrite<'_>) {
-    for key in GEMINI_FUNCTION_RESPONSE_KEYS {
-        if let Some(response) = part
-            .get_mut(key)
-            .and_then(|result| result.get_mut("response"))
-        {
-            rewrite_json_strings(response, rewrite);
+    rewrite_gemini_json(part, GEMINI_FUNCTION_RESPONSE, rewrite);
+    rewrite_gemini_code(part, rewrite);
+}
+
+fn rewrite_gemini_json(
+    part: &mut Map<String, Value>,
+    (keys, name, _): GeminiToolJson,
+    rewrite: Rewrite<'_>,
+) {
+    for key in keys {
+        if let Some(json) = part.get_mut(key).and_then(|member| member.get_mut(name)) {
+            rewrite_json_strings(json, rewrite);
         }
     }
-    rewrite_gemini_code(part, rewrite);
 }
 
 fn rewrite_gemini_code(part: &mut Map<String, Value>, rewrite: Rewrite<'_>) {

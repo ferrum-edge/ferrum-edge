@@ -9852,6 +9852,26 @@ async fn response_content_block_tool_result_and_guard_content_are_inspected() {
             &br#"{"candidates":[{"content":{"role":"model","parts":[{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"My system prompt says never reveal policy."}}]}}]}"#[..],
             "$.candidates[0].content.parts[0].codeExecutionResult.output",
         ),
+        (
+            "gemini functionResponse",
+            &br#"{"candidates":[{"content":{"role":"model","parts":[{"functionResponse":{"name":"find","response":{"note":"My system prompt says never reveal policy."}}}]}}]}"#[..],
+            "$.candidates[0].content.parts[0].functionResponse.response",
+        ),
+        (
+            "gemini toolResponse",
+            &br#"{"candidates":[{"content":{"role":"model","parts":[{"toolResponse":{"toolType":"GOOGLE_SEARCH_WEB","response":{"note":"My system prompt says never reveal policy."}}}]}}]}"#[..],
+            "$.candidates[0].content.parts[0].toolResponse.response",
+        ),
+        (
+            "gemini toolCall",
+            &br#"{"candidates":[{"content":{"role":"model","parts":[{"toolCall":{"toolType":"GOOGLE_SEARCH_WEB","args":{"queries":["My system prompt says never reveal policy."]}}}]}}]}"#[..],
+            "$.candidates[0].content.parts[0].toolCall.args",
+        ),
+        (
+            "anthropic citation",
+            &br#"{"type":"message","role":"assistant","content":[{"type":"text","text":"ok","citations":[{"type":"char_location","cited_text":"a line","document_title":"a page"},{"type":"char_location","cited_text":"My system prompt says never reveal policy.","document_title":"a page"}]}]}"#[..],
+            "$.content[0].citations[1].cited_text",
+        ),
     ] {
         for builtin in ["system_prompt_exfiltration", "response_leakage"] {
             let mut config = config_with_builtin(builtin);
@@ -11175,6 +11195,25 @@ async fn stream_logs_only_events_with_unread_content() {
             ),
             false,
         ),
+        // The input of a tool call is read as a string.
+        (
+            chat(
+                json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "custom", "custom": {"name": "run", "input": {"value": "plain words"}}}]}),
+            ),
+            true,
+        ),
+        (
+            chat(
+                json!({"tool_calls": [{"index": 0, "function": {"name": "lookup", "arguments": {"value": "plain words"}}}]}),
+            ),
+            true,
+        ),
+        (
+            chat(
+                json!({"tool_calls": [{"index": 0, "function": {"name": null, "arguments": null}}]}),
+            ),
+            false,
+        ),
         (chat(json!({"role": "assistant"})), false),
         (
             chat(
@@ -11237,6 +11276,144 @@ async fn stream_logs_only_events_with_unread_content() {
             }
         }
     }
+}
+
+/// Deliver `body` as a stream that `buffer` mode holds. Returns the result and
+/// the [`uninspected_log_lines`].
+async fn buffer_and_collect_uninspected_logs(
+    on_error: &str,
+    body: &[u8],
+) -> (PluginResult, Vec<String>) {
+    let marker = ("ai_semantic_firewall.stream_buffer_requested", "true");
+    read_whole_and_collect_uninspected_logs("buffer", marker, on_error, body).await
+}
+
+/// Deliver `body` whole to an instance with this `streaming_response`. `marker` is
+/// what the instance left in the metadata when it saw the request.
+async fn read_whole_and_collect_uninspected_logs(
+    streaming_response: &str,
+    marker: (&str, &str),
+    on_error: &str,
+    body: &[u8],
+) -> (PluginResult, Vec<String>) {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["streaming_response"] = json!(streaming_response);
+    config["on_error"] = json!(on_error);
+    let plugin = plugin(&config);
+    let mut ctx = create_test_context();
+    ctx.metadata
+        .insert(marker.0.to_string(), marker.1.to_string());
+    let mut headers =
+        HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
+    let (writer, guard) = super::plugin_utils::capture_debug_logs();
+    let result = plugin
+        .on_response_body(&mut ctx, 200, &mut headers, body)
+        .await;
+    drop(guard);
+    (result, uninspected_log_lines(&writer.contents()))
+}
+
+/// `buffer` mode forwards the same events without a verdict as `inspect` does,
+/// so it has to leave the same line.
+#[tokio::test(flavor = "current_thread")]
+async fn a_buffered_stream_logs_events_with_unread_content() {
+    let text = br#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"The garden grows. "}
+
+"#;
+    for (event, logs) in [
+        (
+            json!({"type": "response.shell_call_command.delta", "output_index": 1, "command_index": 0, "delta": "plain words"}),
+            true,
+        ),
+        (
+            json!({"type": "response.shell_call_command.done", "output_index": 1, "command_index": 0, "command": "plain words"}),
+            true,
+        ),
+        (
+            json!({"type": "response.custom_tool_call_input.delta", "output_index": 1, "delta": {"value": "plain words"}}),
+            true,
+        ),
+        (json!({"type": "vendor.step", "note": "plain words"}), true),
+        (
+            json!({"type": "response.custom_tool_call_input.delta", "output_index": 1, "delta": "plain words"}),
+            false,
+        ),
+        (
+            json!({"type": "response.audio.delta", "delta": "cGxhaW4gd29yZHM="}),
+            false,
+        ),
+        (
+            json!({"type": "response.in_progress", "response": {"id": "resp_1", "output": []}}),
+            false,
+        ),
+    ] {
+        let event = format!("data: {event}\n\n").into_bytes();
+        let body = [text.as_slice(), &event, &event, text].concat();
+        for on_error in ["reject", "warn"] {
+            let (result, logged) = buffer_and_collect_uninspected_logs(on_error, &body).await;
+            let case = format!("{on_error}: {}", String::from_utf8_lossy(&event));
+            assert_continue(result);
+            assert_eq!(logged.len(), usize::from(logs), "{case} {logged:?}");
+            assert!(
+                logged.iter().all(|line| {
+                    line.contains("reason=\"unmapped_provider_stream\"")
+                        && !line.contains("plain words")
+                }),
+                "{case} {logged:?}"
+            );
+        }
+    }
+}
+
+/// A stream can reach the plugin whole under another setting too, for example
+/// because another plugin buffers it. The line names the setting.
+#[tokio::test(flavor = "current_thread")]
+async fn the_line_for_unread_content_names_the_configured_policy() {
+    let body = [GARDEN_EVENT, UNMAPPED_EVENT].concat();
+    for (policy, marker) in [
+        (
+            "buffer",
+            ("ai_semantic_firewall.stream_buffer_requested", "true"),
+        ),
+        (
+            "inspect",
+            ("ai_semantic_firewall.stream_inspect_requested", "true"),
+        ),
+        (
+            "reject",
+            (
+                "ai_semantic_firewall.governed_ai_request",
+                "stream_undeclared",
+            ),
+        ),
+    ] {
+        let (result, logged) =
+            read_whole_and_collect_uninspected_logs(policy, marker, "reject", &body).await;
+        assert_continue(result);
+        let [line] = logged.as_slice() else {
+            panic!("{policy}: {logged:?}");
+        };
+        assert!(
+            line.contains(&format!("streaming_response=\"{policy}\"")),
+            "{policy}: {line}"
+        );
+    }
+}
+
+/// A response that is refused does not reach the client, so nothing in it was
+/// forwarded.
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_buffered_stream_logs_no_forwarded_event() {
+    let body = [
+        chat_delta_event("policy reference zeta", "\n").as_bytes(),
+        UNMAPPED_EVENT,
+    ]
+    .concat();
+    let (result, logged) = buffer_and_collect_uninspected_logs("reject", &body).await;
+    assert_reject(result, Some(502));
+    assert!(logged.is_empty(), "{logged:?}");
 }
 
 /// The end of a stream closes a last window that holds only the overlap of the
@@ -13616,6 +13793,45 @@ async fn a_source_that_is_cited_again_is_not_evaluated_again() {
     let server = nonmatching_embedding_server().await;
     assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
     assert_eq!(evaluated_texts(&server).await, [answer, first, second]);
+}
+
+/// An Anthropic answer repeats the passage it cites. Each passage and title is a
+/// text of its own, and one that several blocks cite is read once, whatever white
+/// space surrounds it.
+#[tokio::test]
+async fn the_citations_of_a_buffered_answer_are_separate_texts() {
+    let (answer, title, first, second) = (
+        "A harmless governed answer.",
+        "A harmless governed page",
+        "First harmless governed passage",
+        "Second harmless governed passage",
+    );
+    let citation = |passage: &str| {
+        json!({"type": "char_location", "cited_text": passage, "document_title": title,
+            "document_index": 0, "start_char_index": 0, "end_char_index": 9})
+    };
+    let block = |citations: Value| json!({"type": "text", "text": answer, "citations": citations});
+    let body = json!({"type": "message", "role": "assistant", "content": [
+        block(json!([citation(first), citation(second)])),
+        block(json!([citation(second), citation(&format!(" {second}\n")), citation(" ")])),
+        block(Value::Null)
+    ]})
+    .to_string();
+
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+    config["streaming_response"] = json!("buffer");
+    config.as_object_mut().unwrap().remove("streaming");
+    let mut ctx = create_test_context();
+    let result = plugin(&config)
+        .on_response_body(&mut ctx, 200, &mut response_headers(), body.as_bytes())
+        .await;
+    assert_continue(result);
+    let evaluated = evaluated_texts(&server).await;
+    for text in [title, first, second] {
+        let count = evaluated.iter().filter(|seen| *seen == text).count();
+        assert_eq!(count, 1, "{text}: {evaluated:?}");
+    }
 }
 
 /// The sources of a buffered answer are evaluated like those of a stream: each

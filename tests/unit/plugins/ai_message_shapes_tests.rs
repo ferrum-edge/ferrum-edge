@@ -6,8 +6,9 @@ use ferrum_edge::plugins::utils::ai_message_shapes::{
     ContextKind, ContextValue, PromptSideText, TextPath, for_each_gemini_content,
     for_each_gemini_content_mut, for_each_request_document, for_each_request_document_mut,
     has_prompt_side_text, is_context_block, is_request_batch, one_or_many, request_batches,
-    rewrite_cohere_tools, rewrite_context_block, rewrite_prompt_side_texts, rewrite_rag_document,
-    rewrite_tool_output, visit_cohere_tools, visit_context_block, visit_context_block_parts,
+    rewrite_cohere_tools, rewrite_context_block, rewrite_gemini_tool_json,
+    rewrite_prompt_side_texts, rewrite_rag_document, rewrite_tool_output, visit_cohere_tools,
+    visit_context_block, visit_context_block_parts, visit_gemini_tool_json,
     visit_prompt_side_texts, visit_rag_document, visit_tool_output,
 };
 use serde_json::{Value, json};
@@ -184,6 +185,69 @@ fn a_tool_output_is_rewritten_exactly_where_it_is_read() {
                 });
             },
             rewrite_tool_output,
+        );
+    }
+}
+
+/// What a part of a Gemini answer says about its tools, apart from the function
+/// call and the code, which have readers of their own.
+#[test]
+fn the_tool_json_of_a_gemini_part_is_rewritten_exactly_where_it_is_read() {
+    for (part, expected) in [
+        (
+            json!({"functionResponse": {"id": "x", "name": "x", "response": {"k": {"n": ["v", 1]}}}}),
+            Some((ContextKind::ToolResult, ".functionResponse.response")),
+        ),
+        (
+            json!({"function_response": {"name": "x", "response": {"k": "v"}}}),
+            Some((ContextKind::ToolResult, ".function_response.response")),
+        ),
+        (
+            json!({"toolCall": {"id": "x", "toolType": "x", "args": {"queries": ["v"]}}}),
+            Some((ContextKind::ToolArguments, ".toolCall.args")),
+        ),
+        (
+            json!({"tool_call": {"tool_type": "x", "args": {"query": "v"}}}),
+            Some((ContextKind::ToolArguments, ".tool_call.args")),
+        ),
+        (
+            json!({"toolResponse": {"id": "x", "toolType": "x", "response": {"k": ["v"]}}}),
+            Some((ContextKind::ToolResult, ".toolResponse.response")),
+        ),
+        (
+            json!({"tool_response": {"tool_type": "x", "response": "v"}}),
+            Some((ContextKind::ToolResult, ".tool_response.response")),
+        ),
+        (
+            json!({"functionCall": {"name": "x", "args": {"k": "x"}}}),
+            None,
+        ),
+        (json!({"codeExecutionResult": {"output": "x"}}), None),
+        (
+            json!({"toolResponse": {"toolType": "x"}, "text": "x"}),
+            None,
+        ),
+        (json!("x"), None),
+    ] {
+        let mut read = Vec::new();
+        visit_gemini_tool_json(&part, &mut |kind, path, value| {
+            value.each_string(&mut |text| read.push((kind, path.to_string(), text.to_string())));
+        });
+        let expected: Vec<_> = expected
+            .map(|(kind, path)| (kind, path.to_string(), "v".to_string()))
+            .into_iter()
+            .collect();
+        assert_eq!(read, expected, "{part}");
+
+        assert_twins(
+            &part.to_string(),
+            &part,
+            |part, strings| {
+                visit_gemini_tool_json(part, &mut |_, _, value| {
+                    value.each_string(&mut |text| strings.push(text.to_string()));
+                });
+            },
+            rewrite_gemini_tool_json,
         );
     }
 }

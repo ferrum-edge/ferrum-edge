@@ -29,7 +29,8 @@
 use super::super::RequestContext;
 use super::ai_response_shapes::{
     MessageSideText, ResponsesEventField, TOOL_CALL_WRAPPERS, is_responses_event,
-    is_responses_event_field, visit_message_side_texts, visit_responses_event_fields,
+    is_responses_event_field, tool_call_values, visit_message_side_texts,
+    visit_responses_event_fields,
 };
 use super::responses_finished::KnownTexts;
 use serde_json::Value;
@@ -1165,6 +1166,20 @@ const RESPONSES_FINISHED_ENVELOPE: &[&str] = &[
     "delta",
     "response",
 ];
+
+/// Whether a tool-call fragment of a chat-completion chunk has an input that is
+/// no string. A stream sends the input as the pieces of one string, so any other
+/// value is left out of the reassembled call.
+fn chat_tool_input_is_unread(frame: &Value) -> bool {
+    let choices = frame.get("choices").and_then(Value::as_array);
+    choices
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| choice.get("delta")?.get("tool_calls")?.as_array())
+        .flatten()
+        .flat_map(|call| tool_call_values(call, "arguments"))
+        .any(|(_, _, input)| !input.is_string() && holds_content(input))
+}
 
 /// Whether a member of a stream event holds a non-empty text at any depth.
 fn holds_content(value: &Value) -> bool {
@@ -2553,14 +2568,14 @@ impl SseReassembler {
         Some((content, delta))
     }
 
-    /// Whether a Responses-API event carries content that neither this
-    /// reassembler nor
+    /// Whether an event carries content that neither this reassembler nor
     /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
-    /// reads: an unknown `delta` or finished output. An event without content,
-    /// such as a lifecycle event, has none.
+    /// reads: an unknown `delta` or finished output of the Responses API, or the
+    /// input of a chat-completion tool call that is no string. An event without
+    /// content, such as a lifecycle event, has none.
     pub fn leaves_content_unread(&self, frame: &Value) -> bool {
         if !is_responses_event(frame) {
-            return false;
+            return chat_tool_input_is_unread(frame);
         }
         if frame.get("delta").is_some_and(holds_content) && self.responses_delta(frame).is_none() {
             return true;
@@ -2832,7 +2847,9 @@ impl SseReassembler {
     ///
     /// `false` means the block is a type this reassembler cannot fold
     /// (`thinking`, `image`, `redacted_thinking`, or a block type added after
-    /// this code was written), so the caller marks the stream uninspectable.
+    /// this code was written), or a text block that already has citations, which
+    /// are not read here any more than a `citations_delta` event is. The caller
+    /// then marks the stream uninspectable.
     /// Bounded exactly like the delta path: one level, this block's own fields,
     /// and the [`MAX_ANTHROPIC_CONTENT_BLOCKS`] ceiling applies through
     /// [`anthropic_block_mut`](Self::anthropic_block_mut).
@@ -2842,7 +2859,10 @@ impl SseReassembler {
             Some("text") => {
                 let seed = block.get("text").and_then(Value::as_str).unwrap_or("");
                 self.anthropic_block_mut(index).text.push_str(seed);
-                true
+                match block.get("citations") {
+                    None | Some(Value::Null) => true,
+                    Some(citations) => citations.as_array().is_some_and(Vec::is_empty),
+                }
             }
             // Client tool calls and the provider-executed variants all announce
             // the invoked name here and stream their arguments as

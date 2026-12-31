@@ -38,6 +38,82 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### AI plugins read citations and the tool parts of Gemini
+
+**Breaking.** In a buffered answer, `ai_response_guard` and `ai_semantic_firewall` also read:
+
+| Provider | Now read |
+|---|---|
+| Anthropic | `cited_text`, `document_title`, `title` and `source` of each entry in the `citations[]` of a text block |
+| Gemini | `functionResponse.response`, `toolCall.args` and `toolResponse.response` of each part |
+
+A match there has the same effect as one in other text.
+
+**You are affected if** a rule matches text that an answer quotes from a source, or text that a
+tool of Google was given or returned. `ferrum-edge validate` cannot see this.
+
+`ai_semantic_firewall` sends this text to its embedding provider like any other text, also in
+`mode: dry_run`. Before you upgrade, check that the provider may receive passages from cited sources
+and the inputs and results of Gemini tools. Each different citation text also counts as one text, and
+more than 1024 texts in one answer make it uninspectable, as before.
+
+An Anthropic event stream whose text block starts with citations is now uninspectable, as a stream
+with `citations_delta` events already was. `on_error` in `ai_semantic_firewall` and `action` in
+`ai_response_guard` decide what happens to it.
+
+**Operator action:** none if your rules should apply to this text. To see first what they match,
+use `action: warn` in `ai_response_guard` and `mode: dry_run` in `ai_semantic_firewall`. The
+instance then refuses and redacts no match, also in other text, so do this in a test environment.
+You cannot leave out this text alone: in `ai_semantic_firewall`, the paths `$.content[*].text` and
+`$.candidates[*].content.parts[*].text` select it together with the text of the answer. Do not
+remove them from `extraction.response_json_paths` for this purpose. An ordinary answer would then
+have no text to inspect, and the defaults (`on_error: reject` and `fail_on_uninspectable_body: true`)
+refuse it.
+
+### `ai_tool_governor` governs custom tool calls of the Responses API
+
+**Breaking.** A `custom_tool_call` item in an answer of the OpenAI Responses API follows the tool
+policy like a `function_call` item.
+
+**You are affected if** your clients define custom tools and an instance with `mode: enforce` (the
+default) inspects the answers of such a route:
+
+- A call that the policy does not allow is refused. With `default_action: deny` (the default), that
+  is every call of a custom tool without a key.
+- A call of a tool with a key now follows that key. Its limits and argument rules apply to the
+  `input`. With `action: require_approval` your approval webhook decides about it, as about a function
+  call, and also gets the `input` if `approval.include_arguments` is `true`.
+- An `input` that is a JSON document with the same member twice is refused, also with
+  `action: allow`, like such arguments of a function.
+
+Two streamed calls that the API does not allow are now refused too, also for a `function_call`: one
+that gets more input after an event gave its finished input, and one in the `item` of an event other
+than `response.output_item.added` and `response.output_item.done`. With `unknown_shape_action: allow`
+the second one is forwarded, as before. Streams that follow the API are not affected.
+
+| Setting under `inspect` | Default | What happens to an answer with a refused call |
+|---|---|---|
+| `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
+| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call. A buffered stream, and a JSON answer to a streaming request, are refused. A JSON answer to any other request is checked only with the setting above |
+
+An instance with both set to `false` is not affected. `ferrum-edge validate` cannot see this.
+
+**Operator action:** search your clients for tools with `"type": "custom"`, and add a key for each
+under its `name`. The key `custom` is not enough. Do not use `required_args` or `json_schema` for a
+tool whose input is not JSON: they refuse it.
+
+For a first list of names, run the instance with `mode: dry_run` in a test environment, as it refuses
+nothing in this mode. Keep `inspect.response_tool_calls` and `observability.emit_metadata` on (the
+defaults). The transaction log then has names in `ai_tool_governor.tool_names`. Do not rely on this
+list alone. The plugin decides about groups of calls, and the list has only the names from the groups
+with the most severe decision for a request. Its length is limited, and a call that the plugin cannot
+read is not in it. See
+[Observability metadata](plugins/ai_tool_governor.md#observability-metadata).
+
 ## Upgrading to 1.6.0
 
 1.6.0 is a minor release on the 1.x line. The frozen `V001` core database schema
@@ -543,7 +619,7 @@ default), that is every such tool without a key.
 | Setting under `inspect` | Default | What happens to such an answer |
 |---|---|---|
 | `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
-| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call; any other answer is refused |
+| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call. A buffered stream, and a JSON answer to a streaming request, are refused. A JSON answer to any other request is checked only with the setting above |
 
 An instance with both set to `false` is not affected.
 

@@ -44,10 +44,30 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 | Surface | Default | What it governs |
 | --- | --- | --- |
 | `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name` and built-in tools such as `tools[].googleSearch`; Bedrock `toolConfig.tools[].toolSpec.name` and `systemTool.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`, and a `type` beside a name is checked as well unless the name belongs to it. A disallowed definition is rejected/dry-run; `require_approval` counts as disallowed here, because a definition has no arguments to approve. An entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
-| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, `"server_tool_use"`, or `"mcp_tool_use"` (see [Tools that Anthropic runs](#tools-that-anthropic-runs)), Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
-| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (a `content_block` of the types in the row above) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
+| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"` or `"custom_tool_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, `"server_tool_use"`, or `"mcp_tool_use"` (see [Tools that Anthropic runs](#tools-that-anthropic-runs)), Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
+| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` or `custom_tool_call` item) plus `response.function_call_arguments.delta` or `response.custom_tool_call_input.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (a `content_block` of the types in the row above) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
 | `mcp_tool_calls` | `false` | MCP JSON-RPC `tools/call` request bodies (`params.name` + `params.arguments`), including calls inside JSON-RPC **batch arrays**. Omitted `params.arguments` normalizes to `{}` before evaluation (MCP zero-argument calls); provider response `function.arguments` omissions are not normalized. |
 | `a2a_methods` | `false` | A2A JSON-RPC method names (governed against the `tools` map), including batch arrays. |
+
+### Custom tool calls of the Responses API
+
+A `custom_tool_call` item calls a tool that the client runs, like a
+`function_call`. It is governed in the same way, buffered and streamed.
+
+- **The key is the `name` in the item.** The key `custom` does not stand for these
+  calls. A call without a name is ungovernable.
+- **The input is free text.** `max_arg_bytes`, `blocked_arg_patterns`, and the
+  action `redact_args` work on the text as it is. `required_args` and
+  `json_schema` need JSON, so they refuse an input that is not JSON.
+- **An input that is a JSON document as a whole is checked like `arguments` too**,
+  because the tool may read it as JSON. `blocked_arg_patterns` then also see it
+  with its JSON escapes decoded, and one with duplicate member names is
+  ungovernable, whatever the policy of the tool says.
+
+In a stream, the two kinds of calls have events of their own. Events of both kinds
+for one `output_index` make the call ungovernable.
+
+The calls that [Limitations](#limitations-mvp) lists for this API are not governed.
 
 ### Tools that Anthropic runs
 
@@ -90,13 +110,14 @@ the client runs.
   call triggers no approval webhook or decision metadata, and none of its held frames are
   released. Only frames the governor already cleared reach the client before the earlier cut.
 - **OpenAI Responses restatements.** A Responses stream restates each finished
-  call in `response.function_call_arguments.done`, `response.output_item.done`,
+  call in `response.function_call_arguments.done` (for a custom tool call,
+  `response.custom_tool_call_input.done`), `response.output_item.done`,
   and the `output[]` of the terminal `response.completed` event, and a client may
   act on any of them. Every restatement must equal the name and arguments the
   deltas built **exactly**; a different value, a second
   `response.output_item.added` for the same `output_index`, an argument delta for
-  a call no event opened, or an event without a usable `output_index` makes the
-  batch ungovernable (fail closed in enforce). A call that appears only in a
+  a call no event opened or after a restatement of it, or an event without a
+  usable `output_index` makes the batch ungovernable (fail closed in enforce). A call that appears only in a
   restatement (for example only in `response.completed`) is governed as a
   complete call. Approval correlation reads the model from the
   `response.model` that Responses lifecycle events embed and identifies the
@@ -179,8 +200,10 @@ stream it is:
   `alt=sse`.
 
 Either `response_tool_calls` or `streaming_response_tool_calls` governs both
-forms, whether or not the request asked for a stream; an ordinary single JSON
-document stays outside a streaming-only configuration. Every record or frame is
+forms, whether or not the request asked for a stream. A single JSON object that is
+not labelled as a record stream stays outside a streaming-only configuration,
+unless the request asked for a stream or its body could not be inspected. Every
+record or frame is
 read in the shapes of both rows of the inspection table, and the calls of the
 whole stream are evaluated before any byte is delivered:
 
@@ -265,7 +288,8 @@ marker**: an object member named `tool_calls`, `toolCalls`, `tool_call`,
 `toolCall`, `tool_use`, `toolUse`, `function_call`, `functionCall`,
 `function_calls`, `functionCalls`, or `tool_call_delta` whose value is
 non-`null` and non-empty, or a block tagged `"type": "tool_use"` / `"toolUse"` /
-`"server_tool_use"` / `"mcp_tool_use"` / `"function_call"` / `"tool-call"`.
+`"server_tool_use"` / `"mcp_tool_use"` / `"function_call"` /
+`"custom_tool_call"` / `"tool-call"`.
 A payload that carries such a marker but from which **no call could be
 extracted** is ungovernable. When calls **were** extracted, the scan still runs
 over every location the extractors did not read: a second call placed in an
@@ -648,7 +672,9 @@ These keys are for definitions. A call of a Chat Completions custom tool has no
 `function` in its `tool_calls` entry, so `mode: enforce` refuses the response as
 one whose call [cannot be inspected](#fail-closed-handling-of-uninspectable-bodies).
 While `response_tool_calls` or `streaming_response_tool_calls` is on, allowing
-the definition of such a tool is therefore not enough to use it.
+the definition of such a tool is therefore not enough to use it. A custom tool of
+the Responses API can be used: its calls are
+[governed by name](#custom-tool-calls-of-the-responses-api).
 
 **A replayed list is checked on every turn.** A client that keeps the
 conversation itself sends the `mcp_list_tools` item again with each request, and
@@ -1094,10 +1120,24 @@ so disabling metadata/hash observability cannot be bypassed by lifecycle state.
   supported `Content-Encoding`) on a stream-marked request, whatever its
   `Content-Type`. With `streaming_response_tool_calls` disabled, streamed
   Bedrock responses are not governed.
-- **OpenAI Responses governance covers `function_call` items only.** Other
-  Responses tool item types (`custom_tool_call`, `computer_call`,
-  `local_shell_call`, hosted-tool calls) are outside the buffered and streaming
-  extractors alike.
+- **Some calls in an answer are not governed.** These get no verdict, buffered or
+  streamed, whatever `default_action` is:
+  - OpenAI Responses items other than `function_call` and `custom_tool_call`. That
+    is the call of a tool that OpenAI runs (such as `web_search_call`,
+    `code_interpreter_call`, `file_search_call`, or `mcp_call`) and of a built-in
+    tool that the client runs (`computer_call`, `local_shell_call`, `shell_call`,
+    `apply_patch_call`);
+  - Gemini `executableCode` parts, the code that Google runs for the
+    `codeExecution` tool, and `toolCall` parts, the calls of its other built-in
+    tools. A `toolCall` part is refused as an
+    [unreadable shape](#unreadable-tool-call-shapes-unknown_shape_action) unless
+    `unknown_shape_action` is `allow`.
+
+  To keep the model from using such a tool, refuse its definition: with
+  `request_tool_definitions: true`, a built-in tool is checked under its `type`, or
+  for Gemini under its member (see [the table](#names-in-tool-definitions)).
+  In a buffered answer, `ai_response_guard` and `ai_semantic_firewall` inspect the
+  text of these calls.
 - The unknown-shape posture is scoped to a positive tool-call marker. It does
   not attempt to decide whether an arbitrary body "is an AI response", so a
   provider dialect with no recognizable marker is out of scope in both

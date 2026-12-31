@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`ai_response_guard` and `ai_semantic_firewall` read more of a buffered answer (Breaking).** They now read the
+  sources that an Anthropic text block cites (`cited_text`, `document_title`, `title` and `source` in `citations[]`), and
+  the `functionResponse.response`, `toolCall.args` and `toolResponse.response` of a Gemini part. A match there is refused,
+  redacted or reported like one in other text. `max_completion_length` of the guard does not count this text. Affected:
+  instances whose rules match text that an answer quotes from a source, or that a tool of Google was given or returned.
+  To see what your rules match, use `action: warn` in the guard and `mode: dry_run` in the firewall, in a test
+  environment. The firewall sends this text to its embedding provider like any other text, also in `mode: dry_run`, so
+  check that the provider may receive it. Each different citation text counts towards the limit of 1024 texts. An
+  Anthropic stream whose text block starts with citations is now uninspectable, as one with `citations_delta` events
+  already was. See
+  [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-citations-and-the-tool-parts-of-gemini).
+- **`ai_tool_governor` governs custom tool calls of the OpenAI Responses API (Breaking).** A `custom_tool_call` item
+  follows the tool policy under its `name`, like a `function_call`, in buffered and streamed answers. Argument rules and
+  `redact_args` work on its `input`, which is free text: `required_args` and `json_schema` refuse an input that is not
+  JSON. Affected: instances with `mode: enforce` that inspect answers of this API, if the clients use custom tools. With
+  `default_action: deny` a call of a custom tool without a key is refused: add a key for each tool under its name, as the
+  key `custom` is not enough. A tool with a key now follows it, so `require_approval` applies to its calls. An input
+  that is JSON with the same member twice is refused, also with `action: allow`. So is a streamed call, of a function
+  too, that gets more input after an event gave its finished input, or that is the `item` of an event that has none
+  (the latter unless `unknown_shape_action` is `allow`). See
+  [the upgrade guide](docs/upgrade_guide.md#ai_tool_governor-governs-custom-tool-calls-of-the-responses-api).
+- The page of `ai_tool_governor` lists the calls that it does not govern in an answer: those of tools that OpenAI or
+  Google run, and of the built-in tools of the Responses API that the client runs.
+
+### Fixed
+
+- `ai_semantic_firewall`: with `streaming_response: buffer`, a forwarded event stream (SSE) that has a provider event
+  without a verdict now leaves the log line that `inspect` writes, with the reason `unmapped_provider_stream`. In both
+  modes that includes a Chat Completions fragment in `delta.tool_calls[]` whose tool input is not a string but an object
+  or array with text in it. What is forwarded does not change.
+- `ai_tool_governor`: a stream of JSON records with a single event of the OpenAI Responses API is read like a longer
+  one, so a tool call in it follows the policy. It was refused as an unknown shape, also for an allowed function.
+
 ## [1.6.0] - 2026-12-30
 
 1.6.0 is a minor release of Ferrum Edge on the 1.x line. It fixes security
