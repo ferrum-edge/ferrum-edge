@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
+  connection that receives such bodies now reads several of them at a time,
+  into a 32 KB buffer instead of 8 KB. It frees this buffer when no stream is
+  open. While a stream stays open, the connection can hold up to 24 KB more than
+  before.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:

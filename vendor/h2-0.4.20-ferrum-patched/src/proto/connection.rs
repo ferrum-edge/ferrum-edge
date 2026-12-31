@@ -131,6 +131,12 @@ where
     P: Peer,
     B: Buf,
 {
+    /// FERRUM PATCH 005 test hook: whether the codec holds a large read buffer.
+    #[cfg(test)]
+    pub(crate) fn holds_large_read_buf(&self) -> bool {
+        self.codec.holds_large_read_buf()
+    }
+
     /// FERRUM PATCH test hook: the codec's write-buffer state.
     #[cfg(test)]
     pub(crate) fn write_buf_state(&self) -> (usize, bool) {
@@ -336,6 +342,16 @@ where
                             {
                                 self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
                                 continue;
+                            }
+
+                            // FERRUM PATCH 005: a connection without streams
+                            // keeps no large read buffer. One with streams
+                            // does, as it often has nothing to read for a
+                            // moment only.
+                            if self.codec.has_empty_large_read_buf()
+                                && !self.inner.streams.has_streams()
+                            {
+                                self.codec.release_empty_large_read_buf();
                             }
 
                             return Poll::Pending;

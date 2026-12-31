@@ -27,7 +27,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
   `h3 0.0.9` (patches 002–005, 007), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–003), `hyper-util 0.1.21`
   (patch 002), `hyper 1.13.1` (patches 001–009 and 014), and `h2 0.4.20` (coalescing,
-  assigned-send-capacity, and reset-origin patches).
+  assigned-send-capacity, reset-origin, and sized-read-buffer patches).
 - Each patch has a retirement plan under `docs/upstream-*-patches/` and a row in
   the inventory table in `docs/dependency-policy.md` plus a matching entry in
   `docs/vendored-patch-lifecycle.json`. Keep them, the

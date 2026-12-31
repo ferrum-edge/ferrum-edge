@@ -1,0 +1,562 @@
+diff --git a/src/client.rs b/src/client.rs
+index da1a9e9e7..452bf31bd 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -1332,6 +1332,12 @@ where
+     T: AsyncRead + AsyncWrite + Unpin,
+     B: Buf,
+ {
++    /// FERRUM PATCH 005 test hook: whether the codec holds a large read buffer.
++    #[cfg(test)]
++    pub(crate) fn holds_large_read_buf(&self) -> bool {
++        self.inner.holds_large_read_buf()
++    }
++
+     /// FERRUM PATCH test hook: the codec's write-buffer state.
+     #[cfg(test)]
+     pub(crate) fn write_buf_state(&self) -> (usize, bool) {
+diff --git a/src/codec/framed_read.rs b/src/codec/framed_read.rs
+index 1ec0e2c1d..fe99df2f8 100644
+--- a/src/codec/framed_read.rs
++++ b/src/codec/framed_read.rs
+@@ -21,11 +21,33 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
+ // 16 MB "sane default" taken from golang http2
+ const DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE: usize = 16 << 20;
+ 
++// FERRUM PATCH 005: read buffers sized for medium DATA frames.
++//
++// `tokio_util` reads into an 8 KiB buffer and allocates each replacement with
++// the capacity of the first one, or of the frame that did not fit. While DATA
++// is still referenced, every frame between 8 and 16 KiB therefore costs a read,
++// an allocation and a copy of the part that was already read. Such a frame
++// makes the connection read into 32 KiB buffers. DATA frames of about 16 KiB
++// and more gain nothing from that, so they switch it back.
++
++/// The capacity `tokio_util` starts with.
++const READ_BUFFER: usize = 8 * 1024;
++/// The capacity for connections that receive medium DATA frames.
++const LARGE_READ_BUFFER: usize = 32 * 1024;
++
+ #[derive(Debug)]
+ pub struct FramedRead<T> {
+     inner: InnerFramedRead<T, LengthDelimitedCodec>,
+ 
+     decoder: FrameDecoder,
++
++    /// The last DATA frame that did not fit `READ_BUFFER` was a medium one, so
++    /// the next read buffer is a large one.
++    want_large_buffer: bool,
++
++    /// The read buffer was allocated as a large one. `BytesMut` remembers that
++    /// capacity for its own reallocations, so going back takes a new buffer.
++    has_large_buffer: bool,
+ }
+ 
+ #[derive(Debug)]
+@@ -61,7 +83,69 @@ enum Continuable {
+ impl<T> FramedRead<T> {
+     pub fn new(inner: InnerFramedRead<T, LengthDelimitedCodec>) -> FramedRead<T> {
+         let decoder = FrameDecoder::new(inner.decoder().max_frame_length());
+-        FramedRead { inner, decoder }
++        FramedRead {
++            inner,
++            decoder,
++            want_large_buffer: false,
++            has_large_buffer: false,
++        }
++    }
++
++    /// Replaces a read buffer that is, or is to become, a large one, once the
++    /// frame it starts with does not fit in what is left of it. `tokio_util`
++    /// would allocate at this point too.
++    fn prepare_read_buffer(&mut self) {
++        if !self.want_large_buffer && !self.has_large_buffer {
++            return;
++        }
++        let capacity = if self.want_large_buffer {
++            LARGE_READ_BUFFER
++        } else {
++            READ_BUFFER
++        };
++        let buf = self.inner.read_buffer_mut();
++        let frame_len = match **buf {
++            [a, b, c, ..] => frame::HEADER_LEN + u32::from_be_bytes([0, a, b, c]) as usize,
++            _ => frame::HEADER_LEN,
++        };
++        if buf.capacity() >= frame_len {
++            return;
++        }
++        if self.want_large_buffer && frame_len > LARGE_READ_BUFFER {
++            // `tokio_util` allocates for this frame, or refuses it.
++            return;
++        }
++        let mut next = BytesMut::with_capacity(capacity);
++        next.extend_from_slice(buf);
++        *buf = next;
++        self.has_large_buffer = self.want_large_buffer;
++    }
++
++    /// Whether the read buffer is a large one that holds no bytes.
++    pub(super) fn has_empty_large_buffer(&self) -> bool {
++        self.has_large_buffer
++            && self.inner.read_buffer().is_empty()
++            && self.inner.read_buffer().capacity() != 0
++    }
++
++    #[cfg(test)]
++    pub(super) fn holds_large_buffer(&self) -> bool {
++        self.has_large_buffer && self.inner.read_buffer().capacity() != 0
++    }
++
++    /// Frees a large read buffer that holds no bytes. The next read allocates
++    /// one again.
++    pub(super) fn release_empty_large_buffer(&mut self) {
++        if self.has_empty_large_buffer() {
++            *self.inner.read_buffer_mut() = BytesMut::new();
++        }
++    }
++
++    /// Picks the size of the next read buffer from a received frame.
++    fn note_frame(&mut self, bytes: &[u8]) {
++        if bytes.len() > READ_BUFFER && Kind::new(bytes[3]) == Kind::Data {
++            self.want_large_buffer = bytes.len() < DEFAULT_MAX_FRAME_SIZE as usize;
++        }
+     }
+ 
+     pub fn get_ref(&self) -> &T {
+@@ -421,6 +505,7 @@ where
+         let _e = span.enter();
+         loop {
+             tracing::trace!("poll");
++            self.prepare_read_buffer();
+             let bytes = match ready!(Pin::new(&mut self.inner).poll_next(cx)) {
+                 Some(Ok(bytes)) => bytes,
+                 Some(Err(e)) => return Poll::Ready(Some(Err(map_err(e)))),
+@@ -428,6 +513,7 @@ where
+             };
+ 
+             tracing::trace!(read.bytes = bytes.len());
++            self.note_frame(&bytes);
+             if let Some(frame) = self.decoder.decode(bytes)? {
+                 tracing::debug!(?frame, "received");
+                 return Poll::Ready(Some(Ok(frame)));
+@@ -491,3 +577,342 @@ impl<T> From<Continuable> for Frame<T> {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod ferrum_sized_read_buffer_tests {
++    //! FERRUM PATCH (h2-005-sized-read-buffer).
++    use super::*;
++    use crate::codec::Codec;
++    use bytes::Bytes;
++    use std::sync::{Arc, Mutex};
++    use tokio::io::{AsyncWrite, ReadBuf};
++
++    /// Room offered by each read, and the bytes it returned.
++    type Reads = Arc<Mutex<Vec<(usize, usize)>>>;
++
++    /// Serves `chunks` one after another, with a `Pending` read after each one,
++    /// and records every read. A read never crosses a chunk's end.
++    struct ScriptedIo {
++        chunks: Vec<Vec<u8>>,
++        pending: bool,
++        limit: usize,
++        reads: Reads,
++    }
++
++    impl AsyncRead for ScriptedIo {
++        fn poll_read(
++            mut self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            buf: &mut ReadBuf<'_>,
++        ) -> Poll<io::Result<()>> {
++            if std::mem::take(&mut self.pending) {
++                cx.waker().wake_by_ref();
++                return Poll::Pending;
++            }
++            let room = buf.remaining();
++            let limit = self.limit;
++            let chunk = match self.chunks.first_mut() {
++                Some(chunk) => chunk,
++                None => return Poll::Ready(Ok(())),
++            };
++            let n = room.min(limit).min(chunk.len());
++            buf.put_slice(&chunk[..n]);
++            chunk.drain(..n);
++            if chunk.is_empty() {
++                self.chunks.remove(0);
++                self.pending = true;
++            }
++            self.reads.lock().unwrap().push((room, n));
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    impl AsyncWrite for ScriptedIo {
++        fn poll_write(
++            self: Pin<&mut Self>,
++            _cx: &mut Context<'_>,
++            buf: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            Poll::Ready(Ok(buf.len()))
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Poll::Ready(Ok(()))
++        }
++    }
++
++    type TestCodec = Codec<ScriptedIo, Bytes>;
++
++    fn codec(chunks: Vec<Vec<u8>>, limit: usize) -> (TestCodec, Reads) {
++        let reads = Reads::default();
++        let io = ScriptedIo {
++            chunks,
++            pending: false,
++            limit,
++            reads: Arc::clone(&reads),
++        };
++        (Codec::new(io), reads)
++    }
++
++    /// Wire bytes of one frame on stream 1.
++    fn wire(kind: u8, len: usize, fill: u8) -> Vec<u8> {
++        let mut out = (len as u32).to_be_bytes()[1..].to_vec();
++        out.extend_from_slice(&[kind, 0, 0, 0, 0, 1]);
++        out.resize(frame::HEADER_LEN + len, fill);
++        out
++    }
++
++    /// Back-to-back DATA frames, each filled with its own byte.
++    fn data_frames(lens: &[usize]) -> Vec<u8> {
++        lens.iter()
++            .enumerate()
++            .flat_map(|(i, &len)| wire(0, len, i as u8))
++            .collect()
++    }
++
++    /// Reads up to `count` frames and returns the DATA payloads, all of which
++    /// stay referenced meanwhile, as they do behind a slow reader.
++    async fn payloads(codec: &mut TestCodec, count: usize) -> Vec<Bytes> {
++        let mut out = Vec::new();
++        for _ in 0..count {
++            match std::future::poll_fn(|cx| Pin::new(&mut *codec).poll_next(cx)).await {
++                Some(Ok(Frame::Data(data))) => out.push(data.into_payload()),
++                Some(Ok(frame)) => panic!("unexpected frame {:?}", frame),
++                Some(Err(e)) => panic!("unexpected error {:?}", e),
++                None => break,
++            }
++        }
++        out
++    }
++
++    fn assert_payloads(payloads: &[Bytes], lens: &[usize]) {
++        let got: Vec<usize> = payloads.iter().map(|p| p.len()).collect();
++        assert_eq!(got, lens, "payload sizes");
++        for (i, payload) in payloads.iter().enumerate() {
++            assert!(payload.iter().all(|&b| b == i as u8), "payload {i} differs");
++        }
++    }
++
++    fn rooms(reads: &Reads) -> Vec<usize> {
++        reads.lock().unwrap().iter().map(|r| r.0).collect()
++    }
++
++    const MEDIUM: usize = 10 * 1024;
++    const FULL: usize = DEFAULT_MAX_FRAME_SIZE as usize;
++
++    #[tokio::test]
++    async fn medium_data_frames_share_reads() {
++        let lens = [MEDIUM; 42];
++        let (mut codec, reads) = codec(vec![data_frames(&lens)], usize::MAX);
++        assert_payloads(&payloads(&mut codec, 42).await, &lens);
++        // Three frames fit in a large buffer. One read per frame without it.
++        let rooms = rooms(&reads);
++        assert!(rooms.len() <= 20, "{} reads: {rooms:?}", rooms.len());
++        assert!(rooms.iter().all(|&room| room <= LARGE_READ_BUFFER));
++    }
++
++    #[tokio::test]
++    async fn full_size_data_frames_keep_the_stock_buffer() {
++        // Small frames in between, so that a read ends inside a full-size one.
++        let lens = [FULL, 3000].repeat(10);
++        let (mut codec, reads) = codec(vec![data_frames(&lens)], usize::MAX);
++        assert_payloads(&payloads(&mut codec, 20).await, &lens);
++        let rooms = rooms(&reads);
++        assert!(
++            rooms.iter().all(|&room| room <= frame::HEADER_LEN + FULL),
++            "{rooms:?}"
++        );
++    }
++
++    #[tokio::test]
++    async fn full_size_data_frames_switch_back_to_the_stock_buffer() {
++        let mut lens = vec![MEDIUM; 9];
++        lens.extend([FULL; 12]);
++        lens.extend([1000; 60]);
++        let (mut codec, reads) = codec(vec![data_frames(&lens)], usize::MAX);
++        let mut got = payloads(&mut codec, 9).await;
++        assert!(codec.inner.has_large_buffer);
++        got.extend(payloads(&mut codec, 6).await);
++        assert!(!codec.inner.want_large_buffer);
++        assert!(!codec.inner.has_large_buffer);
++        reads.lock().unwrap().clear();
++        got.extend(payloads(&mut codec, 66).await);
++        assert_payloads(&got, &lens);
++        // `BytesMut` would go on allocating large buffers if the first small
++        // one were not a new buffer.
++        let rooms = rooms(&reads);
++        assert!(
++            rooms.iter().all(|&room| room <= frame::HEADER_LEN + FULL),
++            "{rooms:?}"
++        );
++        assert!(*rooms.last().unwrap() <= READ_BUFFER, "{rooms:?}");
++    }
++
++    #[tokio::test]
++    async fn reading_goes_on_after_a_release() {
++        let lens = [MEDIUM; 12];
++        let wire = data_frames(&lens);
++        let half = wire.len() / 2;
++        let chunks = vec![wire[..half].to_vec(), wire[half..].to_vec()];
++        let (mut codec, reads) = codec(chunks, usize::MAX);
++
++        // Bytes that were already read are never dropped.
++        let mut got = payloads(&mut codec, 4).await;
++        let held = codec.inner.inner.read_buffer().len();
++        assert!(held > 0);
++        codec.release_empty_large_read_buf();
++        assert_eq!(codec.inner.inner.read_buffer().len(), held);
++
++        got.extend(payloads(&mut codec, 2).await);
++        // The connection releases the buffer after a poll that found nothing.
++        let idle =
++            std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut codec).poll_next(cx).is_pending()));
++        assert!(idle.await);
++        assert!(codec.has_empty_large_read_buf());
++        codec.release_empty_large_read_buf();
++        assert_eq!(codec.inner.inner.read_buffer().capacity(), 0);
++        assert!(!codec.has_empty_large_read_buf());
++
++        // The next read gets a large buffer, not a tiny one.
++        reads.lock().unwrap().clear();
++        got.extend(payloads(&mut codec, 6).await);
++        assert_eq!(rooms(&reads)[0], LARGE_READ_BUFFER);
++        assert_payloads(&got, &lens);
++    }
++
++    type Client = crate::client::Connection<tokio::io::DuplexStream, Bytes>;
++    type Server = crate::server::Connection<tokio::io::DuplexStream, Bytes>;
++    type Accepted = (
++        http::Request<crate::RecvStream>,
++        crate::server::SendResponse<Bytes>,
++    );
++
++    /// Polls both connections until they have nothing left to do.
++    async fn drive(client: &mut Client, server: &mut Server) -> Option<Accepted> {
++        use std::future::Future;
++        let mut accepted = None;
++        for _ in 0..32 {
++            std::future::poll_fn(|cx| {
++                assert!(Pin::new(&mut *client).poll(cx).is_pending());
++                if let Poll::Ready(request) = server.poll_accept(cx) {
++                    accepted = Some(request.unwrap().unwrap());
++                }
++                Poll::Ready(())
++            })
++            .await;
++            tokio::task::yield_now().await;
++        }
++        accepted
++    }
++
++    async fn read_body(mut body: crate::RecvStream) -> usize {
++        let mut len = 0;
++        while let Some(chunk) = body.data().await {
++            let chunk = chunk.unwrap();
++            body.flow_control().release_capacity(chunk.len()).unwrap();
++            len += chunk.len();
++        }
++        len
++    }
++
++    #[tokio::test]
++    async fn a_connection_without_streams_keeps_no_large_buffer() {
++        let (client_io, server_io) = tokio::io::duplex(1 << 20);
++        let (client, server) = tokio::join!(
++            crate::client::handshake(client_io),
++            crate::server::handshake(server_io)
++        );
++        let (send_request, mut client) = client.unwrap();
++        let mut server: Server = server.unwrap();
++        let chunk = Bytes::from(vec![7; MEDIUM]);
++
++        for _ in 0..3 {
++            let request = http::Request::post("https://example.com/")
++                .body(())
++                .unwrap();
++            let (response, mut upload) = send_request.clone().send_request(request, false).unwrap();
++            for _ in 0..5 {
++                upload.send_data(chunk.clone(), false).unwrap();
++            }
++            let (request, mut respond) = drive(&mut client, &mut server).await.unwrap();
++            assert!(server.holds_large_read_buf(), "kept while a stream is open");
++
++            let mut download = respond
++                .send_response(http::Response::new(()), false)
++                .unwrap();
++            for _ in 0..5 {
++                download.send_data(chunk.clone(), false).unwrap();
++            }
++            drive(&mut client, &mut server).await;
++            assert!(client.holds_large_read_buf(), "kept while a stream is open");
++
++            upload.send_data(chunk.clone(), true).unwrap();
++            download.send_data(chunk.clone(), true).unwrap();
++            drive(&mut client, &mut server).await;
++            assert!(!server.holds_large_read_buf(), "kept by an idle server");
++            assert!(!client.holds_large_read_buf(), "kept by an idle client");
++
++            assert_eq!(read_body(request.into_body()).await, 6 * MEDIUM);
++            let response = response.await.unwrap();
++            assert_eq!(read_body(response.into_body()).await, 6 * MEDIUM);
++            // Return the flow-control window for the next round.
++            drive(&mut client, &mut server).await;
++        }
++    }
++
++    #[tokio::test]
++    async fn a_connection_that_waits_inside_a_frame_keeps_what_it_read() {
++        let lens = [MEDIUM; 12];
++        let wire = data_frames(&lens);
++        // Wait at every offset around a frame's start, and in its payload.
++        let start = 6 * (frame::HEADER_LEN + MEDIUM);
++        for cut in [1, 2, 3, 4, 8, 9, 10, 5000, 9000] {
++            let cut = start + cut;
++            let chunks = vec![wire[..cut].to_vec(), wire[cut..].to_vec()];
++            let (mut codec, _) = codec(chunks, usize::MAX);
++            assert_payloads(&payloads(&mut codec, 12).await, &lens);
++        }
++    }
++
++    #[tokio::test]
++    async fn payloads_survive_every_change_of_buffer() {
++        let lens = [
++            MEDIUM, 100, 9000, FULL, MEDIUM, 0, 8183, 8184, 100_000, MEDIUM, 40_000, 16_374,
++            16_375, 1, MEDIUM, FULL, 100_000, 20, MEDIUM, 32_759, 32_760, MEDIUM, 5,
++        ];
++        for limit in [1, 7, 1000, 8191, 8192, usize::MAX] {
++            let (mut codec, _) = codec(vec![data_frames(&lens)], limit);
++            codec.set_max_recv_frame_size(1 << 20);
++            assert_payloads(&payloads(&mut codec, lens.len()).await, &lens);
++        }
++    }
++
++    #[tokio::test]
++    async fn only_data_frames_choose_the_buffer() {
++        // An unknown frame type is skipped.
++        let mut bytes = wire(0x42, MEDIUM, 0);
++        bytes.extend(wire(0, 10, 0));
++        let (mut codec, _) = codec(vec![bytes], usize::MAX);
++        assert_payloads(&payloads(&mut codec, 1).await, &[10]);
++        assert!(!codec.inner.want_large_buffer);
++    }
++
++    #[tokio::test]
++    async fn a_frame_over_the_limit_is_still_refused() {
++        let mut bytes = data_frames(&[MEDIUM; 4]);
++        bytes.extend(wire(0, FULL + 1, 4));
++        let (mut codec, _) = codec(vec![bytes], usize::MAX);
++        assert_payloads(&payloads(&mut codec, 4).await, &[MEDIUM; 4]);
++        let next = std::future::poll_fn(|cx| Pin::new(&mut codec).poll_next(cx)).await;
++        match next {
++            Some(Err(Error::GoAway(_, reason, _))) => {
++                assert_eq!(reason, Reason::FRAME_SIZE_ERROR)
++            }
++            other => panic!("unexpected {:?}", other),
++        }
++    }
++}
+diff --git a/src/codec/mod.rs b/src/codec/mod.rs
+index c01a69295..f4833514e 100644
+--- a/src/codec/mod.rs
++++ b/src/codec/mod.rs
+@@ -127,6 +127,21 @@ impl<T, B> Codec<T, B> {
+         self.framed_write().shrink_if_idle()
+     }
+ 
++    /// FERRUM PATCH 005: whether the read buffer is a large one without bytes.
++    pub(crate) fn has_empty_large_read_buf(&self) -> bool {
++        self.inner.has_empty_large_buffer()
++    }
++
++    /// FERRUM PATCH 005: free a large read buffer without bytes.
++    pub(crate) fn release_empty_large_read_buf(&mut self) {
++        self.inner.release_empty_large_buffer()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn holds_large_read_buf(&self) -> bool {
++        self.inner.holds_large_buffer()
++    }
++
+     #[cfg(test)]
+     pub(crate) fn write_buf_state(&self) -> (usize, bool) {
+         self.inner.get_ref().write_buf_state()
+diff --git a/src/proto/connection.rs b/src/proto/connection.rs
+index f465c9a6b..ed4596972 100644
+--- a/src/proto/connection.rs
++++ b/src/proto/connection.rs
+@@ -131,6 +131,12 @@ where
+     P: Peer,
+     B: Buf,
+ {
++    /// FERRUM PATCH 005 test hook: whether the codec holds a large read buffer.
++    #[cfg(test)]
++    pub(crate) fn holds_large_read_buf(&self) -> bool {
++        self.codec.holds_large_read_buf()
++    }
++
+     /// FERRUM PATCH test hook: the codec's write-buffer state.
+     #[cfg(test)]
+     pub(crate) fn write_buf_state(&self) -> (usize, bool) {
+@@ -338,6 +344,16 @@ where
+                                 continue;
+                             }
+ 
++                            // FERRUM PATCH 005: a connection without streams
++                            // keeps no large read buffer. One with streams
++                            // does, as it often has nothing to read for a
++                            // moment only.
++                            if self.codec.has_empty_large_read_buf()
++                                && !self.inner.streams.has_streams()
++                            {
++                                self.codec.release_empty_large_read_buf();
++                            }
++
+                             return Poll::Pending;
+                         }
+                     };
+diff --git a/src/server.rs b/src/server.rs
+index b81321fe8..f2b355985 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -559,6 +559,12 @@ where
+         self.connection.take_user_pings().map(PingPong::new)
+     }
+ 
++    /// FERRUM PATCH 005 test hook: whether the codec holds a large read buffer.
++    #[cfg(test)]
++    pub(crate) fn holds_large_read_buf(&self) -> bool {
++        self.connection.holds_large_read_buf()
++    }
++
+     /// Checks if there are any streams
+     pub fn has_streams(&self) -> bool {
+         self.connection.has_streams()

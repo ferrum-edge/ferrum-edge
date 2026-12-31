@@ -1336,7 +1336,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "An h2 release containing hyperium/h2#903 (or another change that batches DATA frames into one write) is adopted, or Ferrum stops using h2. The assigned-send-capacity (003) and reset-origin (004) patches must also retire before removing the vendored crate.",
+        "trigger": "An h2 release containing hyperium/h2#903 (or another change that batches DATA frames into one write) is adopted, or Ferrum stops using h2. The assigned-send-capacity (003), reset-origin (004) and sized-read-buffer (005) patches must also retire before removing the vendored crate.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
@@ -1415,6 +1415,36 @@
       },
       "regression_tests": [
         "tests/unit/gateway_core/client_abort_accounting_tests.rs (h2_local_protocol_reset_is_a_protocol_error_not_a_client_abort)"
+      ]
+    },
+    {
+      "id": "h2-005-sized-read-buffer",
+      "label": "h2 reads medium DATA frames into a larger buffer",
+      "crate": "h2",
+      "vendored_version": "0.4.20",
+      "vendor_path": "vendor/h2-0.4.20-ferrum-patched",
+      "docs_path": "docs/upstream-h2-patches/005-sized-read-buffer/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "h2 reads into an 8 KiB buffer and replaces it with one of about the same size, so every DATA frame between 8 and 16 KiB costs its own read, allocation and copy while earlier DATA is still referenced. A connection that receives such frames now reads into 32 KiB buffers, goes back when frames of about 16 KiB and more follow, and frees an empty large buffer when it has no open stream. Upstream tracks the problem as hyperium/h2#902; hyperium/h2#904 (third-party, open) makes the buffer size a setting and keeps it from shrinking.",
+      "upstream": {
+        "filing": "filed",
+        "github_repo": "hyperium/h2",
+        "pr_number": 904,
+        "issue_number": 902,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "An h2 release that reads several medium DATA frames at a time is adopted: hyperium/h2#904 with a buffer size that hyper lets Ferrum set, or an equivalent. The merge of #904 alone does not retire this patch, because its default stays 8 KiB. Measure the protocol benchmark at 10, 70 and 1024 KiB first: a large buffer for every connection made full-size frames slower.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "vendor/h2-0.4.20-ferrum-patched (codec::framed_read::ferrum_sized_read_buffer_tests)"
       ]
     }
   ]

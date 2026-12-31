@@ -178,6 +178,7 @@ advisories against 0.4.20 manually.
 | `h2-001-coalesce-data-frame-writes` | `h2` | 0.4.20 | `FramedWrite` copies DATA payloads into its write buffer (up to about 64 KiB) so the frames staged in one `Prioritize` pass leave in one write | issue [hyperium/h2#902](https://github.com/hyperium/h2/issues/902), PR [hyperium/h2#903](https://github.com/hyperium/h2/pull/903) (third-party, open since 2026-05-05) | Ferrum Edge maintainers | Each DATA frame cost its own `writev`, peer wakeup and, over TLS, an extra 9-byte record; coalescing made HTTP/2 8–24% faster (gRPC 5–7%) (#5588) | An h2 release containing PR #903 (or another change that batches DATA frames into one write) is adopted, or Ferrum stops using h2; the assigned-send-capacity patch must also retire before dropping the crate | [docs/upstream-h2-patches/001-…](upstream-h2-patches/001-coalesce-data-frame-writes/README.md) |
 | `h2-003-assigned-send-capacity` | `h2` | 0.4.20 | `SendStream::capacity_and_assigned()`, `queued_send_state()`, `reset_if_no_capacity()`, and `reset_if_queued_stalled()`: atomic assigned-window/queue snapshots and lock-atomic stall-checked stream resets | **Deliberate fork** — no upstream thread; nearest: [hyperium/hyper#4228](https://github.com/hyperium/hyper/issues/4228) (not ours); re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | Hyper patch 005 needs unclaimed assigned window apart from the send buffer to avoid splitting large chunks (3–9% at 500 KiB–1 MiB on HTTP/2), and Hyper patch 008 relies on `queued_send_state()` plus lock-atomic stall resets for race-free response write timeouts | Co-retire with Hyper patches 005 and 008, or when an h2 release exposes equivalent assigned-window, queued-DATA state, and atomic stall-reset semantics | [docs/upstream-h2-patches/003-…](upstream-h2-patches/003-assigned-send-capacity/README.md) |
 | `h2-004-reset-origin` | `h2` | 0.4.20 | Read-only `SendResponse::reset_is_local()`: whether the reset or `GOAWAY` that closed a stream was local or the peer's | **Deliberate fork** — issue [hyperium/hyper#4311](https://github.com/hyperium/hyper/issues/4311) (open, not ours, in the hyper repository); re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | `poll_reset` reports library-generated resets (a `content-length` overrun `PROTOCOL_ERROR`) like a peer `RST_STREAM`; Hyper patch 006 needs the initiator | Retire with Hyper patch 006, or when an h2 release exposes the reset initiator | [docs/upstream-h2-patches/004-…](upstream-h2-patches/004-reset-origin/README.md) |
+| `h2-005-sized-read-buffer` | `h2` | 0.4.20 | `FramedRead` reads into 32 KiB buffers while a connection receives DATA frames between 8 and 16 KiB, and frees an empty one when no stream is open | issue [hyperium/h2#902](https://github.com/hyperium/h2/issues/902), PR [hyperium/h2#904](https://github.com/hyperium/h2/pull/904) (third-party, open since 2026-05-06) | Ferrum Edge maintainers | Each such frame cost its own read, allocation and copy, because the 8 KiB read buffer never fits one | An h2 release that reads several medium DATA frames at a time is adopted: PR #904 with a buffer size that hyper lets Ferrum set, or an equivalent; the merge of #904 alone keeps the 8 KiB default | [docs/upstream-h2-patches/005-…](upstream-h2-patches/005-sized-read-buffer/README.md) |
 
 > Ownership note: `vendor/`, `deny.toml`, this doc, `docs/vendored-patch-lifecycle.json`,
 > `docs/upstream-*-patches/`, and the vendored-patch scripts are owned via
@@ -194,11 +195,11 @@ advisories against 0.4.20 manually.
 
 ### Deliberate fork policy and SLA
 
-As of 2026-12-24, eight patches are `filed` in the lifecycle JSON. `filed` means
-that an upstream PR carries the fix, not that the PR is ours. Six ride an
+As of 2026-12-31, nine patches are `filed` in the lifecycle JSON. `filed` means
+that an upstream PR carries the fix, not that the PR is ours. Seven ride an
 **open upstream PR** (reqwest #3017, tungstenite #556 /
-tokio-tungstenite #380, h2 #903, and hyper #4210 and h3 #373, whose merges alone do
-not retire hyper 001 and h3 007). Two have a **merged** upstream PR and are held under a bounded
+tokio-tungstenite #380, h2 #903, and h2 #904, hyper #4210 and h3 #373, whose merges alone do
+not retire h2 005, hyper 001 and h3 007). Two have a **merged** upstream PR and are held under a bounded
 `merged_release_hold` until a release with it can be adopted: sqlx-core 001
 ([transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553)), which
 no SQLx release has yet, and dimpl 002
