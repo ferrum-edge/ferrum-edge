@@ -4199,6 +4199,15 @@ async fn bulk_proxy_insert_finds_the_route_conflicts_the_point_check_finds() {
                     .await
                     .expect_err("conflict with a stored proxy");
                 assert!(format!("{error:#}").contains(conflict), "{case}: {error:#}");
+            } else {
+                // Two calls: the second reads what the first one stored.
+                let stored = format!("{namespace}-stored");
+                for (id, hosts) in [("first", first), ("second", second)] {
+                    store
+                        .batch_create_proxies_without_plugins(&[proxy(id, &stored, hosts)], &mode)
+                        .await
+                        .unwrap_or_else(|error| panic!("stored {id}: {case}: {error:#}"));
+                }
             }
         }
     }
