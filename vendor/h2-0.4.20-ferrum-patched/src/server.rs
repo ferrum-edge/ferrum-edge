@@ -607,6 +607,12 @@ where
         self.connection.take_user_pings().map(PingPong::new)
     }
 
+    /// FERRUM PATCH 005 test hook: whether the codec holds a large read buffer.
+    #[cfg(test)]
+    pub(crate) fn holds_large_read_buf(&self) -> bool {
+        self.connection.holds_large_read_buf()
+    }
+
     /// Checks if there are any streams
     pub fn has_streams(&self) -> bool {
         self.connection.has_streams()

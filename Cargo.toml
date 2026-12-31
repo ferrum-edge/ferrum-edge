@@ -868,12 +868,13 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # tracks the problem as hyperium/h2#902, with a frame-queue fix in PR
 # hyperium/h2#903.
 #
-# Retirement plan: retire all three h2 patches before dropping the vendored
+# Retirement plan: retire all four h2 patches before dropping the vendored
 # crate. An adopted h2 release must batch DATA frames into one write
 # (hyperium/h2#903 or an equivalent), expose a stream's assigned send window,
 # its queued-DATA state and stall-checked resets (h2 patch 003, or retire it with
-# both Hyper patches 005 and 008) AND report whether a reset
-# was local or the peer's (h2 patch 004). Alternatively, Ferrum must
+# both Hyper patches 005 and 008), report whether a reset
+# was local or the peer's (h2 patch 004) AND read medium DATA frames several at
+# a time (h2 patch 005, hyperium/h2#904). Alternatively, Ferrum must
 # stop using h2. (h2 0.4.20 retired the runtime-budget and client close-wakeup
 # patches: hyperium/h2#965 and #956.)
 # Then remove the `h2` line below (here, in `tests/performance/mesh/Cargo.toml`
