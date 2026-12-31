@@ -3307,11 +3307,29 @@ fn every_change_recording_transaction_compacts_after_its_commit() {
     let mut transactions = 0;
     for method in MONGO_STORE_SOURCE.split("\n        async fn ").skip(1) {
         let body = method.split("\n        fn ").next().unwrap_or(method);
-        let Some(commit) = body.rfind(".and_run(") else {
+        let Some(start) = body.rfind(".and_run(") else {
             continue;
         };
         transactions += 1;
-        if !body[commit..].contains("compact_config_changes_best_effort(") {
+        // `and_run` commits before it returns, so its closing parenthesis
+        // separates the callback from the code after the commit.
+        let mut depth = 0usize;
+        let end = body[start..]
+            .find(|c| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => return false,
+                }
+                depth == 0
+            })
+            .expect("the and_run call is closed");
+        let (callback, after_commit) = body[start..].split_at(end);
+        assert!(
+            !callback.contains("compact_config_changes"),
+            "compaction must not run inside the transaction: {callback}"
+        );
+        if !after_commit.contains("compact_config_changes_best_effort(") {
             without_compaction.push(body.split('(').next().unwrap_or(body));
         }
     }
