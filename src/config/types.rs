@@ -9774,6 +9774,90 @@ impl Proxy {
 }
 
 impl Proxy {
+    /// Copy this proxy for one backend dial, without what only routing, client
+    /// admission, plugins, retries and the circuit breaker read.
+    ///
+    /// A load-balanced request needs its own copy to carry the selected
+    /// target's address into the connection pools. The fields left empty here
+    /// are the ones that grow with the route (hosts, plugin associations,
+    /// labels, retry and method lists), and each of their strings was an
+    /// allocation per request. Everything a pool key, a TLS or DNS decision or
+    /// a request head is built from is kept. Read request policy from the
+    /// routed proxy, never from this copy.
+    ///
+    /// Every field is listed, so a new one does not compile until it is
+    /// decided here whether a dial needs it.
+    pub(crate) fn clone_for_dial(&self) -> Self {
+        Self {
+            labels: BTreeMap::new(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            namespace: self.namespace.clone(),
+            hosts: Vec::new(),
+            listen_path: None,
+            backend_scheme: self.backend_scheme,
+            dispatch_kind: self.dispatch_kind,
+            backend_host: self.backend_host.clone(),
+            backend_port: self.backend_port,
+            backend_path: self.backend_path.clone(),
+            strip_listen_path: self.strip_listen_path,
+            preserve_host_header: self.preserve_host_header,
+            allow_path_parameters: self.allow_path_parameters,
+            backend_connect_timeout_ms: self.backend_connect_timeout_ms,
+            backend_read_timeout_ms: self.backend_read_timeout_ms,
+            backend_write_timeout_ms: self.backend_write_timeout_ms,
+            backend_tls_client_cert_path: self.backend_tls_client_cert_path.clone(),
+            backend_tls_client_key_path: self.backend_tls_client_key_path.clone(),
+            backend_tls_verify_server_cert: self.backend_tls_verify_server_cert,
+            backend_tls_server_ca_cert_path: self.backend_tls_server_ca_cert_path.clone(),
+            resolved_tls: self.resolved_tls.clone(),
+            dispatch_port_overrides: self.dispatch_port_overrides.clone(),
+            dispatch_port_override_fallback: self.dispatch_port_override_fallback.clone(),
+            dns_override: self.dns_override.clone(),
+            dns_cache_ttl_seconds: self.dns_cache_ttl_seconds,
+            auth_mode: self.auth_mode.clone(),
+            plugins: Vec::new(),
+            pool_idle_timeout_seconds: self.pool_idle_timeout_seconds,
+            pool_enable_http_keep_alive: self.pool_enable_http_keep_alive,
+            pool_enable_http2: self.pool_enable_http2,
+            pool_tcp_keepalive_seconds: self.pool_tcp_keepalive_seconds,
+            pool_http2_keep_alive_interval_seconds: self.pool_http2_keep_alive_interval_seconds,
+            pool_http2_keep_alive_timeout_seconds: self.pool_http2_keep_alive_timeout_seconds,
+            pool_http2_initial_stream_window_size: self.pool_http2_initial_stream_window_size,
+            pool_http2_initial_connection_window_size: self
+                .pool_http2_initial_connection_window_size,
+            pool_http2_adaptive_window: self.pool_http2_adaptive_window,
+            pool_http2_max_frame_size: self.pool_http2_max_frame_size,
+            pool_http2_max_concurrent_streams: self.pool_http2_max_concurrent_streams,
+            pool_http3_connections_per_backend: self.pool_http3_connections_per_backend,
+            h2_upgrade_policy: self.h2_upgrade_policy,
+            pool_http1_max_pending_requests: self.pool_http1_max_pending_requests,
+            pending_limit_scope: self.pending_limit_scope.clone(),
+            upstream_id: self.upstream_id.clone(),
+            upstream_subset: self.upstream_subset.clone(),
+            api_spec_id: None,
+            circuit_breaker: None,
+            retry: None,
+            response_body_mode: self.response_body_mode,
+            listen_port: self.listen_port,
+            frontend_tls: self.frontend_tls,
+            passthrough: self.passthrough,
+            udp_idle_timeout_seconds: self.udp_idle_timeout_seconds,
+            udp_max_response_amplification_factor: self.udp_max_response_amplification_factor,
+            tcp_idle_timeout_seconds: self.tcp_idle_timeout_seconds,
+            stream_proxy_protocol: self.stream_proxy_protocol,
+            backend_proxy_protocol: self.backend_proxy_protocol,
+            stream_match: None,
+            compiled_stream_match: None,
+            websocket_idle_timeout_seconds: self.websocket_idle_timeout_seconds,
+            websocket_permessage_deflate: self.websocket_permessage_deflate,
+            allowed_methods: None,
+            allowed_ws_origins: Vec::new(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
     /// Screen this proxy's literal-IP backend fields (`backend_host`,
     /// `dns_override`) against the backend egress policy. Hostnames are not
     /// resolvable at config time and are screened at DNS-resolution time

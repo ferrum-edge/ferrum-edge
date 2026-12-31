@@ -7863,13 +7863,10 @@ async fn handle_h3_request(
         .map(|target| target.host.as_str())
         .unwrap_or(proxy.backend_host.as_str());
     let preparation_has_backend_tls_sni = reevaluate_response_policy_after_request_body
-        && crate::proxy::resolve_backend_connection_proxy_for_target(
-            &proxy,
-            upstream_target.as_deref(),
-        )
-        .resolved_tls
-        .sni
-        .is_some();
+        && crate::proxy::resolve_effective_proxy_for_target(&proxy, upstream_target.as_deref())
+            .resolved_tls
+            .sni
+            .is_some();
     let preparation_blocked_by_dispatch_policy = preparation_has_backend_tls_sni
         || crate::proxy::denied_literal_backend_or_dns_override(
             preparation_backend_host,

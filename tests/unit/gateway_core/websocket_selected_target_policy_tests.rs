@@ -329,6 +329,175 @@ fn different_target_without_policy_override_rebases_the_dial_identity() {
     assert_eq!(resolved.resolved_tls, proxy.resolved_tls);
 }
 
+/// The per-request copy leaves out what grows with the route and keeps
+/// everything a connection is built or keyed from.
+#[test]
+fn rebased_dial_proxy_keeps_connection_settings_and_drops_request_policy() {
+    let mut value = serde_json::to_value(base_proxy()).expect("serialize");
+    let policy = json!({
+        "labels": {"team": "chat"},
+        "hosts": ["chat.example.com", "*.chat.example.com"],
+        "listen_path": "/chat",
+        "plugins": [{"plugin_config_id": "auth"}, {"plugin_config_id": "limits"}],
+        "api_spec_id": "spec",
+        "circuit_breaker": {"failure_threshold": 3},
+        "retry": {"max_retries": 2},
+        "allowed_methods": ["GET"],
+        "allowed_ws_origins": ["https://chat.example.com"],
+    });
+    let connection = json!({
+        "name": "chat",
+        "namespace": "tenant",
+        "backend_path": "/v1",
+        "preserve_host_header": true,
+        "backend_read_timeout_ms": 1_234u64,
+        "backend_write_timeout_ms": 2_345u64,
+        "dns_override": "192.0.2.10",
+        "dns_cache_ttl_seconds": 17u64,
+        "pool_idle_timeout_seconds": 11u64,
+        "pool_enable_http_keep_alive": false,
+        "pool_enable_http2": false,
+        "pool_tcp_keepalive_seconds": 12u64,
+        "pool_http2_keep_alive_interval_seconds": 13u64,
+        "pool_http2_keep_alive_timeout_seconds": 14u64,
+        "pool_http2_initial_stream_window_size": 70_000u32,
+        "pool_http2_initial_connection_window_size": 80_000u32,
+        "pool_http2_adaptive_window": false,
+        "pool_http2_max_frame_size": 20_000u32,
+        "pool_http2_max_concurrent_streams": 21u32,
+        "pool_http3_connections_per_backend": 2usize,
+        "upstream_subset": "v1",
+    });
+    for fields in [&policy, &connection] {
+        for (key, field) in fields.as_object().unwrap() {
+            value[key] = field.clone();
+        }
+    }
+    let mut proxy: Proxy = serde_json::from_value(value).expect("proxy");
+    proxy.resolved_tls = base_proxy().resolved_tls;
+    proxy.resolved_tls.sni = Some("sni.example.com".to_string());
+    proxy.pool_http1_max_pending_requests = Some(9);
+    set_overrides(
+        &mut proxy,
+        vec![(
+            7443,
+            ResolvedPortOverride {
+                max_connections: Some(4),
+                ..Default::default()
+            },
+        )],
+    );
+
+    let resolved = resolve_backend_connection_proxy_for_target(&proxy, Some(&target(9443)));
+
+    // The routed proxy with the target's port and without its request policy.
+    let mut expected = serde_json::to_value(&proxy).expect("serialize");
+    let blank = serde_json::to_value(base_proxy()).expect("serialize");
+    for key in policy.as_object().unwrap().keys() {
+        match blank.get(key) {
+            Some(empty) => expected[key] = empty.clone(),
+            None => {
+                expected.as_object_mut().unwrap().remove(key);
+            }
+        }
+    }
+    expected["backend_port"] = json!(9443);
+    assert_eq!(
+        serde_json::to_value(resolved.as_ref()).expect("serialize"),
+        expected
+    );
+    // Runtime fields that are not serialized.
+    assert_eq!(resolved.dispatch_kind, proxy.dispatch_kind);
+    assert_eq!(resolved.resolved_tls, proxy.resolved_tls);
+    assert_eq!(resolved.pool_http1_max_pending_requests, Some(9));
+    assert_eq!(
+        resolved.dispatch_port_overrides,
+        proxy.dispatch_port_overrides
+    );
+}
+
+/// What `Proxy::clone_for_dial` leaves empty must never be read where a dial
+/// proxy is used: the read would silently see "no retries" or "no plugins".
+#[test]
+fn connection_pools_never_read_the_fields_a_dial_proxy_leaves_empty() {
+    const DROPPED: [&str; 11] = [
+        "labels",
+        "hosts",
+        "listen_path",
+        "plugins",
+        "api_spec_id",
+        "circuit_breaker",
+        "retry",
+        "stream_match",
+        "compiled_stream_match",
+        "allowed_methods",
+        "allowed_ws_origins",
+    ];
+    const PROXY_MOD: &str = include_str!("../../../src/proxy/mod.rs");
+    let function = |name: &str| -> &'static str {
+        let start = PROXY_MOD
+            .find(&format!("fn {name}("))
+            .or_else(|| PROXY_MOD.find(&format!("fn {name}<")))
+            .unwrap_or_else(|| panic!("{name} not found"));
+        let body = &PROXY_MOD[start..];
+        &body[..body.find("\n}\n").expect("function end")]
+    };
+    let sources = [
+        (
+            "connection_pool.rs",
+            include_str!("../../../src/connection_pool.rs"),
+        ),
+        (
+            "http2_pool.rs",
+            include_str!("../../../src/proxy/http2_pool.rs"),
+        ),
+        (
+            "grpc_proxy.rs",
+            include_str!("../../../src/proxy/grpc_proxy.rs"),
+        ),
+        (
+            "unix_backend_pool.rs",
+            include_str!("../../../src/proxy/unix_backend_pool.rs"),
+        ),
+        (
+            "backend_capabilities.rs",
+            include_str!("../../../src/proxy/backend_capabilities.rs"),
+        ),
+        ("proxy_to_backend_http2", function("proxy_to_backend_http2")),
+        (
+            "build_backend_url_with_target",
+            function("build_backend_url_with_target"),
+        ),
+        (
+            "connect_websocket_backend",
+            function("connect_websocket_backend"),
+        ),
+        (
+            "connect_mesh_websocket_backend",
+            function("connect_mesh_websocket_backend"),
+        ),
+        (
+            "connect_unix_websocket_backend",
+            function("connect_unix_websocket_backend"),
+        ),
+        (
+            "connect_unix_h2c_websocket_backend",
+            function("connect_unix_h2c_websocket_backend"),
+        ),
+    ];
+    for (name, source) in sources {
+        let compact: String = source.split_whitespace().collect();
+        for field in DROPPED {
+            let read = format!("proxy.{field}");
+            let reads = compact.match_indices(&read).any(|(at, _)| {
+                !compact[at + read.len()..]
+                    .starts_with(|next: char| next.is_alphanumeric() || next == '_')
+            });
+            assert!(!reads, "{name} reads `{read}` from a dial proxy");
+        }
+    }
+}
+
 #[test]
 fn override_matching_the_base_value_still_avoids_a_clone() {
     let mut proxy = base_proxy();
