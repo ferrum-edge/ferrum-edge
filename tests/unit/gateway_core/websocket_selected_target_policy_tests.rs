@@ -17,7 +17,7 @@ use ferrum_edge::_test_support::{
     resolve_backend_connection_proxy_for_target, websocket_backend_tls_sni_unsupported,
 };
 use ferrum_edge::config::types::{
-    BackendScheme, BackendTlsConfig, Proxy, ResolvedPortOverride, UpstreamTarget,
+    BackendScheme, BackendTlsConfig, DispatchKind, Proxy, ResolvedPortOverride, UpstreamTarget,
 };
 use ferrum_edge::retry::{
     ErrorClass, WS_BACKEND_TLS_SNI_UNSUPPORTED, classify_boxed_setup_error, request_reached_wire,
@@ -374,6 +374,9 @@ fn rebased_dial_proxy_keeps_connection_settings_and_drops_request_policy() {
         }
     }
     let mut proxy: Proxy = serde_json::from_value(value).expect("proxy");
+    // Resolves `dispatch_kind`, which is not serialized and defaults to plain HTTP.
+    proxy.normalize_fields();
+    assert_eq!(proxy.dispatch_kind, DispatchKind::HttpsPool);
     proxy.resolved_tls = base_proxy().resolved_tls;
     proxy.resolved_tls.sni = Some("sni.example.com".to_string());
     proxy.pool_http1_max_pending_requests = Some(9);
