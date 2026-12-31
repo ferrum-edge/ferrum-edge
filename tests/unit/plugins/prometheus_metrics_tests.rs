@@ -4583,6 +4583,15 @@ fn metrics_handler_never_renders_inline() {
     assert_eq!(SRC.matches("registry.render()").count(), 1);
     assert!(SRC[helper..].contains("registry.render()"));
     assert_eq!(SRC.matches("render_metrics_document(").count(), 2);
+    // Its one call is inside the blocking task, not before it.
+    let off_worker = SRC
+        .find("async fn render_metrics_off_worker(")
+        .expect("off-worker helper");
+    let (before, task) = SRC[off_worker..helper]
+        .split_once("tokio::task::spawn_blocking(move || {")
+        .expect("blocking task");
+    assert!(!before.contains("render_metrics_document("));
+    assert!(task.contains("render_metrics_document("));
 
     // The certificate gauges walk the TLS inventory, so they belong there too.
     let handler = SRC
