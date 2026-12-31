@@ -71,6 +71,12 @@ fn the_text_of_a_done_event_has_its_document_path() {
             SseTextKind::ResponsesToolResult,
             "$.output[1].content[2].annotations[3].title",
         ),
+        // A title is the same one whatever white space surrounds it.
+        (
+            json!({"type": "response.output_text.annotation.added", "output_index": 1, "annotation": {"title": " a\n"}}),
+            SseTextKind::ResponsesToolResult,
+            "$.output[1].content[0].annotations[0].title",
+        ),
         (
             json!({"type": "response.content_part.done", "output_index": 1, "part": {"type": "output_text", "annotations": [{"title": ""}, {"filename": "a"}]}}),
             SseTextKind::ResponsesToolResult,
@@ -100,6 +106,12 @@ fn the_text_of_a_done_event_has_its_document_path() {
             json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "image_generation_call", "result": "b", "revised_prompt": "a"}}),
             SseTextKind::ResponsesToolResult,
             "$.output[1].revised_prompt",
+        ),
+        // The names below the member can come from the document.
+        (
+            json!({"candidates": [{"content": {"parts": [{"text": "b"}]}}, {"groundingMetadata": {"b": [{"title": " a\n"}]}}]}),
+            SseTextKind::GeminiSource,
+            "$.candidates[1].groundingMetadata",
         ),
     ] {
         assert_eq!(finished(&frame), owned(&[(kind, path, "a")]), "{frame}");

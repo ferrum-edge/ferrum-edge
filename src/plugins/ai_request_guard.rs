@@ -140,7 +140,9 @@ use super::utils::ai_providers::{IntegerControl, parse_integer_control};
 use super::utils::ai_request_schemas::{
     replayed_tool_lists, request_conflict, structured_members, tool_lists,
 };
-use super::utils::ai_response_shapes::TOOL_CALL_WRAPPERS;
+use super::utils::ai_response_shapes::{
+    TOOL_CALL_WRAPPERS, cited_answer_parts, visit_cited_answer_sources,
+};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
 use super::utils::json_sniff;
@@ -526,9 +528,11 @@ enum SupportedSchema {
 
 /// What the request path tells the guard about the request.
 struct RequestRoute {
-    /// The models the path selects (see [`path_model_candidates`]); empty when
-    /// no model policy is configured.
-    models: Vec<String>,
+    /// The path selects a model (see [`path_model_candidates`]); `false` when no
+    /// model policy is configured.
+    has_model: bool,
+    /// What the model policy says about it, for every entry of a batch.
+    model_verdict: Result<(), PolicyRejection>,
     /// The path is an Ollama native generation endpoint.
     ollama: bool,
 }
@@ -767,12 +771,16 @@ impl AiRequestGuard {
     }
 
     fn request_route(&self, path: &str) -> RequestRoute {
+        let models = if self.has_model_policy() {
+            path_model_candidates(path)
+        } else {
+            Vec::new()
+        };
         RequestRoute {
-            models: if self.has_model_policy() {
-                path_model_candidates(path)
-            } else {
-                Vec::new()
-            },
+            has_model: !models.is_empty(),
+            model_verdict: models
+                .iter()
+                .try_for_each(|model| self.check_model_name(model)),
             ollama: is_ollama_generation_path(path),
         }
     }
@@ -835,9 +843,7 @@ impl AiRequestGuard {
         // a path model satisfies the "model must be present" requirement for
         // bodies that legitimately omit `model`.
         if self.has_model_policy() {
-            for path_model in &route.models {
-                self.check_model_name(path_model)?;
-            }
+            route.model_verdict.clone()?;
             match json.get("model") {
                 Some(Value::String(model)) => {
                     // A present-but-empty/whitespace string is supplied but
@@ -869,7 +875,7 @@ impl AiRequestGuard {
                         INVALID_MODEL_FIELD_TITLE,
                     ));
                 }
-                None if route.models.is_empty() && self.require_model_for_model_policy => {
+                None if !route.has_model && self.require_model_for_model_policy => {
                     return Err(model_field_rejection(
                         "missing_model",
                         MISSING_MODEL_FIELD_TITLE,
@@ -1505,6 +1511,7 @@ fn model_field_rejection(reason: &'static str, error: &'static str) -> PolicyRej
 
 /// One policy rejection: a fixed-cardinality `reason` code published as
 /// decision metadata, plus the client-facing `error` title and `details`.
+#[derive(Clone)]
 struct PolicyRejection {
     reason: &'static str,
     error: String,
@@ -2317,6 +2324,11 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
             }
         }
         Value::Object(obj) => {
+            // An earlier answer that cites its sources. Beside whatever else the
+            // block is.
+            if obj.contains_key("citationsContent") {
+                count_cited_answer(value, total);
+            }
             // Documents, search results, and tool results re-fed to the model
             // are often the largest text in the turn. They keep it below the
             // block, so they are counted before the arms that return on the
@@ -2364,6 +2376,18 @@ fn count_context_block(block: &Value, total: &mut u64) -> bool {
         add_chars(total, text);
     }
     is_context_block
+}
+
+/// Counts a Bedrock Converse `citationsContent` block that the client replays: the
+/// answer, and the passages and names of its sources.
+///
+/// The `citations[]` of an Anthropic text block are not counted. Anthropic does
+/// not count them as input either: the model reads the documents themselves.
+fn count_cited_answer(block: &Value, total: &mut u64) {
+    for part in cited_answer_parts(block) {
+        count_text_value(Some(part), total);
+    }
+    visit_cited_answer_sources(block, &mut |_, text| add_chars(total, text));
 }
 
 /// Counts the tool exchange of a Cohere v1 body or history turn.

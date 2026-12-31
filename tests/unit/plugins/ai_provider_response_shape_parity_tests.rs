@@ -479,6 +479,123 @@ fn cited_sources() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// Bedrock Converse answers that cite a source, with the marker in the cited part
+/// of the answer or in one text of the citation.
+fn converse_cited_answers() -> Vec<(&'static str, Value)> {
+    let citing = |citation: Value| {
+        converse_content_with(json!({
+            "citationsContent": {"content": [{"text": ANSWER}], "citations": [citation]}
+        }))
+    };
+    vec![
+        (
+            "bedrock citationsContent.content[].text",
+            converse_content_with(json!({"citationsContent": {
+                "content": [{"text": ANSWER}, {"text": MARKER}],
+                "citations": [{"title": "a page"}]
+            }})),
+        ),
+        (
+            "bedrock citationsContent beside a text",
+            converse_content_with(json!({
+                "text": ANSWER, "citationsContent": {"content": [{"text": MARKER}]}
+            })),
+        ),
+        (
+            "bedrock citation title",
+            citing(json!({"title": MARKER, "location": {"web": {"url": "https://example.com"}}})),
+        ),
+        ("bedrock citation source", citing(json!({"source": MARKER}))),
+        (
+            "bedrock citation sourceContent[].text",
+            citing(
+                json!({"title": "a page", "sourceContent": [{"text": "a line"}, {"text": MARKER}]}),
+            ),
+        ),
+    ]
+}
+
+/// The members that say where a Gemini answer comes from, with the marker in one
+/// text of them.
+fn gemini_sources() -> Vec<(&'static str, Value)> {
+    let grounding = |metadata: Value| json!({"groundingMetadata": metadata});
+    let chunk = |chunk: Value| grounding(json!({"groundingChunks": [chunk]}));
+    vec![
+        (
+            "gemini web.title",
+            chunk(json!({"web": {"uri": "https://example.com", "title": MARKER}})),
+        ),
+        (
+            "gemini image.title",
+            chunk(json!({"image": {"sourceUri": "https://example.com", "title": MARKER}})),
+        ),
+        (
+            "gemini retrievedContext.text",
+            chunk(json!({"retrievedContext": {"title": "a page", "text": MARKER}})),
+        ),
+        (
+            "vertex retrievedContext.ragChunk.text",
+            chunk(json!({"retrievedContext": {"ragChunk": {"text": MARKER}}})),
+        ),
+        (
+            "gemini retrievedContext.customMetadata[].stringValue",
+            chunk(json!({"retrievedContext": {
+                "customMetadata": [{"key": "note", "stringValue": MARKER}]
+            }})),
+        ),
+        (
+            "gemini maps.placeAnswerSources.reviewSnippets[].title",
+            chunk(json!({"maps": {"placeAnswerSources": {
+                "reviewSnippets": [{"reviewId": "1", "title": MARKER}]
+            }}})),
+        ),
+        (
+            "gemini groundingSupports[].segment.text",
+            grounding(json!({"groundingSupports": [
+                {"segment": {"endIndex": 5, "text": MARKER}, "groundingChunkIndices": [0]}
+            ]})),
+        ),
+        (
+            "gemini webSearchQueries[]",
+            grounding(json!({"webSearchQueries": ["a page", MARKER]})),
+        ),
+        (
+            "vertex retrievalQueries[]",
+            grounding(json!({"retrievalQueries": [MARKER]})),
+        ),
+        (
+            "gemini searchEntryPoint.renderedContent",
+            grounding(json!({"searchEntryPoint": {
+                "renderedContent": format!("<div class=\"chip\"><a href=\"#\">{MARKER}</a></div>")
+            }})),
+        ),
+        (
+            "gemini grounding_metadata.web_search_queries[]",
+            json!({"grounding_metadata": {"web_search_queries": [MARKER]}}),
+        ),
+        (
+            "gemini a member of groundingMetadata added later",
+            grounding(json!({"summaries": [{"note": MARKER}]})),
+        ),
+        (
+            "vertex citationMetadata.citations[].title",
+            json!({"citationMetadata": {"citations": [
+                {"uri": "https://example.com", "title": MARKER, "license": "mit"}
+            ]}}),
+        ),
+    ]
+}
+
+/// A Gemini response with an unremarkable answer and `sources` beside its content.
+fn gemini_answer_from(sources: Value) -> Value {
+    let mut body = gemini_parts_with(json!({"text": ANSWER}));
+    body["candidates"][0]
+        .as_object_mut()
+        .unwrap()
+        .extend(sources.as_object().unwrap().clone());
+    body
+}
+
 /// The fields a client shows apart from the answer, the tool calls it runs, and
 /// the text generation documents with a completion field of their own.
 fn response_shapes_beside_the_answer() -> Vec<ResponseShape> {
@@ -773,6 +890,12 @@ fn response_shapes() -> Vec<ResponseShape> {
         tool_result_blocks()
             .into_iter()
             .chain(cited_sources())
+            .chain(converse_cited_answers())
+            .chain(
+                gemini_sources()
+                    .into_iter()
+                    .map(|(name, sources)| (name, gemini_answer_from(sources))),
+            )
             .map(|(name, body)| read_by_both(name, body)),
     );
     shapes.push(read_by_both(
@@ -1900,5 +2023,70 @@ async fn cohere_v1_streams_are_read_or_refused() {
             tool_governor_on_stream("streaming_response_tool_calls", content_type, &tool_call)
                 .await;
         assert!(rejected(&result), "{content_type}: {result:?}");
+    }
+}
+
+/// Gemini sends the sources of an answer in one of the last frames of a stream.
+/// Both plugins read them there, in each framing of the stream.
+#[tokio::test]
+async fn both_response_plugins_read_the_sources_of_a_streamed_gemini_answer() {
+    for (name, sources) in gemini_sources() {
+        let mut last = json!({"index": 0, "finishReason": "STOP"});
+        last.as_object_mut()
+            .unwrap()
+            .extend(sources.as_object().unwrap().clone());
+        let frames = [
+            json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": ANSWER}]}}]}),
+            json!({"candidates": [last]}),
+        ];
+        for (content_type, body) in [(SSE, sse(&frames)), (JSON, json!(frames).to_string())] {
+            let (result, ctx) = semantic_firewall_on_stream(content_type, &body).await;
+            assert!(rejected(&result), "firewall `{name}`: {result:?}");
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_semantic_firewall.rule_ids")
+                    .map(String::as_str),
+                Some("response_leakage"),
+                "firewall `{name}` as {content_type}"
+            );
+            let (result, ctx) = response_guard_on_stream(content_type, &body).await;
+            assert!(rejected(&result), "guard `{name}`: {result:?}");
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_response_guard_rejected")
+                    .map(String::as_str),
+                Some("pii:parity_marker"),
+                "guard `{name}` as {content_type}"
+            );
+
+            let ordinary = body.replace(MARKER, "a page");
+            let (result, _) = response_guard_on_stream(content_type, &ordinary).await;
+            assert!(
+                matches!(result, PluginResult::Continue),
+                "guard `{name}` without the marker: {result:?}"
+            );
+        }
+    }
+}
+
+/// A Bedrock Converse answer can consist of cited blocks alone. That is an answer
+/// like any other, and no unread one.
+#[tokio::test]
+async fn an_answer_of_cited_blocks_alone_is_read() {
+    for (text, passes) in [(ANSWER, true), (MARKER, false)] {
+        let body = json!({
+            "output": {"message": {"role": "assistant", "content": [
+                {"citationsContent": {"content": [{"text": text}], "citations": [{"title": "a page"}]}}
+            ]}},
+            "stopReason": "end_turn"
+        });
+        let guard = response_guard_result(&body).await;
+        assert_eq!(matches!(guard, PluginResult::Continue), passes, "{guard:?}");
+        let (_, ctx) = semantic_firewall_on_stream(JSON, &body.to_string()).await;
+        assert_eq!(
+            ctx.metadata.get("ai_semantic_firewall.uninspectable_body"),
+            None,
+            "{text}"
+        );
     }
 }

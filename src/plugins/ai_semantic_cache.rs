@@ -61,6 +61,7 @@ use dashmap::DashMap;
 use instant_distance::{Builder as HnswBuilder, HnswMap, Point as HnswPoint, Search as HnswSearch};
 use serde_json::{Value, json};
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::mem;
@@ -4994,6 +4995,8 @@ fn append_multimodal_content_fingerprint(
     match content {
         Value::String(_) => {}
         Value::Array(parts) => {
+            // Each part repeats the role.
+            let role = role.map(role_descriptor);
             for (part_index, part) in parts.iter().enumerate() {
                 if is_text_part_for_dialect(part, dialect) {
                     continue;
@@ -5003,7 +5006,7 @@ fn append_multimodal_content_fingerprint(
                     has_part,
                     owner,
                     owner_index,
-                    role,
+                    role.as_deref(),
                     Some(part_index),
                     part,
                 );
@@ -5024,6 +5027,16 @@ fn append_multimodal_content_fingerprint(
             }
         }
     }
+}
+
+/// `role`, or a digest in place of a role that is longer than any API defines.
+fn role_descriptor(role: &str) -> Cow<'_, str> {
+    const MAX_ROLE_BYTES: usize = 64;
+    if role.len() <= MAX_ROLE_BYTES {
+        return Cow::Borrowed(role);
+    }
+    let digest = Sha256::digest(role.to_ascii_lowercase().as_bytes());
+    Cow::Owned(format!("role_sha256:{}", hex::encode(digest)))
 }
 
 fn append_multimodal_part_descriptor(
@@ -5086,6 +5099,10 @@ fn is_gemini_text_part(part: &Value) -> bool {
         && part.get("function_call").is_none()
         && part.get("functionResponse").is_none()
         && part.get("function_response").is_none()
+        && part.get("toolCall").is_none()
+        && part.get("tool_call").is_none()
+        && part.get("toolResponse").is_none()
+        && part.get("tool_response").is_none()
 }
 
 fn append_canonical_multimodal_value(buffer: &mut String, value: &Value) {

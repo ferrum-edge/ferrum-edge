@@ -20,6 +20,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Anthropic stream whose text block starts with citations is now uninspectable, as one with `citations_delta` events
   already was. See
   [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-citations-and-the-tool-parts-of-gemini).
+- **`ai_response_guard` and `ai_semantic_firewall` read the sources of Bedrock and Gemini answers (Breaking).** In a
+  Bedrock Converse block they now read `citationsContent`: the cited parts of the answer, and the `title`, `source` and
+  `sourceContent[].text` of each citation. In a Gemini candidate, buffered and streamed, they read the titles, passages
+  and searches in `groundingMetadata` and `citationMetadata`. `max_completion_length` of the guard counts the cited parts
+  of a Bedrock answer, but no source, so an answer that was within the limit can now be refused with 502. The firewall
+  reads the Gemini sources through a new default path, `$.candidates[*].groundingMetadata`. An instance that lists
+  `extraction.response_json_paths` itself does not read them until you add it. The firewall sends this text to its
+  embedding provider, and in a buffered answer each different text counts towards the limit of 1024 texts. See
+  [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-the-sources-of-bedrock-and-gemini-answers).
+- **`ai_prompt_shield`, `ai_semantic_firewall` and `ai_request_guard` read more of an earlier answer in a request
+  (Breaking).** They now read `citationsContent` of a Bedrock Converse block, and the `toolCall.args` and
+  `toolResponse.response` of a Gemini part. The shield and the firewall also read the `citations[]` of an Anthropic text
+  block. `max_prompt_characters` of the request guard does not count those, as Anthropic does not count them as input.
+  A request that spells one of these member names in another letter case is handled like one that does so with
+  [any other name](docs/plugins.md#member-names-in-another-letter-case) that the plugins read. See
+  [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-what-an-earlier-answer-cites).
+- **`ai_tool_governor` refuses input after the end of a streamed call (Breaking).** With `mode: enforce`, a call of an
+  Anthropic stream that gets input after its `content_block_stop`, or of a Cohere v2 stream after its `tool-call-end`, is
+  refused as unreadable. Streams that follow these APIs are not affected.
 - **`ai_tool_governor` governs custom tool calls of the OpenAI Responses API (Breaking).** A `custom_tool_call` item
   follows the tool policy under its `name`, like a `function_call`, in buffered and streamed answers. Argument rules and
   `redact_args` work on its `input`, which is free text: `required_args` and `json_schema` refuse an input that is not
@@ -35,6 +54,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ai_semantic_firewall`: the metadata key `ai_semantic_firewall.roles` reports a message `role` that no supported API
+  defines as `other`, and `ai_semantic_firewall.json_paths` shows a member name of more than 64 bytes as `*`.
+- `ai_semantic_cache`: a part of a Gemini request that has `toolCall` or `toolResponse` beside a `text` is compared
+  exactly, like one with `functionCall`.
+- `ai_response_guard` and `ai_semantic_firewall`: a Bedrock Converse answer that consists of cited parts alone is read. It
+  was refused as an answer without readable text.
+- `ai_semantic_firewall`: a source that a Responses API stream cites again with other white space around its title is not
+  sent to the embedding provider again.
 - `ai_semantic_firewall`: with `streaming_response: buffer`, a forwarded event stream (SSE) that has a provider event
   without a verdict now leaves the log line that `inspect` writes, with the reason `unmapped_provider_stream`. In both
   modes that includes a Chat Completions fragment in `delta.tool_calls[]` whose tool input is not a string but an object

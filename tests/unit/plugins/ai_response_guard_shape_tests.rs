@@ -943,6 +943,281 @@ async fn the_references_of_a_citation_are_left_alone() {
     }
 }
 
+/// A Bedrock Converse answer, some parts of which cite a source.
+fn converse_with(blocks: Value) -> String {
+    json!({
+        "output": {"message": {"role": "assistant", "content": blocks}},
+        "stopReason": "end_turn"
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn the_cited_parts_and_the_sources_of_a_converse_answer_are_redacted() {
+    let secret = format!("ssn {SSN}");
+    let body = converse_with(json!([
+        {"text": "ok"},
+        {"citationsContent": {
+            "content": [{"text": "ok"}, {"text": secret}],
+            "citations": [
+                {"title": secret, "source": secret, "sourceContent": [{"text": "ok"}, {"text": secret}],
+                    "location": {"documentChar": {"documentIndex": 0, "start": 0, "end": 15}}},
+                {"title": "a page", "location": {"web": {"url": "https://example.com"}}}
+            ]
+        }},
+        {"text": secret, "citationsContent": {"content": [{"text": secret}]}}
+    ]));
+    assert_every_occurrence_is_governed("converse", JSON, &body).await;
+}
+
+/// A link is no text.
+#[tokio::test]
+async fn the_link_of_a_converse_citation_is_left_alone() {
+    let body = converse_with(json!([{"citationsContent": {
+        "content": [{"text": "ok"}],
+        "citations": [{"title": "a page", "location": {"web": {"url": format!("https://example.com/{SSN}")}}}]
+    }}]));
+    for action in ["reject", "redact"] {
+        assert_eq!(
+            deliver(guard(action), JSON, &body).await,
+            Ok(body.clone()),
+            "{action}"
+        );
+    }
+}
+
+/// A client shows the plain and the cited parts of an answer as one text, so a
+/// value can be split where the answer cites. No part can be rewritten alone.
+#[tokio::test]
+async fn a_value_split_across_the_cited_parts_of_an_answer_is_refused() {
+    let [first, second] = HALVES;
+    let cited = |parts: Value| json!({"citationsContent": {"content": parts, "citations": []}});
+    for blocks in [
+        json!([{"text": first}, cited(json!([{"text": second}]))]),
+        json!([{"text": first}, {"text": null, "citationsContent": {"content": [{"text": second}]}}]),
+        json!([cited(json!([{"text": first}])), {"text": second}]),
+        json!([cited(json!([{"text": first}, {"text": second}]))]),
+        json!([
+            cited(json!([{"text": first}])),
+            cited(json!([{"text": second}]))
+        ]),
+    ] {
+        let body = converse_with(blocks);
+        for action in ["reject", "redact"] {
+            let delivered = deliver(guard(action), JSON, &body).await;
+            assert_eq!(delivered, Err("pii:ssn".to_string()), "{action}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn completion_length_counts_the_cited_parts_of_a_converse_answer() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    for (cited, within) in [("ort", true), ("ort answer", false)] {
+        let body = converse_with(json!([{"text": "sh"}, {"citationsContent": {
+            "content": [{"text": cited}],
+            "citations": [{"title": "a long title", "sourceContent": [{"text": "a long passage"}]}]
+        }}]));
+        assert_eq!(
+            deliver(config.clone(), JSON, &body).await.is_ok(),
+            within,
+            "{body}"
+        );
+    }
+}
+
+/// Every member of a Gemini candidate that names a source, with `text` in each
+/// text and `opaque` in each link and identifier.
+fn gemini_sources(text: &str, opaque: &str) -> Value {
+    json!({
+        "groundingMetadata": {
+            "webSearchQueries": [text],
+            "imageSearchQueries": [text],
+            "retrievalQueries": [text],
+            "groundingChunks": [
+                {"web": {"uri": opaque, "title": text, "domain": opaque}},
+                {"image": {"sourceUri": opaque, "imageUri": opaque, "title": text, "domain": opaque}},
+                {"retrievedContext": {
+                    "uri": opaque, "title": text, "text": text, "documentName": opaque,
+                    "fileSearchStore": opaque, "ragChunk": {"text": text},
+                    "customMetadata": [{"key": opaque, "stringValue": text}]
+                }},
+                {"maps": {"uri": opaque, "title": text, "text": text, "placeId": opaque, "placeAnswerSources": {
+                    "reviewSnippets": [{"reviewId": opaque, "googleMapsUri": opaque, "title": text}]
+                }}}
+            ],
+            "groundingSupports": [
+                {"segment": {"endIndex": 2, "text": text}, "groundingChunkIndices": [0], "confidenceScores": [0.9]}
+            ],
+            "googleMapsWidgetContextToken": opaque,
+            "searchEntryPoint": {
+                "renderedContent": format!("<style>.chip {{ }}</style><a class=\"chip\" href=\"{opaque}\">{text}</a>"),
+                "sdkBlob": opaque
+            }
+        },
+        "citationMetadata": {
+            "citationSources": [{"startIndex": 0, "uri": opaque, "license": opaque}],
+            "citations": [{"title": text, "uri": opaque, "license": opaque}]
+        }
+    })
+}
+
+/// A Gemini answer with `sources`, as a document and in both framings of a
+/// stream, where the sources are in the last frame.
+fn gemini_answers_from(sources: &Value) -> [(&'static str, String); 3] {
+    let content = json!({"role": "model", "parts": [{"text": "ok"}]});
+    let mut candidate = json!({"index": 0, "content": content, "finishReason": "STOP"});
+    candidate
+        .as_object_mut()
+        .unwrap()
+        .extend(sources.as_object().unwrap().clone());
+    let frames = [
+        json!({"candidates": [{"index": 0, "content": content}]}),
+        json!({"candidates": [candidate]}),
+    ];
+    [
+        (JSON, frames[1].to_string()),
+        (SSE, sse(&frames)),
+        (JSON, json!(frames).to_string()),
+    ]
+}
+
+#[tokio::test]
+async fn the_sources_of_a_gemini_answer_are_redacted() {
+    let mut sources = gemini_sources(&format!("ssn {SSN}"), "https://example.com");
+    let entry_point = sources["groundingMetadata"]["searchEntryPoint"].take();
+    for (content_type, body) in gemini_answers_from(&sources) {
+        assert_every_occurrence_is_governed("gemini sources", content_type, &body).await;
+    }
+
+    // HTML is not rewritten. A match in what it shows empties it.
+    let answers = |entry_point: &Value| {
+        gemini_answers_from(&json!({"groundingMetadata": {"searchEntryPoint": entry_point}}))
+    };
+    let mut emptied = entry_point.clone();
+    emptied["renderedContent"] = json!("");
+    for ((content_type, body), (_, expected)) in answers(&entry_point).iter().zip(answers(&emptied))
+    {
+        assert_eq!(
+            deliver(guard("reject"), content_type, body).await,
+            Err("pii:ssn".to_string()),
+            "{content_type}"
+        );
+        assert_eq!(
+            deliver(guard("redact"), content_type, body).await,
+            Ok(expected),
+            "{content_type}"
+        );
+    }
+}
+
+/// Search suggestions are emptied for the match itself: a placeholder is neither
+/// built for them nor compared with them.
+#[tokio::test]
+async fn search_suggestions_that_match_are_emptied() {
+    let answers = |markup: &str| {
+        let rendered = json!({"searchEntryPoint": {"renderedContent": markup}});
+        gemini_answers_from(&json!({"groundingMetadata": rendered}))
+    };
+    let redact = |scan: &str, phrase: &str, placeholder: &str| {
+        json!({
+            "blocked_phrases": [phrase],
+            "action": "redact",
+            "scan_fields": scan,
+            "redaction_placeholder": placeholder
+        })
+    };
+    let default = "[REDACTED:{type}]";
+    let many = format!("<b>{}</b>", "x".repeat(5000));
+    for (markup, config) in [
+        // The placeholders for these matches are longer than an answer may grow.
+        (many.as_str(), redact("content", "x", default)),
+        // The match and its placeholder are the same text.
+        ("<b>0</b>", redact("content", "0", "0")),
+        ("<b>A &amp; B</b>", redact("content", "A & B", default)),
+    ] {
+        for ((content_type, body), (_, emptied)) in answers(markup).iter().zip(answers("")) {
+            let delivered = deliver(config.clone(), content_type, body).await;
+            assert_eq!(delivered, Ok(emptied), "{content_type} {config}");
+        }
+    }
+
+    // The frames of a stream are put together for `scan_fields: all` too. A
+    // document is not: it is read as HTML, so it does not match.
+    let shown = "<b>A &amp; B</b>";
+    let [document, events, frames] = answers(shown);
+    let [_, emptied_events, emptied_frames] = answers("");
+    for ((content_type, body), (_, expected)) in [
+        (&document, &document),
+        (&events, &emptied_events),
+        (&frames, &emptied_frames),
+    ] {
+        let config = redact("all", "A & B", default);
+        let delivered = deliver(config, content_type, body).await;
+        assert_eq!(delivered.as_ref(), Ok(expected), "{content_type}");
+    }
+}
+
+#[tokio::test]
+async fn the_links_and_identifiers_of_gemini_sources_are_left_alone() {
+    let sources = gemini_sources("a page", &format!("https://example.com/{SSN}"));
+    for (content_type, body) in gemini_answers_from(&sources) {
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), content_type, &body).await,
+                Ok(body.clone()),
+                "{action} as {content_type}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn completion_length_leaves_the_sources_of_a_gemini_answer_out() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    for (content_type, body) in gemini_answers_from(&gemini_sources("a long text", "x")) {
+        assert_eq!(
+            deliver(config.clone(), content_type, &body).await,
+            Ok(body.clone()),
+            "{content_type}"
+        );
+    }
+}
+
+/// Google writes the search suggestions as a page with drawings and long links.
+/// The numbers in them are no telephone or card numbers.
+#[tokio::test]
+async fn the_markup_of_search_suggestions_matches_no_built_in_pattern() {
+    let markup = concat!(
+        "<style>\n.container { border-radius: 8px; box-shadow: 0px 0px 0px 1px #0000000f; }\n",
+        "@media (prefers-color-scheme: dark) { .chip { color: #1f1f1f; } }\n</style>\n",
+        "<div class=\"container\">\n  <div class=\"headline\">\n",
+        "    <svg class=\"logo\" width=\"18\" height=\"18\" viewBox=\"9 9 35 35\" xmlns=\"http://www.w3.org/2000/svg\">\n",
+        "      <path fill-rule=\"evenodd\" d=\"M41.1234 27.5678C41.1234 25.4321 41.8765 24.2109 42.1010 23.2020",
+        "H26.3030V30.4040H35.5050C35.6060 32.7070 33.8080 34.9090 32.1111 35.2222V39.3333H37.4444Z\" fill=\"#4285F4\"/>\n",
+        "    </svg>\n    <div class=\"gradient-container\"><div class=\"gradient\"></div></div>\n  </div>\n",
+        "  <div class=\"carousel\">\n",
+        "    <a class=\"chip\" href=\"https://vertexaisearch.cloud.google.com/grounding-api-redirect/",
+        "AbF9wXE4155550123456789012345678901234\">weather in Paris</a>\n  </div>\n</div>\n"
+    );
+    let sources = json!({"groundingMetadata": {"searchEntryPoint": {"renderedContent": markup}}});
+    let config = |action: &str| {
+        json!({
+            "pii_patterns": ["ssn", "credit_card", "email", "phone_us", "api_key", "aws_key", "ip_address", "iban"],
+            "action": action
+        })
+    };
+    for (content_type, body) in gemini_answers_from(&sources) {
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(config(action), content_type, &body).await,
+                Ok(body.clone()),
+                "{action} as {content_type}"
+            );
+        }
+    }
+}
+
 /// Answers in which one tool that the provider ran returned `parts` as a list.
 fn answers_with_result_parts(parts: &Value) -> Vec<(&'static str, &'static str, String)> {
     let anthropic = |block: Value| {

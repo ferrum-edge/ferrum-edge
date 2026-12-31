@@ -257,12 +257,40 @@ fn private_paths(dir: &std::path::Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Run the test `name` of this file in a process of its own. `false` is the
+/// answer in that process, which goes on with the test.
+///
+/// `TMPDIR` belongs to the whole process, and sibling tests make temporary files
+/// without holding `ENV_LOCK`. One that did so while a test here had pointed it
+/// elsewhere lost its files, or could not create them.
+fn ran_in_child(name: &str) -> bool {
+    const CHILD_ENV: &str = "UNIT_TEST_SQL_TLS_TMPDIR_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return false;
+    }
+    let (_, module) = module_path!().split_once("::").unwrap();
+    let output =
+        std::process::Command::new(std::env::current_exe().expect("resolve unit test executable"))
+            .env(CHILD_ENV, "1")
+            .args(["--exact", &format!("{module}::{name}"), "--nocapture"])
+            .output()
+            .expect("run the test in a process of its own");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{name} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    true
+}
+
 #[test]
 fn sql_tls_url_helpers_preserve_sources_without_io_or_secret_diagnostics() {
+    if ran_in_child("sql_tls_url_helpers_preserve_sources_without_io_or_secret_diagnostics") {
+        return;
+    }
     // An unusable TMPDIR proves none of the public URL helpers materializes
     // even inline PEM; unavailable providers must not be fetched here either.
-    // Hold ENV_LOCK before tempfile::tempdir() so TMPDIR is the ambient root,
-    // not a sibling test's tree that will be deleted on drop.
     let guard = EnvGuard::new(&["TMPDIR"]);
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("missing");
@@ -309,6 +337,9 @@ fn sql_tls_url_helpers_preserve_sources_without_io_or_secret_diagnostics() {
 #[cfg(unix)]
 #[test]
 fn sql_tls_source_generations_belong_to_pools_and_failed_builds_leave_no_files() {
+    if ran_in_child("sql_tls_source_generations_belong_to_pools_and_failed_builds_leave_no_files") {
+        return;
+    }
     let guard = EnvGuard::new(&["TMPDIR"]);
     let dir = tempfile::tempdir().unwrap();
     guard.set("TMPDIR", dir.path().to_str().unwrap());
@@ -378,6 +409,9 @@ fn sql_tls_source_generations_belong_to_pools_and_failed_builds_leave_no_files()
 fn sql_tls_snapshot_failure_is_fatal_except_for_offline_backup_bootstrap() {
     use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
 
+    if ran_in_child("sql_tls_snapshot_failure_is_fatal_except_for_offline_backup_bootstrap") {
+        return;
+    }
     let guard = EnvGuard::new(&["TMPDIR"]);
     let dir = tempfile::tempdir().unwrap();
     let not_directory = dir.path().join("not-a-directory");
@@ -428,6 +462,11 @@ fn sql_tls_offline_timeout_fences_abandoned_reads_without_pinning_runtime_teardo
 
     use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
 
+    if ran_in_child(
+        "sql_tls_offline_timeout_fences_abandoned_reads_without_pinning_runtime_teardown",
+    ) {
+        return;
+    }
     let guard = EnvGuard::new(&["TMPDIR"]);
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("blocked-cert");
@@ -541,8 +580,6 @@ fn assert_login_refused(error: sqlx::Error) {
 /// configuration and nothing to resume.
 #[test]
 fn every_pooled_connection_verifies_the_database_server() {
-    // Sibling tests repoint TMPDIR; hold the lock for as long as files are made.
-    let _guard = EnvGuard::new(&[]);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

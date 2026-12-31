@@ -200,6 +200,15 @@ const BLOCK_MEMBERS: &[&str] = &[
     "executable_code",
     "codeExecutionResult",
     "code_execution_result",
+    "toolCall",
+    "tool_call",
+    "toolResponse",
+    "tool_response",
+    "citations",
+    "citationsContent",
+    "cited_text",
+    "document_title",
+    "sourceContent",
     "message",
     "tool_results",
     "author",
@@ -219,6 +228,8 @@ const BLOCK_MEMBERS: &[&str] = &[
 
 const CALL_MEMBERS: &[&str] = &[
     "name",
+    "toolName",
+    "tool_name",
     "arguments",
     "function",
     "custom",
@@ -379,7 +390,8 @@ impl Shape {
             Self::Block | Self::ToolOutput | Self::Document => match name {
                 "content" if holds_tool_output(object) => Some(Self::ToolOutput),
                 "content" | "parts" | "source" | "document" | "searchResult" | "toolResult"
-                | "guardContent" | "text" | "summary" | "tool_results" => Some(Self::Block),
+                | "guardContent" | "text" | "summary" | "tool_results" | "citations"
+                | "citationsContent" | "sourceContent" => Some(Self::Block),
                 "output" | "outputs" | "results" | "result" | "error" => Some(Self::ToolOutput),
                 "tools" => Some(Self::Tool),
                 "tool_calls"
@@ -392,7 +404,11 @@ impl Shape {
                 | "executableCode"
                 | "executable_code"
                 | "codeExecutionResult"
-                | "code_execution_result" => Some(Self::Call),
+                | "code_execution_result"
+                | "toolCall"
+                | "tool_call"
+                | "toolResponse"
+                | "tool_response" => Some(Self::Call),
                 _ => None,
             },
             Self::Call => matches!(name, "function" | "custom").then_some(Self::Call),

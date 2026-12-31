@@ -29,12 +29,12 @@ use super::utils::ai_request_schemas::{
     visit_tool_definitions,
 };
 use super::utils::ai_response_shapes::{
-    JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
-    block_citations, cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
-    is_responses_event, looks_like_json, parse_json_records, part_annotations,
-    response_error_message, stream_frame_array, strip_json_bom, tool_call_values,
-    visit_annotation_texts, visit_citation_texts, visit_message_side_texts,
-    visit_output_item_fields,
+    CandidateText, JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField,
+    RecordTextAssembler, cited_answer_parts, cohere_v1_event_type, is_json_records_media_type,
+    is_model_response_document, is_responses_event, looks_like_json, parse_json_records,
+    part_annotations, response_error_message, stream_frame_array, strip_json_bom, tool_call_values,
+    visit_annotation_texts, visit_block_citations, visit_candidate_sources,
+    visit_message_side_texts, visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -137,6 +137,13 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     "$.requests[*].params",
 ];
 
+/// The text of a Gemini answer.
+const GEMINI_ANSWER_PATH: &str = "$.candidates[*].content.parts[*].text";
+/// The sources of a Gemini answer, and the searches the model ran. Read by
+/// [`extract_candidate_sources`] in a document and by [`visit_finished_texts`] in
+/// a stream event, not by [`extract_known_path`].
+const GEMINI_SOURCES_PATH: &str = "$.candidates[*].groundingMetadata";
+
 /// Supported response extraction paths, and the default set. Provider-native
 /// response shapes are listed for the same reason as the request list above.
 pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
@@ -176,6 +183,7 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.candidates[*].content.parts[*].text",
     "$.candidates[*].content.parts[*].functionCall.name",
     "$.candidates[*].content.parts[*].functionCall.args",
+    GEMINI_SOURCES_PATH,
     // Anthropic Messages completion — a buffered response, and the document a
     // streamed one is reassembled into by `SseReassembler`.
     "$.content[*].text",
@@ -262,6 +270,10 @@ const MAX_PROVIDER_REQUEST_TIMEOUT_MS: u64 = 60_000;
 /// so a body of many tiny messages would otherwise drive unbounded CPU and
 /// provider calls. Above the bound the body is uninspectable.
 const MAX_INSPECTED_SEGMENTS: usize = 1024;
+
+/// Segments of one request that are held while it is read. Configured paths can
+/// overlap, so it is more than [`MAX_INSPECTED_SEGMENTS`] (see [`add_segment`]).
+const MAX_COLLECTED_REQUEST_SEGMENTS: usize = 4 * MAX_INSPECTED_SEGMENTS;
 
 /// Admission ceilings for operator rule material. Every example is embedded
 /// once when the rule index is built, so these bound that work.
@@ -4398,7 +4410,14 @@ fn extract_response_segments_from_json(
     prefix: Option<String>,
     segments: &mut Vec<TextSegment>,
 ) {
-    for response_path in &extraction.response_json_paths {
+    let paths = &extraction.response_json_paths;
+    // Only then is the part of the answer that a source repeats evaluated.
+    let reads_answer = paths.iter().any(|path| path == GEMINI_ANSWER_PATH);
+    for response_path in paths {
+        if response_path == GEMINI_SOURCES_PATH {
+            extract_candidate_sources(json, reads_answer, prefix.as_deref(), segments);
+            continue;
+        }
         extract_known_path(
             json,
             Direction::Response,
@@ -5805,19 +5824,20 @@ impl StreamWindowEngine {
             return Vec::new();
         };
         self.cleared_len = clears_to;
+        // The window held what every event handed over finished, also one that
+        // stays because its prose goes on. A later event may repeat it.
+        let known = self.reassembler.known_texts_mut();
+        for frame in self.held.iter().flat_map(|event| &event.frames) {
+            visit_finished_texts(frame, &mut |finished| {
+                if !known.contains(finished.kind, &finished.text) {
+                    known.insert(finished.kind, &finished.text);
+                }
+            });
+        }
         let mut out = Vec::new();
         for ev in self.held.drain_oldest(release_count) {
             if !ev.raw.is_empty() {
                 out.extend_from_slice(&ev.raw);
-            }
-            // A later event may repeat what this one handed over finished.
-            let known = self.reassembler.known_texts_mut();
-            for frame in &ev.frames {
-                visit_finished_texts(frame, &mut |finished| {
-                    if !known.contains(finished.kind, &finished.text) {
-                        known.insert(finished.kind, &finished.text);
-                    }
-                });
             }
         }
 
@@ -6586,6 +6606,8 @@ struct StreamInspector {
     /// Shared by every detached detect evaluation for this response so provider
     /// outages emit one sanitized warning rather than one per window.
     detect_provider_error_logged: Arc<AtomicBool>,
+    /// Set when a detached evaluation ended without a verdict.
+    detect_unverified: Arc<AtomicBool>,
     /// Absolute hold-deadline state. `Some` only when `streaming.max_hold_ms`
     /// is configured, so the unbounded path pays nothing per chunk.
     hold: Option<HoldState>,
@@ -6672,6 +6694,7 @@ impl StreamInspector {
                 ))
             }),
             detect_provider_error_logged: Arc::new(AtomicBool::new(false)),
+            detect_unverified: Arc::new(AtomicBool::new(false)),
             hold,
             hold_timeout_logged: Arc::new(AtomicBool::new(false)),
             client_line_open: false,
@@ -7096,7 +7119,12 @@ impl StreamInspector {
             {
                 self.engine.log_stream_detection(&outcome.decision, false);
             }
-            self.release_clean()
+            let action = self.release_clean();
+            // A lexical match can stand beside the error, which then is not handled.
+            if outcome.provider_error.is_some() {
+                self.window.forget_known_texts();
+            }
+            action
         }
     }
 
@@ -7106,6 +7134,10 @@ impl StreamInspector {
     /// detached task, so a slow embedding call never stalls the stream — detect is
     /// release-then-detect and must add no client-visible latency.
     fn detect_window(&mut self) {
+        // An earlier window had no verdict, so a copy of its text is new.
+        if self.detect_unverified.swap(false, Ordering::Relaxed) {
+            self.window.forget_known_texts();
+        }
         let segments = self.window_segments();
         let at_cap = self.inspections_used >= self.config.max_inspections;
         let skips_content = at_cap && !segments.is_empty() && !self.window_is_overlap();
@@ -7124,6 +7156,7 @@ impl StreamInspector {
         let proxy_hops = self.proxy_hops;
         let concurrency = self.detect_concurrency.clone();
         let provider_error_logged = Arc::clone(&self.detect_provider_error_logged);
+        let unverified = Arc::clone(&self.detect_unverified);
         let max_hold = self.config.max_hold;
         let hold_stats = self.hold.as_ref().map(|hold| Arc::clone(&hold.stats));
         let hold_timeout_logged = Arc::clone(&self.hold_timeout_logged);
@@ -7162,6 +7195,7 @@ impl StreamInspector {
                 Some(budget) => match tokio::time::timeout(budget, evaluation).await {
                     Ok(outcome) => outcome,
                     Err(_) => {
+                        unverified.store(true, Ordering::Relaxed);
                         if let Some(stats) = hold_stats {
                             stats.record(HoldTimeoutAction::DetectAbandoned);
                         }
@@ -7184,6 +7218,10 @@ impl StreamInspector {
                 },
                 None => evaluation.await,
             };
+            // A lexical match can stand beside the error, which then is not handled.
+            if outcome.provider_error.is_some() {
+                unverified.store(true, Ordering::Relaxed);
+            }
             let provider_error = engine
                 .should_handle_provider_error(&outcome.decision, outcome.provider_error.as_deref());
             if provider_error {
@@ -7544,6 +7582,7 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
         ),
         SseTextKind::ResponsesArguments => (&["$.output[*].arguments"], SegmentKind::ToolArguments),
         SseTextKind::ResponsesToolResult => (&["$.output[*].output"], SegmentKind::GenericText),
+        SseTextKind::GeminiSource => (&[GEMINI_SOURCES_PATH], SegmentKind::GenericText),
         SseTextKind::ResponsesToolName => (&["$.output[*].name"], SegmentKind::ToolCall),
         SseTextKind::ResponsesRefusal => (
             &["$.output[*].content[*].refusal"],
@@ -7652,11 +7691,14 @@ fn extract_known_path(
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
+    if has_too_many_segments(direction, segments) {
+        return;
+    }
     match path {
         "$.messages[*].content" => {
             if let Some(messages) = json.get("messages").and_then(Value::as_array) {
                 for (index, message) in messages.iter().enumerate() {
-                    let role = message.get("role").and_then(Value::as_str);
+                    let role = known_role(message.get("role"));
                     let kind = openai_message_kind(role);
                     extract_text_value(
                         message.get("content"),
@@ -8009,10 +8051,7 @@ fn extract_known_path(
         // read an OBJECT `message`; a string `message` yields nothing here.
         "$.message.content" => {
             if let Some(message) = json.get("message").filter(|message| message.is_object()) {
-                let role = message
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("assistant");
+                let role = known_role(message.get("role")).unwrap_or("assistant");
                 extract_prose_value(
                     message.get("content"),
                     direction,
@@ -8218,7 +8257,13 @@ fn extract_known_path(
                 prefix,
                 segments,
             );
-            extract_block_citations(json, direction, prefix, segments);
+            extract_block_citations(
+                json.get("content"),
+                direction,
+                "$.content",
+                prefix,
+                segments,
+            );
         }
         // Anthropic Messages tool-use blocks, in a buffered response and in the
         // document a streamed response is reassembled into.
@@ -8251,17 +8296,28 @@ fn extract_known_path(
         ),
         // Amazon Bedrock Converse. `output` is an object here, so this cannot
         // collide with the Responses-API `$.output[*].…` array paths above.
-        "$.output.message.content[*].text" => extract_content_block_text(
-            json.get("output")
+        "$.output.message.content[*].text" => {
+            let content = json
+                .get("output")
                 .and_then(|output| output.get("message"))
-                .and_then(|message| message.get("content")),
-            direction,
-            SegmentKind::AssistantMessage,
-            Some("assistant"),
-            "$.output.message.content",
-            prefix,
-            segments,
-        ),
+                .and_then(|message| message.get("content"));
+            extract_content_block_text(
+                content,
+                direction,
+                SegmentKind::AssistantMessage,
+                Some("assistant"),
+                "$.output.message.content",
+                prefix,
+                segments,
+            );
+            extract_block_citations(
+                content,
+                direction,
+                "$.output.message.content",
+                prefix,
+                segments,
+            );
+        }
         "$.output.message.content[*].toolUse.name" => extract_converse_block_field(
             json,
             direction,
@@ -8409,7 +8465,7 @@ fn extract_gemini_contents(
     segments: &mut Vec<TextSegment>,
 ) {
     for_each_gemini_content(json, &mut |content_path, content| {
-        let role = content.get("role").and_then(Value::as_str);
+        let role = known_role(content.get("role"));
         let kind = match role {
             Some("model") => SegmentKind::AssistantMessage,
             Some("user") => SegmentKind::UserPrompt,
@@ -8427,9 +8483,9 @@ fn extract_gemini_contents(
 }
 
 /// Push everything each request part hands the model: its `text`, the tool
-/// result or code it carries, and the `name` and `args` of a `functionCall` the
-/// client replays in its history. Both ProtoJSON spellings of the call are
-/// read, because either reaches the model.
+/// result or code it carries, the `name` and `args` of a `functionCall` the
+/// client replays in its history, and the name of a tool that Google ran. Both
+/// ProtoJSON spellings are read, because either reaches the model.
 fn extract_gemini_prompt_parts(
     parts: Option<&Value>,
     direction: Direction,
@@ -8442,20 +8498,23 @@ fn extract_gemini_prompt_parts(
     for (part_index, part) in one_or_many(parts).iter().enumerate() {
         let part_path = format!("{base_path}[{part_index}]");
         extract_context_block(part, direction, role, Some(&part_path), segments);
-        for key in ["functionCall", "function_call"] {
-            let Some(call) = part.get(key) else {
-                continue;
-            };
-            for (field, field_kind) in [
-                ("name", SegmentKind::ToolCall),
-                ("args", SegmentKind::ToolArguments),
-            ] {
+        for (key, field, field_kind) in [
+            ("functionCall", "name", SegmentKind::ToolCall),
+            ("functionCall", "args", SegmentKind::ToolArguments),
+            ("function_call", "name", SegmentKind::ToolCall),
+            ("function_call", "args", SegmentKind::ToolArguments),
+            ("toolCall", "toolName", SegmentKind::ToolCall),
+            ("toolCall", "tool_name", SegmentKind::ToolCall),
+            ("tool_call", "toolName", SegmentKind::ToolCall),
+            ("tool_call", "tool_name", SegmentKind::ToolCall),
+        ] {
+            if let Some(call) = part.get(key) {
                 extract_text_value(
                     call.get(field),
                     direction,
                     field_kind,
                     role.map(str::to_string),
-                    Some(format!("{base_path}[{part_index}].{key}.{field}")),
+                    Some(format!("{part_path}.{key}.{field}")),
                     segments,
                 );
             }
@@ -8651,11 +8710,11 @@ fn extract_parts_text(
 /// Push the text of each block in a provider content-block array — Anthropic
 /// Messages `content[]` and Bedrock Converse `output.message.content[]`.
 ///
-/// A block contributes its own `text`, and a Converse `guardContent` block its
-/// guarded text. A Converse `toolResult` block and an Anthropic block whose
-/// `type` ends in `tool_result`, which includes the results of the tools that
-/// Anthropic runs, contribute what the tool returned (see
-/// [`extract_tool_output`]). Blocks with none of those (`tool_use`, `image`,
+/// A block contributes its own `text`, a Converse `guardContent` block its guarded
+/// text, and a Converse `citationsContent` block its part of the answer. A Converse
+/// `toolResult` block and an Anthropic block whose `type` ends in `tool_result`,
+/// which includes the results of the tools that Anthropic runs, contribute what the
+/// tool returned (see [`extract_tool_output`]). Blocks with none of those (`tool_use`, `image`,
 /// `reasoning`) are skipped.
 fn extract_content_block_text(
     blocks: Option<&Value>,
@@ -8692,7 +8751,9 @@ fn extract_content_block_text(
                 segments,
             );
         }
-        // Read beside the members above: another member must not hide a result.
+        // Read beside the members above: another member must not hide the rest of
+        // the answer or a result.
+        extract_cited_answer(block, direction, kind, role, &block_path, segments);
         extract_tool_output(block, direction, role, &block_path, segments);
     }
 }
@@ -8743,7 +8804,7 @@ fn extract_message_tool_calls(
 ) {
     if let Some(messages) = json.get("messages").and_then(Value::as_array) {
         for (message_index, message) in messages.iter().enumerate() {
-            let role = message.get("role").and_then(Value::as_str);
+            let role = known_role(message.get("role"));
             if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
                 for (call_index, call) in tool_calls.iter().enumerate() {
                     for (wrapper, member, value) in tool_call_values(call, field) {
@@ -8777,7 +8838,7 @@ fn extract_message_function_calls(
 ) {
     if let Some(messages) = json.get("messages").and_then(Value::as_array) {
         for (message_index, message) in messages.iter().enumerate() {
-            let role = message.get("role").and_then(Value::as_str);
+            let role = known_role(message.get("role"));
             if let Some(function_call) = message.get("function_call") {
                 extract_text_value(
                     function_call.get(field),
@@ -8819,7 +8880,9 @@ fn extract_tool_definitions(
     segments: &mut Vec<TextSegment>,
 ) {
     visit_tool_definitions(json, &mut |path, member| {
-        if tool_member_path(member.shape, member.part) != wanted {
+        if tool_member_path(member.shape, member.part) != wanted
+            || has_too_many_segments(direction, segments)
+        {
             return;
         }
         let json_path = prefixed_json_path(prefix, format!("${path}"));
@@ -9046,35 +9109,70 @@ fn extract_output_annotations(
     }
 }
 
-/// Push the passages that an Anthropic answer cites, and the names of their
-/// sources. Like [`extract_output_annotations`], each is a text of its own that is
-/// pushed only where it is cited first.
+/// Push the passages that an Anthropic or a Bedrock Converse answer cites, and the
+/// names of their sources. Like [`extract_output_annotations`], each is a text of
+/// its own that is pushed only where it is cited first.
 fn extract_block_citations(
-    json: &Value,
+    blocks: Option<&Value>,
     direction: Direction,
+    base_path: &str,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
     let mut seen: HashSet<&str> = HashSet::new();
-    let content = json.get("content").and_then(Value::as_array);
-    for (block_index, block) in content.into_iter().flatten().enumerate() {
-        for (index, citation) in block_citations(block).iter().enumerate() {
-            visit_citation_texts(citation, &mut |member, text| {
-                // As `push_segment` trims it.
-                if !seen.insert(text.trim()) {
-                    return;
-                }
-                let path = format!("$.content[{block_index}].citations[{index}].{member}");
-                push_segment(
-                    direction,
-                    SegmentKind::GenericText,
-                    Some("assistant".to_string()),
-                    Some(prefixed_json_path(prefix, path)),
-                    text,
-                    segments,
-                );
-            });
-        }
+    let blocks = blocks.and_then(Value::as_array);
+    for (block_index, block) in blocks.into_iter().flatten().enumerate() {
+        visit_block_citations(block, &mut |path, text| {
+            // As `push_segment` trims it.
+            if !seen.insert(text.trim()) {
+                return;
+            }
+            push_segment(
+                direction,
+                SegmentKind::GenericText,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("{base_path}[{block_index}]{path}"),
+                )),
+                text,
+                segments,
+            );
+        });
+    }
+}
+
+/// Push the titles and passages of the sources of a Gemini answer, and the
+/// searches the model ran. Like [`extract_output_annotations`], each is a text of
+/// its own that is pushed only where it is first. With `reads_answer`, a part of
+/// the answer that the entry of a source repeats is evaluated with the answer.
+fn extract_candidate_sources(
+    json: &Value,
+    reads_answer: bool,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let mut seen: HashSet<String> = HashSet::new();
+    let candidates = json.get("candidates").and_then(Value::as_array);
+    for (candidate_index, candidate) in candidates.into_iter().flatten().enumerate() {
+        visit_candidate_sources(candidate, &mut |member, kind, text| {
+            let is_evaluated = reads_answer && kind == CandidateText::AnswerCopy;
+            // As `push_segment` trims it.
+            if is_evaluated || !seen.insert(text.trim().to_string()) {
+                return;
+            }
+            push_segment(
+                Direction::Response,
+                SegmentKind::GenericText,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("$.candidates[{candidate_index}].{member}"),
+                )),
+                &text,
+                segments,
+            );
+        });
     }
 }
 
@@ -9321,6 +9419,34 @@ fn extract_array_field(
     }
 }
 
+/// The roles that the supported APIs define, as they spell them.
+const KNOWN_ROLES: &[&str] = &[
+    "system",
+    "developer",
+    "user",
+    "assistant",
+    "tool",
+    "function",
+    "model",
+    "critic",
+    "discriminator",
+    // Cohere v1.
+    "SYSTEM",
+    "CHATBOT",
+    "USER",
+    "TOOL",
+];
+
+/// The `role` of a message, or `other` for a name that no API defines.
+///
+/// Every segment holds its role and a decision reports it, so only a name from
+/// [`KNOWN_ROLES`] gets there.
+fn known_role(role: Option<&Value>) -> Option<&'static str> {
+    let role = role?.as_str()?;
+    let known = KNOWN_ROLES.iter().find(|known| **known == role);
+    Some(known.copied().unwrap_or("other"))
+}
+
 /// Segment kind for an OpenAI-style message `role`. Shared by
 /// `$.messages[*].content` and the Assistants thread-message shape so the two
 /// cannot drift.
@@ -9415,24 +9541,24 @@ fn extract_cohere_documents(
     };
     let is_chat_request = json.get("messages").is_some_and(Value::is_array);
     for (index, document) in documents.iter().enumerate() {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         let document_path = prefixed_json_path(prefix, format!("$.documents[{index}]"));
-        visit_rag_document(document, &mut |kind, member_path, value| match value {
-            ContextValue::Json(value) if !is_chat_request => extract_prose_value(
-                Some(value),
-                direction,
-                context_segment_kind(kind),
-                None,
-                Some(format!("{document_path}{member_path}")),
-                segments,
-            ),
-            value => push_segment(
-                direction,
-                context_segment_kind(kind),
-                None,
-                Some(format!("{document_path}{member_path}")),
-                &value.text(),
-                segments,
-            ),
+        visit_rag_document(document, &mut |kind, member_path, value| {
+            if has_too_many_segments(direction, segments) {
+                return;
+            }
+            let kind = context_segment_kind(kind);
+            let json_path = Some(format!("{document_path}{member_path}"));
+            match value {
+                ContextValue::Json(value) if !is_chat_request => {
+                    extract_prose_value(Some(value), direction, kind, None, json_path, segments)
+                }
+                value => {
+                    push_segment(direction, kind, None, json_path, &value.text(), segments);
+                }
+            }
         });
     }
 }
@@ -9452,7 +9578,7 @@ fn extract_prompt_side_texts(
         PromptSideText::Template => (SegmentKind::SystemPrompt, Some("system")),
     };
     visit_prompt_side_texts(json, &mut |kind, path, text| {
-        if kind == wanted {
+        if kind == wanted && !has_too_many_segments(direction, segments) {
             push_segment(
                 direction,
                 segment_kind,
@@ -9475,6 +9601,9 @@ fn extract_structured_members(
     segments: &mut Vec<TextSegment>,
 ) {
     for member in structured_members(json).filter(|member| member.kind == wanted) {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         push_structured_segment(
             direction,
             SegmentKind::GenericText,
@@ -9495,6 +9624,9 @@ fn extract_cohere_tools(
     segments: &mut Vec<TextSegment>,
 ) {
     visit_cohere_tools(turn, &mut |kind, path, value| {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         push_segment(
             direction,
             context_segment_kind(kind),
@@ -9527,6 +9659,7 @@ fn extract_cohere_chat_history(
             Some("TOOL") => SegmentKind::ToolResult,
             _ => SegmentKind::GenericText,
         };
+        let role = known_role(turn.get("role"));
         extract_prose_value(
             turn.get("message"),
             direction,
@@ -9555,7 +9688,7 @@ fn extract_assistants_thread_message(
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
-    let Some(role) = json.get("role").and_then(Value::as_str) else {
+    let Some(role) = known_role(json.get("role")) else {
         return;
     };
     extract_prose_value(
@@ -9588,6 +9721,9 @@ fn extract_context_block(
     segments: &mut Vec<TextSegment>,
 ) -> bool {
     visit_context_block(block, &mut |kind, path, value| {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         push_segment(
             direction,
             context_segment_kind(kind),
@@ -9618,6 +9754,73 @@ fn extract_tool_output(
             &value.text(),
             segments,
         );
+    });
+}
+
+/// Push the parts of an answer in one Bedrock Converse `citationsContent` block.
+/// `base_path` is called only for a block that holds some.
+fn extract_cited_answer(
+    block: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    role: Option<&str>,
+    base_path: &dyn Fn() -> String,
+    segments: &mut Vec<TextSegment>,
+) {
+    for (index, part) in cited_answer_parts(block).iter().enumerate() {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            push_segment(
+                direction,
+                kind,
+                role.map(str::to_string),
+                Some(format!(
+                    "{}.citationsContent.content[{index}].text",
+                    base_path()
+                )),
+                text,
+                segments,
+            );
+        }
+    }
+}
+
+/// Push what a block of an earlier answer cites: the answer itself in a Bedrock
+/// Converse `citationsContent` block, and the passages and names of the sources.
+/// The sources did not come from the model, so they are documents, as when the
+/// client attached them.
+fn extract_replayed_citations(
+    block: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    role: Option<&str>,
+    base_path: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let base_path = base_path.unwrap_or_default();
+    extract_cited_answer(
+        block,
+        direction,
+        kind,
+        role,
+        &|| base_path.to_string(),
+        segments,
+    );
+    let mut seen: HashSet<&str> = HashSet::new();
+    visit_block_citations(block, &mut |path, text| {
+        // As `push_segment` trims it.
+        if !has_too_many_segments(direction, segments) && seen.insert(text.trim()) {
+            push_segment(
+                direction,
+                SegmentKind::Document,
+                role.map(str::to_string),
+                Some(format!("{base_path}{path}")),
+                text,
+                segments,
+            );
+        }
     });
 }
 
@@ -9678,16 +9881,32 @@ fn extract_text_value(
     let Some(value) = value else {
         return;
     };
+    if has_too_many_segments(direction, segments) {
+        return;
+    }
     match value {
         Value::String(text) => push_segment(direction, kind, role, json_path, text, segments),
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
+                if has_too_many_segments(direction, segments) {
+                    return;
+                }
                 let child_path = json_path.as_ref().map(|path| format!("{path}[{index}]"));
                 match item {
                     Value::String(text) => {
                         push_segment(direction, kind, role.clone(), child_path, text, segments)
                     }
                     Value::Object(object) => {
+                        if direction == Direction::Request {
+                            extract_replayed_citations(
+                                item,
+                                direction,
+                                kind,
+                                role.as_deref(),
+                                child_path.as_deref(),
+                                segments,
+                            );
+                        }
                         let block_type = object.get("type").and_then(Value::as_str);
                         if matches!(
                             block_type,
@@ -9801,9 +10020,7 @@ fn extract_text_value(
                             // recurse into the nested content so the prompt text is
                             // inspected instead of being silently dropped. Prefer the
                             // element's own role when present for audit attribution.
-                            let nested_role = object
-                                .get("role")
-                                .and_then(Value::as_str)
+                            let nested_role = known_role(object.get("role"))
                                 .map(str::to_string)
                                 .or_else(|| role.clone());
                             extract_text_value(
@@ -9841,17 +10058,20 @@ fn push_segment(
     segments: &mut Vec<TextSegment>,
 ) {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || has_too_many_segments(direction, segments) {
         return;
     }
-    segments.push(TextSegment {
-        direction,
-        kind,
-        role,
-        json_path,
-        text: trimmed.to_string(),
-        structured: false,
-    });
+    add_segment(
+        TextSegment {
+            direction,
+            kind,
+            role,
+            json_path,
+            text: trimmed.to_string(),
+            structured: false,
+        },
+        segments,
+    );
 }
 
 /// [`push_segment`] for a JSON value of the request, given as one of its strings
@@ -9866,34 +10086,70 @@ fn push_structured_segment(
     if lines.trim().is_empty() {
         return;
     }
-    segments.push(TextSegment {
-        direction,
-        kind,
-        role: None,
-        json_path: Some(json_path),
-        text: lines,
-        structured: true,
-    });
+    add_segment(
+        TextSegment {
+            direction,
+            kind,
+            role: None,
+            json_path: Some(json_path),
+            text: lines,
+            structured: true,
+        },
+        segments,
+    );
+}
+
+/// Collect a segment. A request with more than [`MAX_INSPECTED_SEGMENTS`]
+/// different ones is not inspected, so once that is certain no more are held:
+/// `segments` then stays longer than [`MAX_COLLECTED_REQUEST_SEGMENTS`].
+fn add_segment(segment: TextSegment, segments: &mut Vec<TextSegment>) {
+    if has_too_many_segments(segment.direction, segments) {
+        return;
+    }
+    if segment.direction == Direction::Request && segments.len() == MAX_COLLECTED_REQUEST_SEGMENTS {
+        let is_first = first_occurrences(segments);
+        if is_first.iter().filter(|is_first| **is_first).count() <= MAX_INSPECTED_SEGMENTS {
+            *segments = keep_segments(std::mem::take(segments), is_first);
+        }
+    }
+    segments.push(segment);
+}
+
+/// Whether a request is certain to be refused for its number of texts, so that
+/// nothing needs to be built for another one (see [`add_segment`]).
+fn has_too_many_segments(direction: Direction, segments: &[TextSegment]) -> bool {
+    direction == Direction::Request && segments.len() > MAX_COLLECTED_REQUEST_SEGMENTS
 }
 
 /// Drop repeated `(direction, kind, json_path, text)` segments, keeping the
-/// first. Keys borrow the segments (issue #7132), so no extracted text is
-/// copied to deduplicate it.
+/// first. A source of an answer is a text of its own wherever it is, so its path
+/// does not count: the frames of one stream repeat it. Keys borrow the segments
+/// (issue #7132), so no extracted text is copied to deduplicate it.
 fn dedupe_segments(segments: Vec<TextSegment>) -> Vec<TextSegment> {
-    let keep: Vec<bool> = {
-        let mut seen = HashSet::with_capacity(segments.len());
-        segments
-            .iter()
-            .map(|segment| {
-                seen.insert((
-                    segment.direction.as_str(),
-                    segment.kind.as_str(),
-                    segment.json_path.as_deref().unwrap_or_default(),
-                    segment.text.as_str(),
-                ))
-            })
-            .collect()
-    };
+    let is_first = first_occurrences(&segments);
+    keep_segments(segments, is_first)
+}
+
+/// Whether each segment is the first of its kind (see [`dedupe_segments`]).
+fn first_occurrences(segments: &[TextSegment]) -> Vec<bool> {
+    let mut seen = HashSet::with_capacity(segments.len());
+    segments
+        .iter()
+        .map(|segment| {
+            let is_source = segment.direction == Direction::Response
+                && segment.kind == SegmentKind::GenericText;
+            let path = segment.json_path.as_deref().filter(|_| !is_source);
+            seen.insert((
+                segment.direction.as_str(),
+                segment.kind.as_str(),
+                path.unwrap_or_default(),
+                segment.text.as_str(),
+            ))
+        })
+        .collect()
+}
+
+fn keep_segments(segments: Vec<TextSegment>, keep: Vec<bool>) -> Vec<TextSegment> {
     segments
         .into_iter()
         .zip(keep)

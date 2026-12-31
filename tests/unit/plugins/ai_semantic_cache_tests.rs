@@ -4811,6 +4811,32 @@ async fn gemini_and_responses_multimodal_fingerprints_isolate_exact_keys() {
     assert_exact_miss_for_variant(responses_a, responses_b, br#""img""#).await;
 }
 
+/// A role takes part in the key at any length, also one that is too long to repeat
+/// for each part of the message.
+#[tokio::test]
+async fn a_long_role_of_multimodal_content_is_part_of_the_key() {
+    let body = |role: String| {
+        json!({"model": "gpt-4o", "messages": [{"role": role, "content": [
+            {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+            {"type": "image_url", "image_url": {"url": "https://example.com/b.png"}}
+        ]}]})
+    };
+    for len in [4, 64, 65, 5000] {
+        let role = "r".repeat(len);
+        assert_exact_miss_for_variant(
+            body(format!("{role}a")),
+            body(format!("{role}b")),
+            br#""ok""#,
+        )
+        .await;
+
+        let plugin = make_plugin(json!({"ttl_seconds": 300}));
+        let stored = body(role).to_string();
+        store_response(&plugin, &stored, None, br#""ok""#).await;
+        assert!(run_lookup_get_status(&plugin, &stored, None).await, "{len}");
+    }
+}
+
 #[tokio::test]
 async fn gemini_native_function_call_blocks_are_fingerprinted() {
     let with_call = json!({
@@ -5304,6 +5330,18 @@ async fn reject_mode_detects_provider_native_multimodal_shapes() {
         (
             json!({
                 "contents": [{"parts": [{"functionCall": {"name": "lookup"}}]}]
+            }),
+            true,
+        ),
+        (
+            json!({
+                "contents": [{"parts": [{"text": "plain Gemini text", "toolCall": {"toolName": "lookup"}}]}]
+            }),
+            true,
+        ),
+        (
+            json!({
+                "contents": [{"parts": [{"text": "plain Gemini text", "tool_response": {"response": {}}}]}]
             }),
             true,
         ),

@@ -4,7 +4,8 @@
 //! to four times: in the matching `*.done` event, in its `part`, in its `item`,
 //! and in the terminal `response`. A client may keep any of these copies. What a
 //! tool that the provider runs returned has no fragments at all: it arrives only
-//! in the finished `item` and in `response`.
+//! in the finished `item` and in `response`. An event of a Gemini stream hands
+//! over the sources of the answer the same way, and a later one may repeat them.
 //!
 //! [`visit_finished_texts`] names every text an event hands over finished, so a
 //! caller reads the same members there as in the buffered `output[]`.
@@ -20,7 +21,8 @@ use std::fmt;
 use super::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, OutputItemField, ResponsesEventField, embedded_response_document,
     is_responses_event, part_annotations, response_error_message, stream_error_message,
-    visit_annotation_texts, visit_output_item_fields, visit_responses_event_fields,
+    visit_annotation_texts, visit_candidate_sources, visit_output_item_fields,
+    visit_responses_event_fields,
 };
 use super::sse::{MAX_OPENAI_STREAM_ACCUMULATORS, SseTextKind};
 use crate::fips::approved::Sha256;
@@ -47,6 +49,11 @@ enum Place {
         list: &'static str,
         part: usize,
         annotation: usize,
+        member: &'static str,
+    },
+    /// Below `$.candidates[candidate].<member>`
+    Source {
+        candidate: usize,
         member: &'static str,
     },
 }
@@ -84,12 +91,14 @@ impl FinishedText<'_> {
                 annotation,
                 member,
             } => format!("$.output[{item}].{list}[{part}].annotations[{annotation}].{member}"),
+            Place::Source { candidate, member } => format!("$.candidates[{candidate}].{member}"),
         }
     }
 }
 
-/// Visit every text a Responses API event hands over finished. An event that
-/// carries a fragment, and a frame of another dialect, has none.
+/// Visit every text a Responses API event hands over finished, and the sources
+/// that an event of a Gemini stream names. An event that carries a fragment, and a
+/// frame of another dialect, has none.
 pub fn visit_finished_texts<'a>(frame: &'a Value, visit: &mut impl FnMut(FinishedText<'a>)) {
     push_text(
         borrowed(stream_error_message(frame)),
@@ -97,6 +106,15 @@ pub fn visit_finished_texts<'a>(frame: &'a Value, visit: &mut impl FnMut(Finishe
         Place::ErrorMessage,
         visit,
     );
+    let candidates = frame.get("candidates").and_then(Value::as_array);
+    for (candidate, value) in candidates.into_iter().flatten().enumerate() {
+        // The event does not say whether anyone reads the part of the answer that
+        // a source repeats.
+        visit_candidate_sources(value, &mut |member, _, text| {
+            let place = Place::Source { candidate, member };
+            push_text(Some(trimmed(text)), SseTextKind::GeminiSource, place, visit);
+        });
+    }
     if !is_responses_event(frame) {
         return;
     }
@@ -224,7 +242,7 @@ fn visit_annotation<'a>(
             annotation,
             member,
         };
-        let text = Some(Cow::Borrowed(text));
+        let text = Some(trimmed(Cow::Borrowed(text)));
         push_text(text, SseTextKind::ResponsesToolResult, place, visit);
     });
 }
@@ -249,6 +267,14 @@ fn visit_part_member<'a>(
         member,
     };
     push_text(borrowed(Some(value)), kind, place, visit);
+}
+
+/// A source that differs only in the white space around it is the same one.
+fn trimmed(text: Cow<'_, str>) -> Cow<'_, str> {
+    match text {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim()),
+        Cow::Owned(text) => Cow::Owned(text.trim().to_string()),
+    }
 }
 
 fn borrowed(value: Option<&Value>) -> Option<Cow<'_, str>> {

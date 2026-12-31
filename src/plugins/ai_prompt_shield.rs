@@ -176,7 +176,10 @@ use super::utils::ai_request_schemas::{
     replaces_request_members, rewrite_structured_texts, rewrite_tool_texts, visit_structured_texts,
     visit_tool_texts,
 };
-use super::utils::ai_response_shapes::TOOL_CALL_WRAPPERS;
+use super::utils::ai_response_shapes::{
+    TOOL_CALL_WRAPPERS, answer_parts, cited_answer_parts, cited_answer_parts_mut,
+    visit_block_citations, visit_block_citations_mut,
+};
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
 use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
@@ -1260,13 +1263,13 @@ impl AiPromptShield {
         let mut boundaries = Vec::new();
         let mut part_count = 0usize;
 
-        for item in items {
-            let text = if strings_are_parts {
-                content_entry_text(item)
-            } else {
-                text_content_part_text(item)
-            };
-            let Some(text) = text else {
+        let part_text = if strings_are_parts {
+            content_entry_text
+        } else {
+            text_content_part_text
+        };
+        for item in answer_parts(items, |item| part_text(item).is_some()) {
+            let Some(text) = part_text(item) else {
                 if part_count > 1 {
                     self.mark_joined_boundary_hits(&joined, &boundaries, hit);
                 }
@@ -2013,12 +2016,8 @@ impl AiPromptShield {
                 if let Some(parts) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
                     let redact = |text: &str| self.redact_text(text, budget);
                     for part in parts.iter_mut() {
-                        if let Value::String(text) = part {
-                            redact_string_in_place(text, &redact);
-                        } else {
-                            redact_content_part_text(part, &redact);
-                            redact_content_block_nested_text(part, &redact);
-                        }
+                        redact_content_entry_text(part, &redact);
+                        redact_content_block_nested_text(part, &redact);
                     }
                 }
 
@@ -3658,6 +3657,15 @@ fn redact_content_part_text(part: &mut Value, redact: &impl Fn(&str) -> String) 
     }
 }
 
+/// Mutable mirror of [`content_entry_text`].
+fn redact_content_entry_text(entry: &mut Value, redact: &impl Fn(&str) -> String) {
+    if let Value::String(text) = entry {
+        redact_string_in_place(text, redact);
+    } else {
+        redact_content_part_text(entry, redact);
+    }
+}
+
 /// Model-visible text a content block carries somewhere other than its own
 /// `text` — the shapes [`text_content_part_text`] deliberately answers `None`
 /// for because the block is not itself a text part:
@@ -3679,6 +3687,10 @@ fn redact_content_part_text(part: &mut Value, redact: &impl Fn(&str) -> String) 
 ///   "id", "name", "input"}` — the same tool call in the typed spelling. Only
 ///   `input` is read; the block's own `text` (it has none in the documented
 ///   shape) stays outside scanning like any other declared non-text block.
+/// * What an earlier answer cites, which a client replays with it: the
+///   `citations[]` of an Anthropic text block, and Amazon Bedrock Converse
+///   `{"citationsContent": {"content", "citations"}}`, whose `content` is the
+///   answer itself.
 ///
 /// The block inherits its enclosing message's `role`, so `exclude_roles`
 /// filters it exactly like that message's own text — this is called only for a
@@ -3686,6 +3698,13 @@ fn redact_content_part_text(part: &mut Value, redact: &impl Fn(&str) -> String) 
 /// these shapes. The mutating counterpart is
 /// [`redact_content_block_nested_text`].
 fn collect_content_block_nested_text<'a>(block: &'a Value, texts: &mut Vec<&'a str>) -> bool {
+    // Beside whatever else the block is.
+    texts.extend(
+        cited_answer_parts(block)
+            .iter()
+            .filter_map(content_entry_text),
+    );
+    visit_block_citations(block, &mut |_, text| texts.push(text));
     if collect_context_block_text(block, texts) {
         return true;
     }
@@ -3799,6 +3818,14 @@ fn redact_tool_argument_text(value: &mut Value, redact: &impl Fn(&str) -> String
 /// or tool-argument text (an asymmetry there is a fail-open bypass: the PII
 /// reported removed while the provider receives the original block).
 fn redact_content_block_nested_text(block: &mut Value, redact: &impl Fn(&str) -> String) -> bool {
+    for part in cited_answer_parts_mut(block) {
+        redact_content_entry_text(part, redact);
+    }
+    visit_block_citations_mut(block, &mut |text| {
+        if let Value::String(text) = text {
+            redact_string_in_place(text, redact);
+        }
+    });
     if redact_context_block_text(block, redact) {
         return true;
     }

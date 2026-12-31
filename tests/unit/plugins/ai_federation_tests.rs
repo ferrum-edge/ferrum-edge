@@ -9108,6 +9108,22 @@ fn test_multimodal_rejection_details_bound_client_controlled_values() {
     assert!(!roles.contains("TAIL"), "got: {roles}");
 }
 
+/// The role of a message is read once, not once for each part of it. With work
+/// that grows with the product of the two, this test takes minutes.
+#[test]
+fn test_multimodal_usage_reads_a_long_role_once() {
+    let mut parts = vec![json!({"type": "text", "text": "hi"})];
+    parts.resize(200_000, json!({}));
+    let role = "r".repeat(1_000_000);
+    let body = json!({"messages": [
+        {"role": role, "content": parts},
+        {"role": "user", "content": [{"type": "text", "text": "hi"}]}
+    ]});
+    let (types, roles) = test_helpers::multimodal_usage_csv_for_test(&body);
+    assert_eq!(types, "unknown");
+    assert!(roles.ends_with("<truncated:1000000 chars>"), "got: {roles}");
+}
+
 #[test]
 fn test_gemini_remote_url_rejection_bounds_echoed_url() {
     let long_url = format!("https://example.test/{}TAIL.png", "a".repeat(512));

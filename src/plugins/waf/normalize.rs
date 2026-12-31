@@ -1730,7 +1730,7 @@ fn decode_escape(after: &[u8]) -> Option<(u32, usize)> {
 ///
 /// Borrows unless at least one entity actually decodes, and copies literal
 /// runs in bulk; see [`decode_runs`].
-fn html_entity_decode(text: &str) -> Cow<'_, str> {
+pub(crate) fn html_entity_decode(text: &str) -> Cow<'_, str> {
     decode_runs(text, b'&', decode_entity)
 }
 

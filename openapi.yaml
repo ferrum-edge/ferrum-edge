@@ -40512,6 +40512,7 @@ components:
                   - "$.candidates[*].content.parts[*].text"
                   - "$.candidates[*].content.parts[*].functionCall.name"
                   - "$.candidates[*].content.parts[*].functionCall.args"
+                  - "$.candidates[*].groundingMetadata"
                   - "$.content[*].text"
                   - "$.content[*].name"
                   - "$.content[*].input"
@@ -40567,6 +40568,7 @@ components:
                 - "$.candidates[*].content.parts[*].text"
                 - "$.candidates[*].content.parts[*].functionCall.name"
                 - "$.candidates[*].content.parts[*].functionCall.args"
+                - "$.candidates[*].groundingMetadata"
                 - "$.content[*].text"
                 - "$.content[*].name"
                 - "$.content[*].input"
@@ -41282,7 +41284,7 @@ components:
           format: uint64
           minimum: 0
           maximum: 18446744073709551615
-          description: Maximum total prompt characters (Unicode scalar values; `0` is accepted and refuses any request carrying counted text) across prompt/input/system fields, the text beside a completion prompt (suffix, template, chat_template, input_prefix, input_suffix, input_extra[]), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema and their other spellings), template arguments (chat_template_kwargs), message text, text multimodal parts, Bedrock Converse messages[].content[].toolResult content and guardContent text, tools (including Bedrock Converse toolConfig.tools[]), tool arguments (including Bedrock Converse messages[].content[].toolUse.input) and Gemini contents[].parts[].functionResponse.response tool results, document/RAG fields (including Anthropic text document source.data and every eligible member value of a Cohere documents[] map, minus its id and _excludes-named members), Google Vertex legacy predict instances[].prompt, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation
+          description: Maximum total prompt characters (Unicode scalar values; `0` is accepted and refuses any request carrying counted text) across prompt/input/system fields, the text beside a completion prompt (suffix, template, chat_template, input_prefix, input_suffix, input_extra[]), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema and their other spellings), template arguments (chat_template_kwargs), message text, text multimodal parts, Bedrock Converse messages[].content[].toolResult content, guardContent text, and citationsContent (the answer and the title, source, and sourceContent[].text of each citation), tools (including Bedrock Converse toolConfig.tools[]), tool arguments (including Bedrock Converse messages[].content[].toolUse.input) and Gemini contents[].parts[].functionResponse.response and toolResponse.response tool results and toolCall.args, document/RAG fields (including Anthropic text document source.data and every eligible member value of a Cohere documents[] map, minus its id and _excludes-named members), Google Vertex legacy predict instances[].prompt, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation
         temperature_range:
           type: array
           items:

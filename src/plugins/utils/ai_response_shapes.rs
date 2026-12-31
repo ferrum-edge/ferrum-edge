@@ -24,8 +24,10 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
+use super::ai_message_shapes::{TextPath, one_or_many};
 use super::ai_request_schemas::Position;
 use super::sse::is_gemini_stream_frame;
+use crate::plugins::waf::html_entity_decode;
 
 /// Media types whose body is a sequence of JSON documents: newline-delimited
 /// JSON under its various labels (Ollama sends `application/x-ndjson`), and
@@ -501,59 +503,429 @@ pub fn visit_annotation_texts_mut(annotation: &mut Value, visit: &mut impl FnMut
     }
 }
 
-/// Members of an Anthropic citation that hold text: the passage it repeats, the
-/// title of its source, and the name that the client gave a search result. The
-/// other members are a link, positions, and references that Anthropic takes back
-/// unchanged only.
+/// Members of a citation that hold text, in an Anthropic answer and in a Bedrock
+/// Converse one: the passage it repeats, the title of its source, and the name
+/// that the client gave a search result. The other members are a link, positions,
+/// and references that Anthropic takes back unchanged only.
 const CITATION_TEXT_MEMBERS: &[&str] = &["cited_text", "document_title", "title", "source"];
 
-/// The citations of one Anthropic text block. An entry of another kind in a list
-/// called `content` can have `citations` that no model wrote.
-pub fn block_citations(block: &Value) -> &[Value] {
-    if !is_text_block(block) {
-        return &[];
-    }
+/// What a Bedrock Converse answer holds in place of a `text` block when it cites
+/// a document or a search result: `content` is the answer itself, `citations` are
+/// the sources.
+const BEDROCK_CITED_ANSWER: &str = "citationsContent";
+
+/// The parts of the answer in a Bedrock Converse `citationsContent` block.
+pub fn cited_answer_parts(block: &Value) -> &[Value] {
     block
-        .get("citations")
+        .get(BEDROCK_CITED_ANSWER)
+        .and_then(|cited| cited.get("content"))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-/// Rewriting twin of [`block_citations`].
-pub fn block_citations_mut(block: &mut Value) -> &mut [Value] {
-    if !is_text_block(block) {
-        return &mut [];
-    }
+/// Rewriting twin of [`cited_answer_parts`].
+pub fn cited_answer_parts_mut(block: &mut Value) -> &mut [Value] {
     block
-        .get_mut("citations")
+        .get_mut(BEDROCK_CITED_ANSWER)
+        .and_then(|cited| cited.get_mut("content"))
         .and_then(Value::as_array_mut)
         .map_or(&mut [], Vec::as_mut_slice)
+}
+
+/// The parts of a content array in the order a client shows them. An answer that
+/// cites is split into plain and cited parts, so a cited part continues the text
+/// of the part before it.
+///
+/// A block with cited parts is itself a part only if the caller `reads_text` in
+/// it, so that a member beside `citationsContent` neither hides a text nor comes
+/// between two parts of the answer.
+pub fn answer_parts(
+    blocks: &[Value],
+    reads_text: impl Fn(&Value) -> bool,
+) -> impl Iterator<Item = &Value> {
+    blocks.iter().flat_map(move |block| {
+        let cited = cited_answer_parts(block);
+        (cited.is_empty() || reads_text(block))
+            .then_some(block)
+            .into_iter()
+            .chain(cited)
+    })
+}
+
+/// Visit every text of the sources that one content block cites, with its path
+/// below the block: `citations[]` of an Anthropic text block, and
+/// `citationsContent.citations[]` of a Bedrock Converse one.
+///
+/// An entry of another kind in a list called `content` can have `citations` that
+/// no model wrote, so only those of a text block are read.
+pub fn visit_block_citations<'a>(block: &'a Value, visit: &mut impl FnMut(&TextPath<'_>, &'a str)) {
+    if is_text_block(block) {
+        let path = TextPath::ROOT.member("citations");
+        visit_citations(block.get("citations"), &path, visit);
+    }
+    visit_cited_answer_sources(block, visit);
+}
+
+/// The part of [`visit_block_citations`] for a Bedrock Converse block.
+pub fn visit_cited_answer_sources<'a>(
+    block: &'a Value,
+    visit: &mut impl FnMut(&TextPath<'_>, &'a str),
+) {
+    if let Some(cited) = block.get(BEDROCK_CITED_ANSWER) {
+        let path = TextPath::ROOT.member(BEDROCK_CITED_ANSWER);
+        visit_citations(cited.get("citations"), &path.member("citations"), visit);
+    }
+}
+
+fn visit_citations<'a>(
+    citations: Option<&'a Value>,
+    path: &TextPath<'_>,
+    visit: &mut impl FnMut(&TextPath<'_>, &'a str),
+) {
+    let citations = citations.and_then(Value::as_array);
+    for (index, citation) in citations.into_iter().flatten().enumerate() {
+        let path = path.index(index);
+        for &name in CITATION_TEXT_MEMBERS {
+            if let Some(text) = citation.get(name).and_then(Value::as_str) {
+                visit(&path.member(name), text);
+            }
+        }
+        // The passages that a Bedrock citation repeats.
+        let path = path.member("sourceContent");
+        let passages = citation.get("sourceContent").and_then(Value::as_array);
+        for (index, passage) in passages.into_iter().flatten().enumerate() {
+            if let Some(text) = passage.get("text").and_then(Value::as_str) {
+                visit(&path.index(index).member("text"), text);
+            }
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_block_citations`]: every value it hands over is a
+/// string.
+pub fn visit_block_citations_mut(block: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    if is_text_block(block) {
+        visit_citations_mut(block.get_mut("citations"), visit);
+    }
+    if let Some(cited) = block.get_mut(BEDROCK_CITED_ANSWER) {
+        visit_citations_mut(cited.get_mut("citations"), visit);
+    }
+}
+
+fn visit_citations_mut(citations: Option<&mut Value>, visit: &mut impl FnMut(&mut Value)) {
+    let citations = citations.and_then(Value::as_array_mut);
+    for citation in citations.into_iter().flatten() {
+        for &name in CITATION_TEXT_MEMBERS {
+            if let Some(text) = citation.get_mut(name).filter(|text| text.is_string()) {
+                visit(text);
+            }
+        }
+        let passages = citation
+            .get_mut("sourceContent")
+            .and_then(Value::as_array_mut);
+        for passage in passages.into_iter().flatten() {
+            if let Some(text) = passage.get_mut("text").filter(|text| text.is_string()) {
+                visit(text);
+            }
+        }
+    }
 }
 
 fn is_text_block(block: &Value) -> bool {
     block.get("type").and_then(Value::as_str) == Some("text")
 }
 
-/// Visit every text of one Anthropic citation, with the name of its member.
-pub fn visit_citation_texts<'a>(
-    citation: &'a Value,
-    visit: &mut impl FnMut(&'static str, &'a str),
+/// The members of a Gemini candidate that say where its answer comes from, in
+/// both ProtoJSON spellings.
+const CANDIDATE_SOURCE_MEMBERS: [&str; 4] = [
+    "groundingMetadata",
+    "grounding_metadata",
+    "citationMetadata",
+    "citation_metadata",
+];
+const GROUNDING_SUPPORT_KEYS: [&str; 2] = ["groundingSupports", "grounding_supports"];
+const RENDERED_CONTENT_KEYS: [&str; 2] = ["renderedContent", "rendered_content"];
+
+/// What a text beside the answer of a Gemini candidate is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateText {
+    /// A title or a passage of a source, or what the model searched for.
+    Source,
+    /// The part of the answer that a source supports, repeated letter by letter.
+    AnswerCopy,
+}
+
+/// Members below [`CANDIDATE_SOURCE_MEMBERS`] that hold no prose: links,
+/// identifiers, tokens, the name of a license, and encoded data. Google adds
+/// members to these objects, so any other string is read.
+fn is_source_plumbing(name: &str) -> bool {
+    matches!(
+        name,
+        "id" | "key"
+            | "uri"
+            | "url"
+            | "token"
+            | "domain"
+            | "license"
+            | "documentName"
+            | "document_name"
+            | "fileSearchStore"
+            | "file_search_store"
+            | "sdkBlob"
+            | "sdk_blob"
+    ) || ["Uri", "_uri", "Url", "_url", "Id", "_id", "Token", "_token"]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// Visit every text that a Gemini candidate holds beside its `content` to say
+/// where the answer comes from, with the member of the candidate that holds it:
+/// the titles and passages of its sources, the searches it ran, and the parts of
+/// the answer that a source supports.
+///
+/// The names below that member can come from the document, so they are no part of
+/// what a caller may report.
+pub fn visit_candidate_sources<'a>(
+    candidate: &'a Value,
+    visit: &mut impl FnMut(&'static str, CandidateText, Cow<'a, str>),
 ) {
-    for &name in CITATION_TEXT_MEMBERS {
-        if let Some(text) = citation.get(name).and_then(Value::as_str) {
-            visit(name, text);
+    for holder in CANDIDATE_SOURCE_MEMBERS {
+        let members = candidate.get(holder).and_then(Value::as_object);
+        for (name, member) in members.into_iter().flatten() {
+            let supports = member
+                .as_array()
+                .filter(|_| GROUNDING_SUPPORT_KEYS.contains(&name.as_str()));
+            let Some(supports) = supports else {
+                visit_source_member(name, member, &mut |text| {
+                    visit(holder, CandidateText::Source, text);
+                });
+                continue;
+            };
+            for support in supports {
+                let copy = repeated_answer(candidate, support);
+                visit_source_strings(support, &mut |text| {
+                    // Another string of the entry can only look like the copy.
+                    let is_copy = copy.is_some_and(|copy| std::ptr::eq(copy, &*text));
+                    let kind = if is_copy {
+                        CandidateText::AnswerCopy
+                    } else {
+                        CandidateText::Source
+                    };
+                    visit(holder, kind, text);
+                });
+            }
         }
     }
 }
 
-/// Rewriting twin of [`visit_citation_texts`]: every value it hands over is a
-/// string.
-pub fn visit_citation_texts_mut(citation: &mut Value, visit: &mut impl FnMut(&mut Value)) {
-    for &name in CITATION_TEXT_MEMBERS {
-        if let Some(text) = citation.get_mut(name).filter(|text| text.is_string()) {
-            visit(text);
+fn visit_source_strings<'a>(value: &'a Value, visit: &mut dyn FnMut(Cow<'a, str>)) {
+    match value {
+        Value::String(text) => visit(Cow::Borrowed(text)),
+        Value::Array(items) => {
+            for item in items {
+                visit_source_strings(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            for (name, member) in members {
+                visit_source_member(name, member, visit);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn visit_source_member<'a>(name: &str, member: &'a Value, visit: &mut dyn FnMut(Cow<'a, str>)) {
+    match member {
+        Value::String(markup) if RENDERED_CONTENT_KEYS.contains(&name) => {
+            for (is_text, piece) in markup_pieces(markup) {
+                if is_text {
+                    visit(html_entity_decode(piece));
+                }
+            }
+        }
+        _ if is_source_plumbing(name) => {}
+        _ => visit_source_strings(member, visit),
+    }
+}
+
+/// Rewriting twin of [`visit_candidate_sources`]: every value it hands over is a
+/// string. HTML is not put together again: all of it goes if `matches` a text that
+/// it shows.
+pub fn visit_candidate_sources_mut(
+    candidate: &mut Value,
+    matches: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&mut Value),
+) {
+    for holder in CANDIDATE_SOURCE_MEMBERS {
+        if let Some(sources) = candidate.get_mut(holder).filter(|value| value.is_object()) {
+            visit_source_strings_mut(sources, matches, visit);
         }
     }
+}
+
+fn visit_source_strings_mut(
+    value: &mut Value,
+    matches: &dyn Fn(&str) -> bool,
+    visit: &mut dyn FnMut(&mut Value),
+) {
+    match value {
+        Value::String(_) => visit(value),
+        Value::Array(items) => {
+            for item in items {
+                visit_source_strings_mut(item, matches, visit);
+            }
+        }
+        Value::Object(members) => {
+            for (name, member) in members.iter_mut() {
+                match member {
+                    Value::String(markup) if RENDERED_CONTENT_KEYS.contains(&name.as_str()) => {
+                        if shows_match(markup, matches) {
+                            markup.clear();
+                        }
+                    }
+                    _ if is_source_plumbing(name) => {}
+                    _ => visit_source_strings_mut(member, matches, visit),
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// The text of a `groundingSupports[]` entry, if it is the text at the position
+/// that the entry names in the answer. In a stream the position counts from the
+/// start of the answer, which an event does not hold, so there it is `None`.
+fn repeated_answer<'a>(candidate: &Value, support: &'a Value) -> Option<&'a str> {
+    let segment = support.get("segment")?;
+    // Protobuf leaves out a zero.
+    let position = |keys: [&str; 2]| match keys.iter().find_map(|key| segment.get(*key)) {
+        None => Some(0),
+        Some(position) => position
+            .as_u64()
+            .and_then(|position| usize::try_from(position).ok()),
+    };
+    let text = segment.get("text")?.as_str()?;
+    let part = position(["partIndex", "part_index"])?;
+    let start = position(["startIndex", "start_index"])?;
+    let end = position(["endIndex", "end_index"])?;
+    let answer = one_or_many(candidate.get("content")?.get("parts"))
+        .get(part)?
+        .get("text")?
+        .as_str()?;
+    (answer.as_bytes().get(start..end)? == text.as_bytes()).then_some(text)
+}
+
+/// Split HTML into what a page shows (`true`) and everything else: tags, whose
+/// attributes are links and drawings, comments, the content of a `style` element,
+/// and white space. A `<` that opens no tag is text like the characters around it.
+/// An unfinished tag, comment, or style is read as text too, so that nothing can
+/// hide behind it. Every byte is read a fixed number of times.
+fn markup_pieces(markup: &str) -> impl Iterator<Item = (bool, &str)> {
+    let mut rest = markup;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let (is_markup, len) = if !opens_tag(rest) {
+            let mut opens = rest.match_indices('<').map(|(index, _)| index);
+            let next = opens.find(|&index| opens_tag(&rest[index..]));
+            (false, next.unwrap_or(rest.len()))
+        } else if let Some(len) = hidden_markup_len(rest) {
+            (true, len)
+        } else {
+            (false, rest.len())
+        };
+        let (piece, after) = rest.split_at(len);
+        rest = after;
+        Some((!is_markup && !piece.trim().is_empty(), piece))
+    })
+}
+
+/// Whether `markup` starts with a tag or a comment, not with a `<` that a page
+/// shows.
+fn opens_tag(markup: &str) -> bool {
+    markup.strip_prefix('<').is_some_and(|rest| {
+        rest.starts_with(|next: char| next.is_ascii_alphabetic() || matches!(next, '/' | '!' | '?'))
+    })
+}
+
+/// The length of the tag or comment that `markup` starts with, and of the content
+/// of a `style` element. `None` if it has no end.
+fn hidden_markup_len(markup: &str) -> Option<usize> {
+    if markup.starts_with("<!--") {
+        // `<!-->` and `<!--->` are whole comments, and `--!>` ends one too.
+        let mut ends = markup.match_indices('>').map(|(index, _)| index);
+        let end = ends.find(|&index| {
+            let before = &markup["<!".len()..index];
+            before.ends_with("--") || (before.len() > "--!-".len() && before.ends_with("--!"))
+        })?;
+        return Some(end + 1);
+    }
+    let tag = tag_len(markup)?;
+    // In a drawing, `<style/>` has no content.
+    if !is_tag_name(&markup[1..tag], "style") || markup[..tag].ends_with("/>") {
+        return Some(tag);
+    }
+    let content = &markup[tag..];
+    let mut ends = content.match_indices("</").map(|(index, _)| index);
+    let end = ends.find(|index| is_tag_name(&content[index + 2..], "style"))?;
+    Some(tag + end)
+}
+
+/// Where [`tag_len`] is in a tag.
+enum TagPart {
+    TagName,
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeValue,
+    Unquoted,
+    Quoted(u8),
+}
+
+/// The length of the tag that `markup` starts with, as a browser reads it: only a
+/// `>` in a quoted attribute value does not end the tag.
+fn tag_len(markup: &str) -> Option<usize> {
+    let name = markup
+        .strip_prefix("</")
+        .or_else(|| markup.strip_prefix('<'))?;
+    if !name.starts_with(|next: char| next.is_ascii_alphabetic()) {
+        // `<!doctype>` and `<?xml?>` have no attributes.
+        return Some(markup.find('>')? + 1);
+    }
+    let mut part = TagPart::TagName;
+    for (index, &byte) in name.as_bytes().iter().enumerate() {
+        let is_space = byte.is_ascii_whitespace();
+        part = match part {
+            TagPart::Quoted(quote) if byte == quote => TagPart::BeforeName,
+            TagPart::Quoted(quote) => TagPart::Quoted(quote),
+            _ if byte == b'>' => return Some(markup.len() - name.len() + index + 1),
+            TagPart::BeforeValue if is_space => TagPart::BeforeValue,
+            TagPart::BeforeValue if matches!(byte, b'"' | b'\'') => TagPart::Quoted(byte),
+            TagPart::BeforeValue => TagPart::Unquoted,
+            TagPart::Unquoted if !is_space => TagPart::Unquoted,
+            TagPart::Name | TagPart::AfterName if byte == b'=' => TagPart::BeforeValue,
+            TagPart::Name | TagPart::AfterName if is_space => TagPart::AfterName,
+            TagPart::TagName if !is_space && byte != b'/' => TagPart::TagName,
+            _ if is_space || byte == b'/' => TagPart::BeforeName,
+            _ => TagPart::Name,
+        };
+    }
+    None
+}
+
+/// Whether the name that `tag` starts with is `name`.
+fn is_tag_name(tag: &str, name: &str) -> bool {
+    let end = |next: char| next.is_ascii_whitespace() || matches!(next, '/' | '>');
+    tag.split(end)
+        .next()
+        .is_some_and(|start| start.eq_ignore_ascii_case(name))
+}
+
+/// Whether `matches` a text that `markup` shows.
+fn shows_match(markup: &str, matches: &dyn Fn(&str) -> bool) -> bool {
+    markup_pieces(markup).any(|(is_text, piece)| is_text && matches(&html_entity_decode(piece)))
 }
 
 /// Whether a JSON document is a Responses API response, rather than an error

@@ -1360,6 +1360,38 @@ async fn test_adjacent_text_parts_detect_many_part_and_unicode_custom_matches() 
     );
 }
 
+/// A replayed Bedrock Converse answer is split where it cites a source. The model
+/// reads the parts as one text.
+#[tokio::test]
+async fn test_a_match_across_the_cited_parts_of_an_answer_is_detected() {
+    let cited = |parts: serde_json::Value| json!({"citationsContent": {"content": parts}});
+    for content in [
+        json!([{"text": "alice@"}, cited(json!([{"text": "example.com"}]))]),
+        json!([{"text": "alice@"}, {"text": null, "refusal": "no", "citationsContent": {
+            "content": [{"text": "example.com"}]
+        }}]),
+        json!([cited(json!([{"text": "alice@"}])), {"text": "example.com"}]),
+        json!([cited(json!([{"text": "alice@"}, {"text": "example.com"}]))]),
+        json!([
+            cited(json!([{"text": "alice@"}])),
+            cited(json!([{"text": "example.com"}]))
+        ]),
+    ] {
+        let request = json!({"messages": [{"role": "assistant", "content": content}]});
+        for action in ["reject", "redact"] {
+            let plugin =
+                AiPromptShield::new(&json!({"action": action, "patterns": ["email"]})).unwrap();
+            let mut ctx = make_post_ctx(&request);
+            assert_reject(
+                plugin
+                    .before_proxy(&mut ctx, &mut make_post_headers())
+                    .await,
+                Some(400),
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_cross_part_match_warns_and_redact_fails_closed() {
     let request = json!({
