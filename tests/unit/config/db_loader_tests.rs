@@ -4243,6 +4243,64 @@ async fn bulk_proxy_insert_finds_the_route_conflicts_the_point_check_finds() {
     assert!(format!("{error:#}").contains(conflict), "{error:#}");
 }
 
+/// Proxies that share a path must not read its stored proxies once each, and a
+/// refused first proxy must fail as the point check does: a catch-all conflicts
+/// before the stored hosts are decoded.
+#[tokio::test]
+async fn bulk_proxy_insert_reads_each_route_bucket_once() {
+    use ferrum_edge::config::db_loader::route_bucket_reads_for_test;
+
+    let (store, _tmp) = sqlite_uniqueness_store().await;
+    let mode = ferrum_edge::config::db_backend::BatchConfigWriteMode::Admission;
+    // Two shared paths, interleaved, and one path used once.
+    let mut batch: Vec<_> = (0..20)
+        .map(|index| {
+            let path = if index % 2 == 0 { "/" } else { "/api" };
+            let host = format!("h{index}.example.com");
+            http_route_proxy(&format!("p{index}"), "reads", Some(path), &[&host])
+        })
+        .collect();
+    batch.push(http_route_proxy("single", "reads", Some("/single"), &[]));
+
+    let before = route_bucket_reads_for_test();
+    store
+        .batch_create_proxies_without_plugins(&batch, &mode)
+        .await
+        .expect("distinct routes");
+    assert_eq!(route_bucket_reads_for_test() - before, 3);
+
+    // The last proxy on a path is still checked against the ones before it.
+    let error = store
+        .batch_create_proxies_without_plugins(
+            &[
+                http_route_proxy("x", "reads", Some("/late"), &["x.example.com"]),
+                http_route_proxy("y", "reads", Some("/late"), &["y.example.com"]),
+                http_route_proxy("z", "reads", Some("/late"), &["*.example.com"]),
+            ],
+            &mode,
+        )
+        .await
+        .expect_err("conflict with the last proxy of the bucket");
+    let conflict = ferrum_edge::config::db_backend::PROXY_ROUTE_CONFLICT_ERROR;
+    assert!(format!("{error:#}").contains(conflict), "{error:#}");
+
+    sqlx::query("UPDATE proxies SET hosts = 'not json' WHERE namespace = 'reads' AND id = 'p0'")
+        .execute(&store.pool())
+        .await
+        .expect("damage one stored row");
+    let error = store
+        .batch_create_proxies_without_plugins(
+            &[
+                http_route_proxy("all", "reads", Some("/"), &[]),
+                http_route_proxy("more", "reads", Some("/"), &["more.example.com"]),
+            ],
+            &mode,
+        )
+        .await
+        .expect_err("a catch-all conflicts with any stored proxy");
+    assert!(format!("{error:#}").contains(conflict), "{error:#}");
+}
+
 #[tokio::test]
 async fn check_listen_path_unique_rejects_catch_all_and_isolates_namespaces() {
     let (store, _tmp) = sqlite_uniqueness_store().await;
