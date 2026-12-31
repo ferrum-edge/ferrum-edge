@@ -82,7 +82,9 @@ list `extraction.response_json_paths` of `ai_semantic_firewall` has one path mor
   of 1.5.0.
 - **Rolling back to 1.6.0:** The database needs no change. Roll back every CP and DP
   together. 1.6.0 refuses the path `$.candidates[*].groundingMetadata`: if you added it
-  to a list of `extraction.response_json_paths`, remove it before you roll back.
+  to a list of `extraction.response_json_paths`, remove it before you roll back. Keep at
+  least one path that 1.6.0 knows in the list, or remove the setting to use the defaults:
+  1.6.0 refuses an empty list while response rules are active.
 
 ### At a glance: 1.7.0
 
