@@ -187,6 +187,55 @@ fn test_proxy_stream_proxy_protocol_rejected_on_http_proxy() {
     );
 }
 
+/// Outbound PROXY protocol is written ahead of a TCP byte stream only. Accepting
+/// it on another scheme would let an operator believe the backend receives the
+/// client address when it does not.
+#[test]
+fn test_proxy_backend_proxy_protocol_is_accepted_only_on_tcp_stream_proxies() {
+    use ferrum_edge::config::types::BackendProxyProtocol;
+
+    for (scheme, accepted) in [
+        (BackendScheme::Http, false),
+        (BackendScheme::Https, false),
+        (BackendScheme::Tcp, true),
+        (BackendScheme::Tcps, true),
+        (BackendScheme::Udp, false),
+        (BackendScheme::Dtls, false),
+    ] {
+        let mut proxy = make_proxy("test", "/api");
+        proxy.backend_scheme = Some(scheme);
+        if !matches!(scheme, BackendScheme::Http | BackendScheme::Https) {
+            proxy.listen_path = None;
+            proxy.listen_port = Some(5353);
+        }
+        assert!(
+            proxy.validate_fields().is_ok(),
+            "{scheme:?} baseline: {:?}",
+            proxy.validate_fields()
+        );
+
+        proxy.backend_proxy_protocol = Some(BackendProxyProtocol::V2);
+        proxy.dispatch_kind = DispatchKind::from(scheme);
+        // Admin writes check one proxy; config loads check the whole set.
+        let config = GatewayConfig {
+            proxies: vec![proxy.clone()],
+            ..Default::default()
+        };
+        for (path, result) in [
+            ("validate_fields", proxy.validate_fields()),
+            ("validate_stream_proxies", config.validate_stream_proxies()),
+        ] {
+            assert_eq!(result.is_ok(), accepted, "{scheme:?} {path}: {result:?}");
+            if let Err(errs) = result {
+                assert!(
+                    errs.iter().any(|e| e.contains("backend_proxy_protocol")),
+                    "{scheme:?} {path}: {errs:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn test_proxy_stream_proxy_protocol_accepted_on_udp_and_dtls_proxies() {
     // Issue #3289: `stream_proxy_protocol` selects the per-datagram PROXY v2

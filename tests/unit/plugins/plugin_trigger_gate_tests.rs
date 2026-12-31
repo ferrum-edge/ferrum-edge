@@ -330,6 +330,102 @@ async fn source_cidr_predicates_read_the_gateway_resolved_client_ip() {
     assert!(!run_request(&plugins, &mut external).await.is_empty());
 }
 
+/// Each routing, transport and identity fact is read from its own field of the
+/// live request. A fact wired to the wrong field, or to none, would run or skip
+/// a security plugin for the wrong traffic without any visible error.
+#[tokio::test]
+async fn routing_and_identity_predicates_read_the_live_request() {
+    use ferrum_edge::identity::SpiffeId;
+
+    type Prepare = fn(&mut RequestContext);
+    let cases: Vec<(&str, serde_json::Value, Prepare, Prepare)> = vec![
+        (
+            "host without port",
+            json!({"host": {"exact": ["api.example.com"]}}),
+            |ctx| ctx.request_authority = Some("api.example.com:8443".to_string()),
+            |ctx| ctx.request_authority = Some("evil.example.com:8443".to_string()),
+        ),
+        (
+            "ipv6 host without port",
+            json!({"host": {"exact": ["[2001:db8::1]"]}}),
+            |ctx| ctx.request_authority = Some("[2001:db8::1]:8443".to_string()),
+            |ctx| ctx.request_authority = Some("[2001:db8::2]:8443".to_string()),
+        ),
+        (
+            "sni",
+            json!({"sni": {"exact": ["api.example.com"]}}),
+            |ctx| ctx.frontend_sni_hostname = Some("api.example.com".to_string()),
+            // The Host header is the client's to choose and is not the SNI.
+            |ctx| {
+                ctx.frontend_sni_hostname = Some("evil.example.com".to_string());
+                ctx.request_authority = Some("api.example.com".to_string());
+            },
+        ),
+        (
+            "namespace",
+            json!({"namespace": [NS]}),
+            |ctx| ctx.matched_proxy = Some(Arc::new(make_proxy("api", "/api", vec![]))),
+            |ctx| {
+                let mut proxy = make_proxy("api", "/api", vec![]);
+                proxy.namespace = "other".to_string();
+                ctx.matched_proxy = Some(Arc::new(proxy));
+            },
+        ),
+        (
+            "proxy_id",
+            json!({"proxy_id": ["api"]}),
+            |ctx| ctx.matched_proxy = Some(Arc::new(make_proxy("api", "/api", vec![]))),
+            |ctx| ctx.matched_proxy = Some(Arc::new(make_proxy("web", "/web", vec![]))),
+        ),
+        (
+            "listen_port",
+            json!({"listen_port": [8443]}),
+            |ctx| ctx.frontend_listen_port = Some(8443),
+            |ctx| ctx.frontend_listen_port = Some(8000),
+        ),
+        (
+            "auth_method",
+            json!({"auth_method": ["mtls_auth"]}),
+            |ctx| ctx.auth_method = Some("mtls_auth"),
+            |ctx| ctx.auth_method = Some("key_auth"),
+        ),
+        (
+            "spiffe_id",
+            json!({"spiffe_id": {"value": {"prefix": ["spiffe://prod/"]}}}),
+            |ctx| {
+                ctx.peer_spiffe_id = Some(SpiffeId::new("spiffe://prod/ns/a/sa/b").unwrap());
+            },
+            |ctx| {
+                ctx.peer_spiffe_id = Some(SpiffeId::new("spiffe://dev/ns/a/sa/b").unwrap());
+            },
+        ),
+    ];
+
+    for (label, predicate, matching, other) in cases {
+        let plugins = published(
+            &config(
+                vec![make_proxy("api", "/api", vec!["stamp"])],
+                vec![with_trigger(
+                    header_stamper("stamp", PluginScope::Proxy, Some("api"), "x-stamp"),
+                    json!({"when": {"match": predicate}}),
+                )],
+            ),
+            "api",
+        );
+        let absent: Prepare = |_| {};
+        for (kind, prepare, runs) in [
+            ("matching", matching, true),
+            ("other", other, false),
+            ("absent", absent, false),
+        ] {
+            let mut ctx = request("GET", "/api");
+            prepare(&mut ctx);
+            let ran = !run_request(&plugins, &mut ctx).await.is_empty();
+            assert_eq!(ran, runs, "{label}: {kind} value");
+        }
+    }
+}
+
 #[tokio::test]
 async fn an_unrepresentable_query_pair_can_never_match_a_replacement_character() {
     // A lossy percent-decoder turns `%FF` into U+FFFD, so this trigger would
@@ -1233,6 +1329,84 @@ async fn stream_triggers_gate_on_network_facts() {
         ),
         "a running throttle must refuse the over-budget connection"
     );
+}
+
+/// The stream counterparts of the routing facts: SNI, namespace, proxy id and
+/// listener port each come from the accepted connection.
+#[tokio::test]
+async fn stream_triggers_read_routing_facts_of_the_connection() {
+    type Prepare = fn(&mut StreamConnectionContext);
+    let cases: Vec<(&str, serde_json::Value, Prepare)> = vec![
+        ("sni", json!({"sni": {"exact": ["db.internal"]}}), |ctx| {
+            ctx.sni_hostname = Some("web.internal".to_string());
+        }),
+        ("namespace", json!({"namespace": [NS]}), |ctx| {
+            ctx.proxy_namespace = "other".to_string();
+        }),
+        ("proxy_id", json!({"proxy_id": ["tcp"]}), |ctx| {
+            ctx.proxy_id = "tcp-2".to_string();
+        }),
+        ("listen_port", json!({"listen_port": [19_311]}), |ctx| {
+            ctx.listen_port = 19_312;
+        }),
+    ];
+
+    for (label, predicate, make_other) in cases {
+        let plugins = published(
+            &config(
+                vec![stream_proxy(
+                    "tcp",
+                    BackendScheme::Tcp,
+                    19_311,
+                    vec!["throttle"],
+                )],
+                vec![with_trigger(
+                    make_plugin_config_with_json(
+                        "throttle",
+                        "tcp_connection_throttle",
+                        json!({"max_connections_per_key": 1}),
+                        PluginScope::Proxy,
+                        Some("tcp"),
+                    ),
+                    json!({"when": {"match": predicate}}),
+                )],
+            ),
+            "tcp",
+        );
+        let plugin = plugins.first().expect("one published instance");
+        let connection = || {
+            let mut ctx = stream_ctx("10.9.9.9");
+            ctx.sni_hostname = Some("db.internal".to_string());
+            ctx
+        };
+        let skipped = |ctx: &StreamConnectionContext| {
+            ctx.metadata
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key("plugin_trigger.throttle.skipped"))
+        };
+
+        let mut other = connection();
+        make_other(&mut other);
+        assert!(matches!(
+            plugin.on_stream_connect(&mut other).await,
+            PluginResult::Continue
+        ));
+        assert!(skipped(&other), "{label}: another value must skip");
+
+        let mut matching = connection();
+        assert!(matches!(
+            plugin.on_stream_connect(&mut matching).await,
+            PluginResult::Continue
+        ));
+        assert!(!skipped(&matching), "{label}: the named value must run");
+        assert!(
+            !matches!(
+                plugin.on_stream_connect(&mut connection()).await,
+                PluginResult::Continue
+            ),
+            "{label}: the running throttle must enforce its budget"
+        );
+    }
 }
 
 #[tokio::test]

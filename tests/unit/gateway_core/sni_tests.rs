@@ -974,6 +974,101 @@ fn test_extract_sni_dtls_wrong_handshake_type() {
     );
 }
 
+/// Rebuild `full` so it carries only the first `body_len` ClientHello body
+/// bytes, with record and fragment lengths that agree. `total_len` is the
+/// handshake message length it claims.
+fn cut_dtls_client_hello(full: &[u8], body_len: usize, total_len: usize) -> Vec<u8> {
+    let mut record = full[..25 + body_len].to_vec();
+    record[11..13].copy_from_slice(&((12 + body_len) as u16).to_be_bytes());
+    record[14..17].copy_from_slice(&(total_len as u32).to_be_bytes()[1..]);
+    record[22..25].copy_from_slice(&(body_len as u32).to_be_bytes()[1..]);
+    record
+}
+
+/// `NoSni` sends a client to the catch-all proxy, so only a hello that really
+/// has no `server_name` may produce it. Cut a hello that does have one at every
+/// byte and check that no cut reaches the catch-all.
+#[test]
+fn test_extract_sni_dtls_cut_hello_never_reaches_the_catch_all() {
+    // supported_groups before the name, so cuts also land inside and between
+    // extensions ahead of it.
+    let mut extensions = dtls_extension(0x000a, &[0x00, 0x02, 0x00, 0x1d]);
+    extensions.extend_from_slice(&dtls_server_name_extension(&[(
+        0x00,
+        b"tenant.example.com",
+    )]));
+    let full = build_dtls_client_hello_from_parts(&[0x00, 0x2f], &[0x00], &extensions);
+    let body_len = full.len() - 25;
+    let extensions_at = body_len - extensions.len() - 2;
+    assert_eq!(
+        extract_sni_from_dtls_client_hello(&full),
+        DtlsSniResult::Hostname("tenant.example.com".to_string())
+    );
+
+    for cut in 0..body_len {
+        // Presented as a whole message. With the extension block gone entirely
+        // the remaining bytes are a valid hello that has no name.
+        let expected = if cut == extensions_at {
+            DtlsSniResult::NoSni
+        } else {
+            DtlsSniResult::Malformed
+        };
+        assert_eq!(
+            extract_sni_from_dtls_client_hello(&cut_dtls_client_hello(&full, cut, cut)),
+            expected,
+            "whole message cut to {cut} of {body_len} body bytes"
+        );
+
+        // Presented as the first fragment of the full message. The name may be
+        // in the next datagram at every cut, including `extensions_at`.
+        assert_eq!(
+            extract_sni_from_dtls_client_hello(&cut_dtls_client_hello(&full, cut, body_len)),
+            DtlsSniResult::InvalidFragment,
+            "first fragment with {cut} of {body_len} body bytes"
+        );
+    }
+}
+
+/// Session id, cookie and extension lengths come from the client. One that
+/// points outside the message must be refused, not clamped to what is there.
+#[test]
+fn test_extract_sni_dtls_rejects_length_fields_that_disagree_with_the_message() {
+    let sni = dtls_server_name_extension(&[(0x00, b"tenant.example.com")]);
+    let full = build_dtls_client_hello_from_parts(&[0x00, 0x2f], &[0x00], &sni);
+    let extensions_len_at = full.len() - sni.len() - 2;
+    let sni_len = sni.len() as u16;
+
+    for (label, offset, bytes) in [
+        ("session id past the end", 25 + 34, vec![0xff]),
+        ("cookie past the end", 25 + 35, vec![0xff]),
+        (
+            "extension block longer than the message",
+            extensions_len_at,
+            (sni_len + 1).to_be_bytes().to_vec(),
+        ),
+        (
+            "bytes left over after the extension block",
+            extensions_len_at,
+            (sni_len - 1).to_be_bytes().to_vec(),
+        ),
+        (
+            "empty extension block with bytes after it",
+            extensions_len_at,
+            vec![0, 0],
+        ),
+        ("fragment longer than the message", 22, vec![0, 0xff, 0xff]),
+        ("record longer than the datagram", 11, vec![0xff, 0xff]),
+    ] {
+        let mut data = full.clone();
+        data[offset..offset + bytes.len()].copy_from_slice(&bytes);
+        assert_eq!(
+            extract_sni_from_dtls_client_hello(&data),
+            DtlsSniResult::Malformed,
+            "{label}"
+        );
+    }
+}
+
 // ── resolve_proxy_by_sni ─────────────────────────────────────────────────────
 
 #[test]

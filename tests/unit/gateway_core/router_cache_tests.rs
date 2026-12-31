@@ -3561,3 +3561,117 @@ fn dense_prefix_lengths_keep_the_longest_segment_match() {
     let rootless = cache.find_proxy_on_frontend(None, &tail, Some(9001), false);
     assert!(rootless.is_none());
 }
+
+/// Every configured pattern is admitted on its own, but all patterns of one
+/// host are also compiled into a combined set with its own size limit. When
+/// that set does not fit, lookups scan the routes one by one, and must resolve
+/// exactly as the set does: earlier patterns win, and listener scope only ranks
+/// siblings that share a pattern.
+#[test]
+fn regex_routes_keep_precedence_when_the_combined_set_is_too_large() {
+    use ferrum_edge::config::config_pattern;
+
+    let on_host = |mut proxy: Proxy, port: Option<u16>| {
+        proxy.hosts = vec!["app.example.com".into()];
+        proxy.listen_port = port;
+        proxy
+    };
+    let admin = r"^/items/(?P<id>[^/]+)/admin$";
+    let bulk: Vec<String> = (0..16)
+        .map(|i| format!("^/bulk{i}/[a-z]{{1,12000}}$"))
+        .collect();
+    assert!(
+        bulk.iter().all(|p| config_pattern::compile(p).is_ok()),
+        "each pattern must be admissible on its own"
+    );
+    assert!(
+        config_pattern::compile_set(&bulk).is_err(),
+        "the combined set must exceed its size limit for this test to mean anything"
+    );
+
+    // A second plaintext listener disables the single-listener remap.
+    let mut other_listener = test_proxy("other-listener", "/other");
+    other_listener.hosts = vec!["other.example.com".into()];
+    other_listener.listen_port = Some(9003);
+
+    let mut proxies = vec![
+        on_host(test_regex_proxy("admin-fallback", admin), None),
+        on_host(test_regex_proxy("admin-scoped", admin), Some(9001)),
+    ];
+    proxies.extend(
+        bulk.iter()
+            .enumerate()
+            .map(|(i, pattern)| on_host(test_regex_proxy(&format!("bulk{i}"), pattern), None)),
+    );
+    // Later, broader, and scoped to the exact listener.
+    proxies.push(on_host(
+        test_regex_proxy("broad-scoped", "^/items/.*$"),
+        Some(9001),
+    ));
+    proxies.push(other_listener);
+
+    let cache = RouterCache::new(&test_config(proxies), 100);
+    let lookup = |path: &str, port: u16| {
+        cache
+            .find_proxy_on_frontend(Some("app.example.com"), path, Some(port), false)
+            .map(|matched| (matched.proxy.id.clone(), matched.path_params))
+    };
+    let id_param = vec![("id".to_string(), "42".to_string())];
+
+    assert_eq!(
+        lookup("/items/42/admin", 9001),
+        Some(("admin-scoped".to_string(), id_param.clone())),
+        "the listener-scoped sibling beats its port-agnostic twin"
+    );
+    assert_eq!(
+        lookup("/items/42/admin", 9002),
+        Some(("admin-fallback".to_string(), id_param)),
+        "elsewhere the port-agnostic route serves"
+    );
+    assert_eq!(
+        lookup("/bulk15/abc", 9001),
+        Some(("bulk15".to_string(), vec![])),
+        "a route late in the list must stay reachable"
+    );
+    assert_eq!(
+        lookup("/items/42", 9001),
+        Some(("broad-scoped".to_string(), vec![]))
+    );
+    assert_eq!(lookup("/items/42", 9002), None);
+}
+
+/// A listener-scoped pattern must not shadow an earlier, different pattern even
+/// though it outranks it on listener scope.
+#[test]
+fn scoped_broad_regex_does_not_shadow_an_earlier_pattern_in_the_linear_scan() {
+    use ferrum_edge::config::config_pattern;
+
+    let bulk: Vec<String> = (0..16)
+        .map(|i| format!("^/bulk{i}/[a-z]{{1,12000}}$"))
+        .collect();
+    assert!(config_pattern::compile_set(&bulk).is_err());
+
+    let mut proxies = vec![test_regex_proxy("admin", "^/items/[^/]+/admin$")];
+    proxies.extend(
+        bulk.iter()
+            .enumerate()
+            .map(|(i, pattern)| test_regex_proxy(&format!("bulk{i}"), pattern)),
+    );
+    let mut broad = test_regex_proxy("broad-scoped", "^/items/.*$");
+    broad.listen_port = Some(9001);
+    proxies.push(broad);
+    let mut other_listener = test_proxy("other-listener", "/other");
+    other_listener.listen_port = Some(9003);
+    proxies.push(other_listener);
+
+    let cache = RouterCache::new(&test_config(proxies), 100);
+    let matched = cache
+        .find_proxy_on_frontend(
+            Some("app.example.com"),
+            "/items/42/admin",
+            Some(9001),
+            false,
+        )
+        .expect("route");
+    assert_eq!(matched.proxy.id, "admin");
+}
