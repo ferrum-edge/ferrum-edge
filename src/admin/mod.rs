@@ -3102,6 +3102,9 @@ async fn render_charges_off_worker(
 /// serializes it all under a mutex that concurrent scrapes wait on. Inline, both the
 /// walk and that wait would occupy async workers shared with the data plane,
 /// for the same reason as [`render_charges_off_worker`].
+///
+/// A render keeps running when its scraper disconnects, so the number at once is
+/// capped. A scrape that still waits for its turn ends with its connection.
 pub(crate) async fn render_metrics_off_worker(
     registry: Arc<plugins::prometheus_metrics::MetricsRegistry>,
     proxy_state: Option<ProxyState>,
@@ -3109,7 +3112,11 @@ pub(crate) async fn render_metrics_off_worker(
         crate::modes::mesh::config_consumer::stream_lifecycle::MeshConfigStreamStatus,
     >,
 ) -> Result<String, tokio::task::JoinError> {
+    static RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    // Never closed, so this always holds a permit.
+    let slot = RENDER_SLOTS.acquire().await.ok();
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         render_metrics_document(&registry, proxy_state.as_ref(), mesh_stream_status)
     })
     .await

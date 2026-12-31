@@ -2989,7 +2989,7 @@ See [admin_metrics.md](admin_metrics.md) for the full `/admin/metrics` field ref
 
 ### Prometheus `/metrics` (gated)
 
-The exact `/metrics` endpoint returns Prometheus text exposition for scrapers. **It is gated by default** — a scraper must present a valid admin JWT that is not namespace-bounded, a matching `FERRUM_METRICS_BEARER_TOKEN`, or originate from a `FERRUM_METRICS_ALLOWED_CIDRS` source IP. Without one of these, `/metrics` returns `401` with a `WWW-Authenticate: Bearer` header. Unauthenticated scraping is an explicit operator opt-in. A namespace-bounded admin JWT (an `ns` claim, or a viewer-key namespace ceiling) is refused with `403` from every source IP: the CIDR allowance covers only scrapes that present no such token.
+The exact `/metrics` endpoint returns Prometheus text exposition for scrapers. **It is gated by default** — a scraper must present a valid admin JWT that is not namespace-bounded, a matching `FERRUM_METRICS_BEARER_TOKEN`, or originate from a `FERRUM_METRICS_ALLOWED_CIDRS` source IP. Without one of these, `/metrics` returns `401` with a `WWW-Authenticate: Bearer` header. Unauthenticated scraping is an explicit operator opt-in. A namespace-bounded admin JWT (an `ns` claim, or a viewer-key namespace ceiling) is refused with `403` from every source IP: the CIDR allowance covers only scrapes that present no such token. At most four scrapes are rendered at once and further ones wait. If a render is cancelled, the answer is `500` with `{"error":"metrics render failed"}`.
 
 Safe Prometheus scrape configurations:
 
