@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Mesh updates from a control plane that serves several namespaces.** An update that sent only the changes carried the
+  change number of the changed namespace, not the revision of the whole configuration, which is higher. The mesh data
+  plane then saw new content at a revision it already had, refused it and ended the stream. Affected: mesh data planes
+  that get their configuration over MeshSubscribe from a control plane that reads several namespaces from a database.
+- **A control plane no longer sends the same changes at every poll.** When one namespace had invalid changes and the full
+  reload that follows was refused or failed, the control plane did not remember which changes of the other namespaces it
+  had already sent. It sent them again at every poll, and the mesh revision grew each time.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:
