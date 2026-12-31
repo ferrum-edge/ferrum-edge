@@ -24,10 +24,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Bedrock Converse block they now read `citationsContent`: the cited parts of the answer, and the `title`, `source` and
   `sourceContent[].text` of each citation. In a Gemini candidate, buffered and streamed, they read the titles, passages
   and searches in `groundingMetadata` and `citationMetadata`. `max_completion_length` of the guard counts the cited parts
-  of a Bedrock answer, but no source. The firewall reads the Gemini sources through a new default path,
-  `$.candidates[*].groundingMetadata`. An instance that lists `extraction.response_json_paths` itself does not read them
-  until you add it. The firewall sends this text to its embedding provider, and in a buffered answer each different text
-  counts towards the limit of 1024 texts. See
+  of a Bedrock answer, but no source, so an answer that was within the limit can now be refused with 502. The firewall
+  reads the Gemini sources through a new default path, `$.candidates[*].groundingMetadata`. An instance that lists
+  `extraction.response_json_paths` itself does not read them until you add it. The firewall sends this text to its
+  embedding provider, and in a buffered answer each different text counts towards the limit of 1024 texts. See
   [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-the-sources-of-bedrock-and-gemini-answers).
 - **`ai_prompt_shield`, `ai_semantic_firewall` and `ai_request_guard` read more of an earlier answer in a request
   (Breaking).** They now read `citationsContent` of a Bedrock Converse block, and the `toolCall.args` and

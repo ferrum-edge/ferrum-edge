@@ -85,13 +85,20 @@ refuse it.
 
 A match there has the same effect as one in other text, but `ai_response_guard` does not rewrite the
 HTML of the search suggestions: with `action: redact`, a match in it empties `renderedContent`. The
-`max_completion_length` of this plugin now counts the cited parts of a Bedrock answer. It counts no
-source.
+exception is a buffered answer that is one JSON object with `scan_fields: all`: there the plugin reads
+`renderedContent` as HTML, as before. It replaces a match in place, and it does not find the phrase
+`A & B` in `A &amp; B`.
+
+The `max_completion_length` of this plugin now counts the cited parts of a Bedrock answer. It counts
+no source.
 
 **You are affected if** your routes use citations of Bedrock, or Gemini with Google Search, Google
 Maps, file search or a Vertex data store, and a rule matches a text of these sources. For example, a
-page that Google Search finds can have a telephone number in its title. Without a match, a Bedrock
-answer can now be longer than `max_completion_length`, and the embedding provider of the firewall gets
+page that Google Search finds can have a telephone number in its title.
+
+You are also affected without a match. If the cited parts take a Bedrock answer over
+`max_completion_length`, `ai_response_guard` now refuses it with 502 under `action: reject` and
+`action: redact`, where it let the answer through before. The embedding provider of the firewall gets
 more text for each answer. `ferrum-edge validate` cannot see this.
 
 `ai_semantic_firewall` sends this text to its embedding provider, also in `mode: dry_run`. Check that
@@ -105,6 +112,8 @@ the provider may receive it. In a buffered answer, each different text counts to
   instance without a list, list the other default paths.
 - The citations of Bedrock belong to `$.output.message.content[*].text`, which also selects the
   answer. Do not remove that path to leave them out.
+- If you set `max_completion_length` and use citations of Bedrock, check that the limit fits an
+  answer with its cited parts.
 - To see first what your rules match, use `action: warn` in `ai_response_guard` and `mode: dry_run`
   in `ai_semantic_firewall`, in a test environment.
 
