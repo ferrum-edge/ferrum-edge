@@ -2066,6 +2066,74 @@ async fn mtls_binding_required_but_no_client_cert_rejects_401() {
     assert_reject(result, Some(401));
 }
 
+/// With `require_mtls_binding`, a valid bearer token that names no certificate
+/// is still only a bearer token: presenting some client certificate alongside
+/// it must not satisfy the binding.
+#[tokio::test]
+async fn mtls_binding_required_rejects_unbound_and_mismatched_tokens() {
+    use ferrum_edge::plugins::utils::cert_hash::sha256_base64url_no_pad;
+
+    let private_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_private.pem");
+    let public_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_public.pem");
+    let plugin = JwksAuth::new(
+        &json!({
+            "providers": [{
+                "jwks": build_rsa_jwks_from_pem(public_key_pem),
+                "require_mtls_binding": true
+            }]
+        }),
+        default_client(),
+    )
+    .unwrap();
+    let consumer_index = ConsumerIndex::new(&[create_consumer("idp-user")]);
+    let cert_der = b"presented client cert der".to_vec();
+    let thumbprint = sha256_base64url_no_pad(&cert_der);
+
+    for (label, claims, accepted) in [
+        (
+            "bound to this certificate",
+            json!({"sub": "idp-user", "cnf": {"x5t#S256": thumbprint}}),
+            true,
+        ),
+        ("no cnf claim", json!({"sub": "idp-user"}), false),
+        (
+            "cnf without a thumbprint",
+            json!({"sub": "idp-user", "cnf": {"jkt": thumbprint}}),
+            false,
+        ),
+        (
+            "empty thumbprint",
+            json!({"sub": "idp-user", "cnf": {"x5t#S256": ""}}),
+            false,
+        ),
+        (
+            "bound to another certificate",
+            json!({"sub": "idp-user", "cnf": {
+                "x5t#S256": sha256_base64url_no_pad(b"another client cert der")
+            }}),
+            false,
+        ),
+    ] {
+        let mut ctx = make_ctx();
+        ctx.tls_client_cert_der = Some(Arc::new(cert_der.clone()));
+        ctx.headers.insert(
+            "authorization".to_string(),
+            format!("Bearer {}", create_rs256_token(&claims, private_key_pem)),
+        );
+        let result = plugin.authenticate(&mut ctx, &consumer_index).await;
+        if accepted {
+            assert_continue(result);
+        } else {
+            assert_reject_body(result, r#"{"error":"mTLS binding mismatch"}"#);
+        }
+        assert_eq!(
+            ctx.authenticated_identity.as_deref(),
+            accepted.then_some("idp-user"),
+            "{label}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn dpop_valid_proof_with_matching_jkt_succeeds() {
     use ferrum_edge::plugins::utils::dpop::jwk_thumbprint_sha256;
@@ -4120,6 +4188,43 @@ fn dpop_plugin(jwks: &serde_json::Value, config_id: &str) -> JwksAuth {
         Some(config_id),
     )
     .expect("inline-JWKS DPoP provider with a declared replay scope")
+}
+
+/// A proof is bound to the request URL, whose authority comes from `Host` or,
+/// without one, from `:authority`. With neither there is no URL to compare, so
+/// the request must be refused, not matched on the path alone.
+#[tokio::test]
+async fn dpop_proof_needs_a_host_or_a_matching_authority() {
+    let (fixture, jwks) = build_dpop_fixture("dpop-without-host");
+    let plugin = dpop_plugin(&jwks, "dpop-without-host");
+    let consumer_index = ConsumerIndex::new(&[create_consumer("idp-user")]);
+
+    // The accepted case comes last: a refused attempt must not spend the proof.
+    for (authority, rejection) in [
+        (None, Some(r#"{"error":"DPoP URL mismatch"}"#)),
+        (
+            Some("other.example.com"),
+            Some(r#"{"error":"DPoP validation failed"}"#),
+        ),
+        (Some("example.com"), None),
+    ] {
+        let mut ctx = dpop_ctx(&fixture);
+        ctx.headers.remove("host");
+        if let Some(authority) = authority {
+            ctx.headers
+                .insert(":authority".to_string(), authority.to_string());
+        }
+        let result = plugin.authenticate(&mut ctx, &consumer_index).await;
+        match rejection {
+            Some(body) => assert_reject_body(result, body),
+            None => assert_continue(result),
+        }
+        assert_eq!(
+            ctx.authenticated_identity.is_some(),
+            rejection.is_none(),
+            "{authority:?}"
+        );
+    }
 }
 
 #[tokio::test]

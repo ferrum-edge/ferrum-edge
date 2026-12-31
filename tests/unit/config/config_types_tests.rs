@@ -5131,6 +5131,54 @@ fn test_validate_plugin_references_rejects_wrong_proxy_target() {
     );
 }
 
+/// `scope` and `proxy_id` have to agree: a contradictory pair would leave the
+/// plugin applied somewhere other than where the operator reads it to be.
+#[test]
+fn test_validate_plugin_references_rejects_scope_and_proxy_id_mismatch() {
+    let plugin = |scope: PluginScope, proxy_id: Option<&str>| PluginConfig {
+        labels: Default::default(),
+        id: "pc1".into(),
+        namespace: ferrum_edge::config::types::default_namespace(),
+        plugin_name: "cors".into(),
+        config: serde_json::json!({"allowed_origins": ["*"]}),
+        scope,
+        proxy_id: proxy_id.map(str::to_string),
+        enabled: true,
+        priority_override: None,
+        trigger: None,
+        api_spec_id: None,
+        created_at: UtcTimestamp::now(),
+        updated_at: UtcTimestamp::now(),
+    };
+    let validate = |plugin: PluginConfig| {
+        let mut config = empty_config();
+        config.proxies = vec![make_proxy("p1", "/api")];
+        config.plugin_configs = vec![plugin];
+        config.validate_plugin_references()
+    };
+
+    assert!(validate(plugin(PluginScope::Global, None)).is_ok());
+    assert!(validate(plugin(PluginScope::Proxy, Some("p1"))).is_ok());
+
+    for (scope, proxy_id, needle) in [
+        (
+            PluginScope::Global,
+            Some("p1"),
+            "scope `global` must not have proxy_id",
+        ),
+        (PluginScope::Proxy, None, "scope `proxy` must have proxy_id"),
+        (
+            PluginScope::Proxy,
+            Some("missing"),
+            "references non-existent proxy_id \"missing\"",
+        ),
+    ] {
+        let errs = validate(plugin(scope, proxy_id)).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains(needle), "expected {needle:?} in {errs:?}");
+    }
+}
+
 // ---- ProxyGroup validation tests ----
 
 #[test]
@@ -5402,6 +5450,39 @@ fn test_validate_unique_resource_ids_duplicate_consumer() {
     let err = config.validate_unique_resource_ids().unwrap_err();
     assert_eq!(err.len(), 1);
     assert!(err[0].contains("Duplicate consumer ID \"c1\""));
+}
+
+#[test]
+fn test_validate_unique_resource_ids_duplicate_upstream_and_plugin() {
+    let mut config = empty_config();
+    config.upstreams = vec![make_upstream("u1"), make_upstream("u1")];
+    let plugin = PluginConfig {
+        labels: Default::default(),
+        id: "pc1".into(),
+        namespace: ferrum_edge::config::types::default_namespace(),
+        plugin_name: "rate_limiting".into(),
+        config: serde_json::json!({}),
+        scope: PluginScope::Global,
+        proxy_id: None,
+        enabled: true,
+        priority_override: None,
+        trigger: None,
+        api_spec_id: None,
+        created_at: UtcTimestamp::now(),
+        updated_at: UtcTimestamp::now(),
+    };
+    config.plugin_configs = vec![plugin.clone(), plugin];
+
+    let err = config.validate_unique_resource_ids().unwrap_err();
+    assert_eq!(err.len(), 2, "{err:?}");
+    assert!(
+        err.iter()
+            .any(|e| e.contains("Duplicate upstream ID \"u1\""))
+    );
+    assert!(
+        err.iter()
+            .any(|e| e.contains("Duplicate plugin_config ID \"pc1\""))
+    );
 }
 
 #[test]
