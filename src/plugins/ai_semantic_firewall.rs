@@ -7673,7 +7673,7 @@ fn extract_known_path(
         "$.messages[*].content" => {
             if let Some(messages) = json.get("messages").and_then(Value::as_array) {
                 for (index, message) in messages.iter().enumerate() {
-                    let role = message.get("role").and_then(Value::as_str);
+                    let role = known_role(message.get("role"));
                     let kind = openai_message_kind(role);
                     extract_text_value(
                         message.get("content"),
@@ -8026,10 +8026,7 @@ fn extract_known_path(
         // read an OBJECT `message`; a string `message` yields nothing here.
         "$.message.content" => {
             if let Some(message) = json.get("message").filter(|message| message.is_object()) {
-                let role = message
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("assistant");
+                let role = known_role(message.get("role")).unwrap_or("assistant");
                 extract_prose_value(
                     message.get("content"),
                     direction,
@@ -8443,7 +8440,7 @@ fn extract_gemini_contents(
     segments: &mut Vec<TextSegment>,
 ) {
     for_each_gemini_content(json, &mut |content_path, content| {
-        let role = content.get("role").and_then(Value::as_str);
+        let role = known_role(content.get("role"));
         let kind = match role {
             Some("model") => SegmentKind::AssistantMessage,
             Some("user") => SegmentKind::UserPrompt,
@@ -8782,7 +8779,7 @@ fn extract_message_tool_calls(
 ) {
     if let Some(messages) = json.get("messages").and_then(Value::as_array) {
         for (message_index, message) in messages.iter().enumerate() {
-            let role = message.get("role").and_then(Value::as_str);
+            let role = known_role(message.get("role"));
             if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
                 for (call_index, call) in tool_calls.iter().enumerate() {
                     for (wrapper, member, value) in tool_call_values(call, field) {
@@ -8816,7 +8813,7 @@ fn extract_message_function_calls(
 ) {
     if let Some(messages) = json.get("messages").and_then(Value::as_array) {
         for (message_index, message) in messages.iter().enumerate() {
-            let role = message.get("role").and_then(Value::as_str);
+            let role = known_role(message.get("role"));
             if let Some(function_call) = message.get("function_call") {
                 extract_text_value(
                     function_call.get(field),
@@ -9395,6 +9392,34 @@ fn extract_array_field(
     }
 }
 
+/// The roles that the supported APIs define, as they spell them.
+const KNOWN_ROLES: &[&str] = &[
+    "system",
+    "developer",
+    "user",
+    "assistant",
+    "tool",
+    "function",
+    "model",
+    "critic",
+    "discriminator",
+    // Cohere v1.
+    "SYSTEM",
+    "CHATBOT",
+    "USER",
+    "TOOL",
+];
+
+/// The `role` of a message, or `other` for a name that no API defines.
+///
+/// Every segment holds its role and a decision reports it, so only a name from
+/// [`KNOWN_ROLES`] gets there.
+fn known_role(role: Option<&Value>) -> Option<&'static str> {
+    let role = role?.as_str()?;
+    let known = KNOWN_ROLES.iter().find(|known| **known == role);
+    Some(known.copied().unwrap_or("other"))
+}
+
 /// Segment kind for an OpenAI-style message `role`. Shared by
 /// `$.messages[*].content` and the Assistants thread-message shape so the two
 /// cannot drift.
@@ -9601,6 +9626,7 @@ fn extract_cohere_chat_history(
             Some("TOOL") => SegmentKind::ToolResult,
             _ => SegmentKind::GenericText,
         };
+        let role = known_role(turn.get("role"));
         extract_prose_value(
             turn.get("message"),
             direction,
@@ -9629,7 +9655,7 @@ fn extract_assistants_thread_message(
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
-    let Some(role) = json.get("role").and_then(Value::as_str) else {
+    let Some(role) = known_role(json.get("role")) else {
         return;
     };
     extract_prose_value(
@@ -9949,9 +9975,7 @@ fn extract_text_value(
                             // recurse into the nested content so the prompt text is
                             // inspected instead of being silently dropped. Prefer the
                             // element's own role when present for audit attribution.
-                            let nested_role = object
-                                .get("role")
-                                .and_then(Value::as_str)
+                            let nested_role = known_role(object.get("role"))
                                 .map(str::to_string)
                                 .or_else(|| role.clone());
                             extract_text_value(
