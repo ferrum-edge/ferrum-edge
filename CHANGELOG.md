@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Access logs no longer copy the request body.** When a plugin reads the request body as text, as the AI plugins do,
+  the gateway kept that text with the request, copied it for the log entry and then removed it from the copy. It now
+  leaves the body out of the copy, so a request with a large body needs less memory and CPU time. The log entries do
+  not change.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:
