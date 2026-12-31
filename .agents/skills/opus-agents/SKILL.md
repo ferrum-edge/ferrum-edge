@@ -197,6 +197,9 @@ actionable work appears. Do not add a review trigger unless the controller expli
 5. Own post-push review and CI monitoring. Diagnose red checks from logs, rerun only demonstrated
    infrastructure failures or known flakes, and dispatch bounded repair work for deterministic
    failures.
+   This includes CodeRabbit: handle its findings on the current head as the "CodeRabbit review"
+   section of `AGENTS.md` describes, and dispatch a fix round for the ones you agree with before
+   you recommend a merge.
 6. If a worker dies, inspect its worktree and remote branch before relaunching. Preserve valid
    commits or intentional WIP, write a compact state snapshot, and launch a continuation round at
    the same effort unless the evidence justifies escalation.
