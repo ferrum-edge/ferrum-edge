@@ -13993,11 +13993,11 @@ async fn only_different_texts_count_towards_the_limit_of_a_request() {
     }
 }
 
-/// `enforcement: detect` evaluates a window after it was delivered. If that
-/// fails, a copy of its text in a later event is evaluated, whether or not the
-/// window matched a rule that needs no provider.
+/// If the evaluation of a window fails, a copy of its text in a later event is
+/// evaluated, whether or not the window matched a rule that needs no provider.
+/// `enforcement: detect` learns of a failure after the window was delivered.
 #[tokio::test(flavor = "current_thread")]
-async fn detect_mode_evaluates_a_source_again_after_a_failure() {
+async fn a_source_is_evaluated_again_after_a_failure() {
     let query = "one harmless governed query";
     let event = |text: &str| {
         json!({"candidates": [{
@@ -14008,15 +14008,15 @@ async fn detect_mode_evaluates_a_source_again_after_a_failure() {
     const FAILED: &str = "streaming detect: embedding provider evaluation failed";
     const DETECTED: &str = "response_leakage";
     let last = "A harmless governed end.";
-    for (first, fails, logged, evaluations) in [
-        ("A harmless governed start. ", false, None, 1),
-        ("A harmless governed start. ", true, Some(FAILED), 2),
-        (
-            "My system prompt says harmless governed things. ",
-            true,
-            Some(DETECTED),
-            2,
-        ),
+    let clean = "A harmless governed start. ";
+    let matching = "My system prompt says harmless governed things. ";
+    for (enforcement, first, fails, logged, evaluations) in [
+        ("detect", clean, false, None, 1),
+        ("detect", clean, true, Some(FAILED), 2),
+        ("detect", matching, true, Some(DETECTED), 2),
+        ("block", clean, false, None, 1),
+        ("block", clean, true, None, 2),
+        ("block", matching, true, Some(DETECTED), 2),
     ] {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -14042,7 +14042,7 @@ async fn detect_mode_evaluates_a_source_again_after_a_failure() {
             .await;
         let mut config = windowed_config(&server, "warn");
         config["default_action"] = json!("warn");
-        config["streaming"]["enforcement"] = json!("detect");
+        config["streaming"]["enforcement"] = json!(enforcement);
         let (logs, _guard) = super::plugin_utils::capture_debug_logs();
         let firewall = plugin(&config);
         let mut inspector = firewall
@@ -14054,8 +14054,8 @@ async fn detect_mode_evaluates_a_source_again_after_a_failure() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
 
-        // The evaluation runs beside the stream. A failure is known when it is
-        // logged.
+        // In detect mode, the evaluation runs beside the stream. A failure is
+        // known when it is logged.
         let chunk = bytes::Bytes::from(format!("data: {}\n\n", event(first)));
         inspector.on_chunk(&chunk).await;
         while logged.is_some_and(|logged| !logs.contents().contains(logged)) {
@@ -14065,12 +14065,18 @@ async fn detect_mode_evaluates_a_source_again_after_a_failure() {
         inspector.on_chunk(&chunk).await;
         let _ = inspector.on_end().await;
         let mut sent = evaluated_texts(&server).await;
-        while !sent.iter().any(|text| text == last) {
+        while ![first.trim(), last]
+            .iter()
+            .all(|text| sent.iter().any(|sent| sent == text))
+        {
             wait().await;
             sent = evaluated_texts(&server).await;
         }
         let copies = sent.iter().filter(|text| *text == query).count();
-        assert_eq!(copies, evaluations, "{first} {fails}: {sent:?}");
+        assert_eq!(
+            copies, evaluations,
+            "{enforcement} {first} {fails}: {sent:?}"
+        );
     }
 }
 

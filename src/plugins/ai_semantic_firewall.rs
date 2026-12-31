@@ -7119,7 +7119,12 @@ impl StreamInspector {
             {
                 self.engine.log_stream_detection(&outcome.decision, false);
             }
-            self.release_clean()
+            let action = self.release_clean();
+            // A lexical match can stand beside the error, which then is not handled.
+            if outcome.provider_error.is_some() {
+                self.window.forget_known_texts();
+            }
+            action
         }
     }
 
@@ -7686,6 +7691,9 @@ fn extract_known_path(
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
+    if has_too_many_segments(direction, segments) {
+        return;
+    }
     match path {
         "$.messages[*].content" => {
             if let Some(messages) = json.get("messages").and_then(Value::as_array) {
@@ -8872,7 +8880,9 @@ fn extract_tool_definitions(
     segments: &mut Vec<TextSegment>,
 ) {
     visit_tool_definitions(json, &mut |path, member| {
-        if tool_member_path(member.shape, member.part) != wanted {
+        if tool_member_path(member.shape, member.part) != wanted
+            || has_too_many_segments(direction, segments)
+        {
             return;
         }
         let json_path = prefixed_json_path(prefix, format!("${path}"));
@@ -9532,23 +9542,20 @@ fn extract_cohere_documents(
     let is_chat_request = json.get("messages").is_some_and(Value::is_array);
     for (index, document) in documents.iter().enumerate() {
         let document_path = prefixed_json_path(prefix, format!("$.documents[{index}]"));
-        visit_rag_document(document, &mut |kind, member_path, value| match value {
-            ContextValue::Json(value) if !is_chat_request => extract_prose_value(
-                Some(value),
-                direction,
-                context_segment_kind(kind),
-                None,
-                Some(format!("{document_path}{member_path}")),
-                segments,
-            ),
-            value => push_segment(
-                direction,
-                context_segment_kind(kind),
-                None,
-                Some(format!("{document_path}{member_path}")),
-                &value.text(),
-                segments,
-            ),
+        visit_rag_document(document, &mut |kind, member_path, value| {
+            if has_too_many_segments(direction, segments) {
+                return;
+            }
+            let kind = context_segment_kind(kind);
+            let json_path = Some(format!("{document_path}{member_path}"));
+            match value {
+                ContextValue::Json(value) if !is_chat_request => {
+                    extract_prose_value(Some(value), direction, kind, None, json_path, segments)
+                }
+                value => {
+                    push_segment(direction, kind, None, json_path, &value.text(), segments);
+                }
+            }
         });
     }
 }
@@ -9591,6 +9598,9 @@ fn extract_structured_members(
     segments: &mut Vec<TextSegment>,
 ) {
     for member in structured_members(json).filter(|member| member.kind == wanted) {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         push_structured_segment(
             direction,
             SegmentKind::GenericText,
@@ -9611,6 +9621,9 @@ fn extract_cohere_tools(
     segments: &mut Vec<TextSegment>,
 ) {
     visit_cohere_tools(turn, &mut |kind, path, value| {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         push_segment(
             direction,
             context_segment_kind(kind),
@@ -9792,7 +9805,7 @@ fn extract_replayed_citations(
     let mut seen: HashSet<&str> = HashSet::new();
     visit_block_citations(block, &mut |path, text| {
         // As `push_segment` trims it.
-        if seen.insert(text.trim()) {
+        if !has_too_many_segments(direction, segments) && seen.insert(text.trim()) {
             push_segment(
                 direction,
                 SegmentKind::Document,
@@ -9862,10 +9875,16 @@ fn extract_text_value(
     let Some(value) = value else {
         return;
     };
+    if has_too_many_segments(direction, segments) {
+        return;
+    }
     match value {
         Value::String(text) => push_segment(direction, kind, role, json_path, text, segments),
         Value::Array(items) => {
             for (index, item) in items.iter().enumerate() {
+                if has_too_many_segments(direction, segments) {
+                    return;
+                }
                 let child_path = json_path.as_ref().map(|path| format!("{path}[{index}]"));
                 match item {
                     Value::String(text) => {
@@ -10033,7 +10052,7 @@ fn push_segment(
     segments: &mut Vec<TextSegment>,
 ) {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || has_too_many_segments(direction, segments) {
         return;
     }
     add_segment(
