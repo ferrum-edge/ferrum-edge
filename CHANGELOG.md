@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-31
+
+1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:
+they check text of AI requests and answers that 1.6.0 let through without a check.
+Read these points before you upgrade:
+
+- **Your rules can match more.** `ai_response_guard`, `ai_semantic_firewall`,
+  `ai_prompt_shield` and `ai_request_guard` now read the sources that an answer cites
+  and the input and results of tools that Google runs. A match there has the same
+  effect as one in other text.
+- **`ai_semantic_firewall` sends this text to its embedding provider.** Check that the
+  provider may receive it.
+- **Custom tools of the OpenAI Responses API need a key in `ai_tool_governor`.** With
+  the default `default_action: deny`, a call without one is refused.
+
+There are no new `FERRUM_*` settings and no database migration, so a 1.6.0 database
+is used as is. From 1.4.0 or earlier, the migration of 1.5.0 applies: back up the
+database first. ConfigSync revision `12` is unchanged; the build identity becomes
+`1.7.0+configsync.r12`, so mixed `1.6.0`/`1.7.0` CP/DP peers refuse to sync and must
+be upgraded together. Consumers pair Edge `v1.7.0` with `contracts-edge-1.7.0`. See
+[Upgrading to 1.7.0](docs/upgrade_guide.md#upgrading-to-170) for the steps.
+
 ### Changed
 
 - **`ai_response_guard` and `ai_semantic_firewall` read more of a buffered answer (Breaking).** They now read the
