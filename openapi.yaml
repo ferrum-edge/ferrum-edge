@@ -5934,7 +5934,8 @@ paths:
         and another writer commits under the next generation, recovery keeps
         current resources authoritative for matching IDs, validates the combined
         transaction-log schema graph, and inserts only missing snapshot resources.
-        It never clears the intervening write; an invalid combined graph is
+        It never clears the intervening write; an invalid combined graph, or a
+        snapshot proxy whose route the intervening writer already serves, is
         rejected before replay.
 
         On unconditional restores, the recovery snapshot uses a **non-validating
@@ -6157,8 +6158,9 @@ paths:
             configuration was reapplied, additively reconciled with an
             intervening post-expiry write, or the response warns that the
             best-effort rollback was incomplete. Additive reconciliation rejects
-            an invalid combined transaction-log schema graph before replaying any
-            snapshot resources. Also returned when a stored row/document cannot
+            an invalid combined transaction-log schema graph, or a snapshot proxy
+            whose route the intervening writer already serves, before replaying
+            any snapshot resources. Also returned when a stored row/document cannot
             be decoded for the pre-delete rollback snapshot; that fail-safe
             response has `failure_class: data_integrity` and no delete is
             attempted.

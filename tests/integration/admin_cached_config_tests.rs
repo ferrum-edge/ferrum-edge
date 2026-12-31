@@ -12167,3 +12167,53 @@ async fn restore_rollback_replays_routes_that_already_conflicted() {
         "a completed rollback must release the fence"
     );
 }
+
+/// A rollback that cannot write the upstreams must not write the proxies that
+/// reference them: every later load of the namespace would refuse that state.
+#[tokio::test]
+async fn restore_rollback_writes_no_proxies_without_their_upstreams() {
+    let (_temp_dir, pool, base_url, token, _shutdown) =
+        restore_fence_test_server("test_restore_rollback_upstreams.db").await;
+    let graph = |upstream: &str, proxy: &str, path: &str| {
+        json!({
+            "upstreams": [{
+                "id": upstream,
+                "targets": [{"host": "localhost", "port": 8080}]
+            }],
+            "proxies": [{
+                "id": proxy,
+                "listen_path": path,
+                "backend_scheme": "http",
+                "backend_host": "localhost",
+                "backend_port": 8080,
+                "upstream_id": upstream
+            }]
+        })
+    };
+    let seed = graph("kept-upstream", "kept-proxy", "/upstream");
+    let (status, body) = admin_post(&base_url, "/batch", &token, &seed).await;
+    assert_eq!(status, 201, "{body:?}");
+    sqlx::query(
+        "CREATE TRIGGER fail_upstreams BEFORE INSERT ON upstreams \
+         BEGIN SELECT RAISE(FAIL, 'injected upstream persistence failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to install upstream fault-injection trigger");
+
+    let payload = graph("new-upstream", "new-proxy", "/new");
+    let (status, body) = admin_post(&base_url, "/restore?confirm=true", &token, &payload).await;
+    assert_eq!(status, 500, "{body:?}");
+    assert_eq!(body["rollback"].as_str(), Some("incomplete"), "{body:?}");
+    assert!(
+        body["rollback_errors"]
+            .to_string()
+            .contains("proxies and plugin_configs: not written"),
+        "{body:?}"
+    );
+    let proxies: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxies")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to count proxies");
+    assert_eq!(proxies, 0);
+}

@@ -38,6 +38,24 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### Restore refuses overlapping hosts on one path (#8503)
+
+**Breaking.** `POST /restore` answers `400` when two proxies of the payload share a `listen_path` and
+`listen_port` and one has a wildcard host that covers an exact host of the other, such as
+`*.example.com` and `api.example.com`. Nothing is deleted. Before, PostgreSQL, MySQL, SQLite and
+MongoDB replica sets cleared the namespace, refused the import and rolled back. Only a standalone
+MongoDB stored such a payload.
+
+**You are affected if** you restore a backup of a file-mode gateway, which can serve such a pair, or
+one from a standalone MongoDB. Running gateways and stored configurations do not change.
+
+**To find such pairs,** run `ferrum-edge validate --backup <file>`. It names both proxies. Give one of
+them another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
+
 ## Upgrading to 1.7.0
 
 1.7.0 is a minor release on the 1.x line. The frozen `V001` core database schema

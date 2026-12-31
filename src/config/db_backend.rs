@@ -1673,6 +1673,8 @@ pub(crate) fn mark_mtls_dns_admission_unavailable(error: anyhow::Error) -> anyho
 /// so validating it during rollback could destroy the operator's prior state.
 /// That covers the persistence checks too: the same rows were stored side by
 /// side a moment ago, whatever route overlap or dangling reference they hold.
+/// The caller must not replay proxies after it failed to replay the upstreams
+/// they reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchConfigWriteMode {
     Admission,

@@ -1518,6 +1518,12 @@ fn late_restore_clear_validates_the_union_before_additive_replay() {
         .find("persist_payload_resources(")
         .expect("missing snapshot resources must be replayed");
     assert!(graph_validation < persistence);
+    // The replay itself does not check routes, so this is the only place that
+    // protects the routes of the intervening writer.
+    let route_check = recovery
+        .find("replayed_routes_already_claimed(&missing.proxies, &current.proxies)")
+        .expect("routes of the intervening writer must be compared");
+    assert!(route_check < persistence);
     assert!(restore_source.contains("finish_failed_restore_after_intervening_clear("));
 }
 
@@ -2245,4 +2251,25 @@ fn additive_rollback_counts_only_routes_the_intervening_writer_claims() {
         claimed(&missing, &[proxy("all", &[], "/shared", "http")]),
         2
     );
+
+    let mut other_port = proxy("port", &[], "/shared", "http");
+    other_port.listen_port = Some(8443);
+    assert_eq!(claimed(&missing, &[other_port]), 0);
+
+    let host_only = |id: &str, host: &str| {
+        let mut route = proxy(id, &[host], "/", "http");
+        route.listen_path = None;
+        route
+    };
+    let host = [host_only("host-a", "api.example.com")];
+    let wildcard = [host_only("host-b", "*.example.com")];
+    assert_eq!(claimed(&host, &wildcard), 1);
+    assert_eq!(claimed(&missing, &wildcard), 0);
+
+    // Stream proxies have no route that the stores compare.
+    let mut stream = proxy("stream", &[], "/", "tcp");
+    stream.listen_path = None;
+    stream.listen_port = Some(9000);
+    let stream = [stream];
+    assert_eq!(claimed(&stream, &stream), 0);
 }

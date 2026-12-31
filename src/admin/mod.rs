@@ -8821,6 +8821,7 @@ async fn persist_payload_resources(
     let mut counts = PersistCounts::default();
     let mut errors = Vec::new();
     let mut admission_unavailable = false;
+    let mut upstreams_persisted = true;
     let should_continue = |errors: &[String]| !halt_on_error || errors.is_empty();
 
     if should_continue(&errors) && !payload.consumers.is_empty() {
@@ -8839,6 +8840,7 @@ async fn persist_payload_resources(
         match db.batch_create_upstreams(&payload.upstreams, mode).await {
             Ok(n) => counts.upstreams = n,
             Err(e) => {
+                upstreams_persisted = false;
                 admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
                 let message = payload_persist_error_message(&e);
                 errors.push(format!("upstreams: {message}"));
@@ -8855,7 +8857,23 @@ async fn persist_payload_resources(
     // above still commit first in bounded chunks: without proxies they route
     // nothing.
     let proxy_graph_atomic = db.ensure_atomic_batch_supported().is_ok();
+    // A rollback goes on after an error, and its proxy writes do not check
+    // references. Proxies that point at upstreams which were just not written
+    // would make every later load of the namespace fail.
+    let proxy_graph_blocked = !upstreams_persisted
+        && payload
+            .proxies
+            .iter()
+            .any(|proxy| proxy.upstream_id.is_some());
+    if proxy_graph_atomic && proxy_graph_blocked && should_continue(&errors) {
+        errors.push(
+            "proxies and plugin_configs: not written, because the upstreams they reference \
+             could not be written"
+                .to_string(),
+        );
+    }
     if proxy_graph_atomic
+        && !proxy_graph_blocked
         && should_continue(&errors)
         && (!payload.proxies.is_empty() || !payload.plugin_configs.is_empty())
     {
