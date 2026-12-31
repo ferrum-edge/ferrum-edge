@@ -9541,6 +9541,9 @@ fn extract_cohere_documents(
     };
     let is_chat_request = json.get("messages").is_some_and(Value::is_array);
     for (index, document) in documents.iter().enumerate() {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         let document_path = prefixed_json_path(prefix, format!("$.documents[{index}]"));
         visit_rag_document(document, &mut |kind, member_path, value| {
             if has_too_many_segments(direction, segments) {
@@ -9765,6 +9768,9 @@ fn extract_cited_answer(
     segments: &mut Vec<TextSegment>,
 ) {
     for (index, part) in cited_answer_parts(block).iter().enumerate() {
+        if has_too_many_segments(direction, segments) {
+            return;
+        }
         if let Some(text) = part.get("text").and_then(Value::as_str) {
             push_segment(
                 direction,
