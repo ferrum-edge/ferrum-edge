@@ -16390,7 +16390,12 @@ mod inner {
                 }
             }
 
-            let plan = Self::prepare_atomic_batch_plan(graph, chunk_size, fault, None)?;
+            let mut plan = Self::prepare_atomic_batch_plan(graph, chunk_size, fault, None)?;
+            if mode.replays_snapshot() {
+                // The snapshot may hold route overlaps or dangling upstream
+                // references that the guards refuse in a new proxy.
+                plan.proxy_write_guards.clear();
+            }
 
             let counts = Self::run_mtls_dns_mutations(&mut mtls_leases, async {
                 let connection = self.connection();
@@ -16472,10 +16477,15 @@ mod inner {
                         .iter()
                         .map(|proxy| (proxy.namespace.clone(), proxy.id.clone()))
                         .collect();
-                    let proxy_guards: Vec<ProxyWriteGuardParams> = proxies
-                        .iter()
-                        .map(ProxyWriteGuardParams::from_proxy)
-                        .collect();
+                    // As in `batch_create_config_graph_atomically`.
+                    let proxy_guards: Vec<ProxyWriteGuardParams> = if mode.replays_snapshot() {
+                        Vec::new()
+                    } else {
+                        proxies
+                            .iter()
+                            .map(ProxyWriteGuardParams::from_proxy)
+                            .collect()
+                    };
                     let count = session
                         .start_transaction()
                         .and_run(

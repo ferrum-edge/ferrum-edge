@@ -2201,3 +2201,48 @@ fn test_disabled_kafka_config_still_refuses_native_producer_keys() {
     ferrum_edge::_test_support::validate_admin_plugin_config_for_test(&plugin_config)
         .expect("the opt-in admits the disabled row");
 }
+
+/// The replay writes skip the route check, so the recovery after another writer
+/// got in must find routes of that writer itself, and only those.
+#[test]
+fn additive_rollback_counts_only_routes_the_intervening_writer_claims() {
+    let proxy = |id: &str, hosts: &[&str], path: &str, scheme: &str| {
+        serde_json::from_value::<ferrum_edge::config::types::Proxy>(json!({
+            "id": id,
+            "hosts": hosts,
+            "listen_path": path,
+            "backend_scheme": scheme,
+            "backend_host": "backend.example.com",
+            "backend_port": 8080
+        }))
+        .expect("proxy fixture")
+    };
+    let claimed = ferrum_edge::_test_support::replayed_routes_already_claimed_for_test;
+    // Two snapshot proxies that overlap each other are what the replay is for.
+    let missing = [
+        proxy("exact", &["api.example.com"], "/shared", "http"),
+        proxy("wildcard", &["*.example.com"], "/shared", "http"),
+    ];
+    assert_eq!(claimed(&missing, &[]), 0);
+    assert_eq!(
+        claimed(
+            &missing,
+            &[
+                proxy("path", &["api.example.com"], "/other", "http"),
+                proxy("host", &["api.example.org"], "/shared", "http"),
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        claimed(
+            &missing,
+            &[proxy("other", &["www.example.com"], "/shared", "http")]
+        ),
+        1
+    );
+    assert_eq!(
+        claimed(&missing, &[proxy("all", &[], "/shared", "http")]),
+        2
+    );
+}

@@ -9307,6 +9307,46 @@ pub(crate) fn intervening_clear_recovery_candidate_for_test(
     intervening_clear_recovery_candidate(&restore_payload_from_config(snapshot), &current).0
 }
 
+/// How many of the `missing` snapshot proxies claim a route that a proxy of the
+/// intervening writer already serves.
+///
+/// The replay writes skip the route check, because a snapshot may conflict with
+/// itself. The intervening writer's routes are not part of that snapshot, so
+/// this recovery has to compare against them itself.
+fn replayed_routes_already_claimed(missing: &[Proxy], current: &[Proxy]) -> usize {
+    fn route(proxy: &Proxy) -> Option<(Option<u16>, Option<&str>)> {
+        (!proxy.effective_scheme().is_stream())
+            .then_some((proxy.listen_port, proxy.listen_path.as_deref()))
+    }
+    let mut claimed: HashMap<_, Vec<&[String]>> = HashMap::new();
+    for proxy in current {
+        if let Some(route) = route(proxy) {
+            claimed.entry(route).or_default().push(&proxy.hosts);
+        }
+    }
+    missing
+        .iter()
+        .filter(|proxy| {
+            route(proxy)
+                .and_then(|route| claimed.get(&route))
+                .is_some_and(|claims| {
+                    claims
+                        .iter()
+                        .any(|hosts| crate::config::types::hosts_overlap(&proxy.hosts, hosts))
+                })
+        })
+        .count()
+}
+
+#[doc(hidden)]
+// External tests reach this through the lib target's `_test_support` shim.
+pub(crate) fn replayed_routes_already_claimed_for_test(
+    missing: &[Proxy],
+    current: &[Proxy],
+) -> usize {
+    replayed_routes_already_claimed(missing, current)
+}
+
 async fn restore_snapshot_after_intervening_clear(
     state: &AdminState,
     db: &dyn DatabaseBackend,
@@ -9340,6 +9380,12 @@ async fn restore_snapshot_after_intervening_clear(
         return Err(vec![format!(
             "additive rollback would leave invalid mTLS identities or associations: {}",
             identity_errors.join("; ")
+        )]);
+    }
+    let claimed_routes = replayed_routes_already_claimed(&missing.proxies, &current.proxies);
+    if claimed_routes > 0 {
+        return Err(vec![format!(
+            "additive rollback would leave conflicting routes: {claimed_routes} pre-restore proxy(ies) claim a route that an intervening writer already serves"
         )]);
     }
     let validation_http_client = match plugin_validation_http_client(state) {
@@ -13058,6 +13104,9 @@ fn restore_candidate_validation_errors(
         Ok(errors) => errors,
         Err(error) => vec![error.to_string()],
     };
+    // The stores refuse more same-path host pairs than the runtime does. Found
+    // only during the import, such a pair fails after the namespace is cleared.
+    errors.extend(candidate.stored_route_conflict_errors());
     // Restore is an operator-provided admin write, so reject mesh-PROJECTED
     // upstream fields the same way direct POST/PUT does. This check is
     // intentionally NOT part of the shared `validate_all_fields` step (that

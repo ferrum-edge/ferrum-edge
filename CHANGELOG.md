@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`POST /restore` refuses routes that the database cannot store before it deletes anything (Breaking).** A payload with
+  an exact host and a wildcard host that covers it on the same `listen_path` (`api.example.com` and `*.example.com`)
+  passed validation. The restore then cleared the namespace, failed at the import and had to roll back. It now answers
+  `400` and changes nothing, and `ferrum-edge validate --backup` reports the pair too. A backup of a gateway in file mode
+  can contain such a pair: give one of the two routes another `listen_path` or `listen_port`. Standalone MongoDB stored
+  such a payload until now, although the Admin API refuses the pair in every other write.
+- **The rollback of a failed restore puts back routes that already conflicted.** Restore is the way to repair a namespace
+  with conflicting routes. When its import failed, the rollback refused those same routes, so the namespace stayed
+  without proxies until someone recovered it by hand. On MongoDB replica sets a proxy with a reference to a missing
+  upstream had the same effect.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:

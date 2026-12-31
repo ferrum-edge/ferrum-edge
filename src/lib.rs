@@ -4674,6 +4674,13 @@ pub mod _test_support {
         crate::admin::intervening_clear_recovery_candidate_for_test(snapshot, current)
     }
 
+    pub fn replayed_routes_already_claimed_for_test(
+        missing: &[crate::config::types::Proxy],
+        current: &[crate::config::types::Proxy],
+    ) -> usize {
+        crate::admin::replayed_routes_already_claimed_for_test(missing, current)
+    }
+
     /// Returns `(replayed api_spec ids, skipped spec count, cleared ownership
     /// tag count, replayed proxy id → surviving api_spec_id)`.
     #[allow(clippy::type_complexity)]

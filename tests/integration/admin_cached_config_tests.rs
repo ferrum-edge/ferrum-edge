@@ -12073,3 +12073,97 @@ async fn test_admin_rejects_second_effective_load_testing_before_persistence() {
         "rejected write touched the proxy"
     );
 }
+
+/// A payload whose routes the database cannot store must be refused before the
+/// namespace is cleared, not found out by the import.
+#[tokio::test]
+async fn restore_refuses_unstorable_routes_before_the_clear() {
+    let (_temp_dir, pool, base_url, token, _shutdown) =
+        restore_fence_test_server("test_restore_unstorable_routes.db").await;
+    sqlx::query("CREATE TABLE proxy_deletes (id TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .expect("Failed to create the delete log");
+    sqlx::query(
+        "CREATE TRIGGER log_proxy_deletes AFTER DELETE ON proxies \
+         BEGIN INSERT INTO proxy_deletes (id) VALUES (OLD.id); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to install the delete-log trigger");
+
+    let route = |id: &str, host: &str| {
+        json!({
+            "id": id,
+            "hosts": [host],
+            "listen_path": "/api",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080
+        })
+    };
+    let payload = json!({
+        "proxies": [route("exact", "api.example.com"), route("wildcard", "*.example.com")]
+    });
+    let (status, body) = admin_post(&base_url, "/restore?confirm=true", &token, &payload).await;
+    assert_eq!(status, 400, "{body:?}");
+    assert!(body.to_string().contains("config database"), "{body:?}");
+    let deleted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM proxy_deletes")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to read the delete log");
+    assert_eq!(deleted, 0, "nothing may be cleared");
+}
+
+/// Restore is how an operator repairs a namespace whose routes conflict. When
+/// the import fails, the rollback must put exactly those routes back.
+#[tokio::test]
+async fn restore_rollback_replays_routes_that_already_conflicted() {
+    let (_temp_dir, pool, base_url, token, _shutdown) =
+        restore_fence_test_server("test_restore_rollback_conflicting_routes.db").await;
+    let twin = json!({
+        "proxies": [{
+            "id": "restore-twin",
+            "listen_path": "/twin",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080
+        }]
+    });
+    let (status, body) = admin_post(&base_url, "/batch", &token, &twin).await;
+    assert_eq!(status, 201, "{body:?}");
+    // The Admin API refuses this state, so store it behind its back.
+    sqlx::query("UPDATE proxies SET listen_path = '/keep' WHERE id = 'restore-twin'")
+        .execute(&pool)
+        .await
+        .expect("Failed to store the conflicting route");
+    sqlx::query(
+        "CREATE TRIGGER fail_restore_import BEFORE INSERT ON proxies \
+         WHEN NEW.id = 'restore-fail' \
+         BEGIN SELECT RAISE(FAIL, 'injected restore persistence failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to install import fault-injection trigger");
+
+    let (status, body) = admin_post(
+        &base_url,
+        "/restore?confirm=true",
+        &token,
+        &restore_fence_failing_import_payload(),
+    )
+    .await;
+    assert_eq!(status, 500, "{body:?}");
+    assert_eq!(body["rollback"].as_str(), Some("completed"), "{body:?}");
+    let restored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM proxies WHERE listen_path = '/keep'")
+            .fetch_one(&pool)
+            .await
+            .expect("Failed to count proxies");
+    assert_eq!(restored, 2, "both conflicting routes are back");
+    settle_guard_drop_cleanup().await;
+    assert!(
+        mtls_dns_restore_owner(&pool, "ferrum").await.is_none(),
+        "a completed rollback must release the fence"
+    );
+}

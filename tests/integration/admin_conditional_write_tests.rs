@@ -3484,6 +3484,7 @@ async fn mongo_replica_set_conditional_restore_checks_state_and_lease_in_transac
     assert_deployment_mutation_contract(db.clone()).await;
     assert_deployment_cancellation_and_live_ack(db.clone()).await;
     assert_deployment_concurrent_writer_fences(db.clone()).await;
+    assert_mongo_rollback_replays_the_raw_snapshot(db.as_ref()).await;
     let raw = mongodb::Client::with_uri_str(&url)
         .await
         .unwrap()
@@ -7061,4 +7062,67 @@ async fn tls_record_operator_reads_carry_the_tag_but_writes_stay_admin_only() {
     assert_eq!(forbidden.status, 403, "{}", forbidden.body);
     let cleanup = send(Method::DELETE, &base, &path, &admin_token(), None, None).await;
     assert_eq!(cleanup.status, 200, "{}", cleanup.body);
+}
+
+/// A MongoDB snapshot can hold overlapping routes and an upstream reference
+/// that points nowhere. The replay after a failed restore writes both back;
+/// an ordinary import of the same proxies is refused.
+async fn assert_mongo_rollback_replays_the_raw_snapshot(db: &dyn DatabaseBackend) {
+    use ferrum_edge::config::db_backend::{AtomicBatchGraph, BatchConfigWriteMode};
+    use ferrum_edge::config::types::Proxy;
+
+    fn graph<'a>(namespace: &'a str, proxies: &'a [Proxy]) -> AtomicBatchGraph<'a> {
+        AtomicBatchGraph {
+            namespace,
+            consumers: &[],
+            upstreams: &[],
+            proxies,
+            plugin_configs: &[],
+            admission_lease: None,
+        }
+    }
+
+    let namespace = format!("rollback-replay-{}", uuid::Uuid::new_v4().simple());
+    let proxy = |id: &str, host: &str| -> Proxy {
+        serde_json::from_value(json!({
+            "id": id,
+            "namespace": &namespace,
+            "hosts": [host],
+            "listen_path": "/shared",
+            "backend_scheme": "http",
+            "backend_host": "backend.example.com",
+            "backend_port": 8080
+        }))
+        .unwrap()
+    };
+    let mut proxies = [
+        proxy("exact", "api.example.com"),
+        proxy("wildcard", "*.example.com"),
+    ];
+    let guard_owner = db
+        .acquire_mtls_dns_admission_guard(&namespace)
+        .await
+        .unwrap();
+    let guarded = BatchConfigWriteMode::GuardedAdmission {
+        guard_owner: guard_owner.clone(),
+    };
+    let replay = BatchConfigWriteMode::RestoreRollbackReplay {
+        guard_owner: guard_owner.clone(),
+    };
+    assert!(
+        db.batch_create_config_graph_atomically(&graph(&namespace, &proxies), &guarded)
+            .await
+            .is_err(),
+        "an ordinary import refuses the overlap"
+    );
+
+    proxies[0].upstream_id = Some("gone".to_string());
+    db.batch_create_config_graph_atomically(&graph(&namespace, &proxies), &replay)
+        .await
+        .expect("the replay restores the snapshot as it was");
+    let stored = db.load_namespace_snapshot(&namespace).await.unwrap();
+    assert_eq!(stored.proxies.len(), 2);
+    db.release_mtls_dns_admission_guard(&namespace, &guard_owner)
+        .await
+        .unwrap();
 }
