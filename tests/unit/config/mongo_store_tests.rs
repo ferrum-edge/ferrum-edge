@@ -3315,7 +3315,7 @@ fn every_change_recording_transaction_compacts_after_its_commit() {
         // separates the callback from the code after the commit.
         let mut depth = 0usize;
         let end = body[start..]
-            .find(|c| {
+            .find(|c: char| {
                 match c {
                     '(' => depth += 1,
                     ')' => depth -= 1,
