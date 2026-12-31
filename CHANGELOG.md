@@ -12,7 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A load-balanced request copies less of its route.** To dial the selected target, the gateway copied the whole
   route for each request to an upstream over HTTPS, gRPC, WebSocket or the direct HTTP/1.1 path, with its hosts,
   labels, plugin list and retry settings. It now copies only what the connection needs. The more hosts and plugins a
-  route has, the more memory allocations each request saves. Routing and connection reuse do not change.
+  route has, the more memory allocations each request saves. A route whose target has its own DestinationRule settings
+  is still copied in full. Routing and connection reuse do not change.
 
 ## [1.7.0] - 2026-12-31
 

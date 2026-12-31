@@ -54153,9 +54153,11 @@ fn dial_proxy_mut<'c>(proxy: &'c mut std::borrow::Cow<'_, Proxy>) -> &'c mut Pro
 /// proxy clone or they can reuse/dial a connection for the route template's
 /// original backend.
 ///
-/// The result is for dialing only: when it is owned, the fields that
-/// [`Proxy::clone_for_dial`] leaves out are empty. Request policy (retries,
-/// circuit breaker, plugins, methods) stays on `proxy`.
+/// The result is for dialing only: the fields that [`Proxy::clone_for_dial`]
+/// leaves out may be empty. They are filled when the result is borrowed or a
+/// per-port override already needed a full clone, so a wrong read would fail
+/// on some routes only. Request policy (retries, circuit breaker, plugins,
+/// methods) stays on `proxy`.
 pub(crate) fn resolve_backend_connection_proxy_for_target<'a>(
     proxy: &'a Proxy,
     upstream_target: Option<&UpstreamTarget>,

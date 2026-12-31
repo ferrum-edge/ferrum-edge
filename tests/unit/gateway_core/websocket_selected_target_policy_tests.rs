@@ -433,58 +433,73 @@ fn connection_pools_never_read_the_fields_a_dial_proxy_leaves_empty() {
         "allowed_methods",
         "allowed_ws_origins",
     ];
-    const PROXY_MOD: &str = include_str!("../../../src/proxy/mod.rs");
     let function = |name: &str| -> &'static str {
-        let start = PROXY_MOD
+        let start = PROXY_SOURCE
             .find(&format!("fn {name}("))
-            .or_else(|| PROXY_MOD.find(&format!("fn {name}<")))
+            .or_else(|| PROXY_SOURCE.find(&format!("fn {name}<")))
             .unwrap_or_else(|| panic!("{name} not found"));
-        let body = &PROXY_MOD[start..];
+        let body = &PROXY_SOURCE[start..];
         &body[..body.find("\n}\n").expect("function end")]
     };
-    let sources = [
+    let files = [
         (
             "connection_pool.rs",
             include_str!("../../../src/connection_pool.rs"),
         ),
         (
-            "http2_pool.rs",
+            "proxy/http2_pool.rs",
             include_str!("../../../src/proxy/http2_pool.rs"),
         ),
         (
-            "grpc_proxy.rs",
+            "proxy/grpc_proxy.rs",
             include_str!("../../../src/proxy/grpc_proxy.rs"),
         ),
         (
-            "unix_backend_pool.rs",
+            "proxy/unix_backend_pool.rs",
             include_str!("../../../src/proxy/unix_backend_pool.rs"),
         ),
         (
-            "backend_capabilities.rs",
+            "proxy/hbone_pool.rs",
+            include_str!("../../../src/proxy/hbone_pool.rs"),
+        ),
+        (
+            "proxy/mesh_mtls_pool.rs",
+            include_str!("../../../src/proxy/mesh_mtls_pool.rs"),
+        ),
+        (
+            "proxy/backend_capabilities.rs",
             include_str!("../../../src/proxy/backend_capabilities.rs"),
         ),
-        ("proxy_to_backend_http2", function("proxy_to_backend_http2")),
         (
-            "build_backend_url_with_target",
-            function("build_backend_url_with_target"),
+            "backend_conn_limit.rs",
+            include_str!("../../../src/backend_conn_limit.rs"),
         ),
         (
-            "connect_websocket_backend",
-            function("connect_websocket_backend"),
+            "config/pool_config.rs",
+            include_str!("../../../src/config/pool_config.rs"),
         ),
         (
-            "connect_mesh_websocket_backend",
-            function("connect_mesh_websocket_backend"),
-        ),
-        (
-            "connect_unix_websocket_backend",
-            function("connect_unix_websocket_backend"),
-        ),
-        (
-            "connect_unix_h2c_websocket_backend",
-            function("connect_unix_h2c_websocket_backend"),
+            "tls/backend.rs",
+            include_str!("../../../src/tls/backend.rs"),
         ),
     ];
+    let functions = [
+        "proxy_to_backend_http2",
+        "refine_stream_response_for_content_type",
+        "build_backend_url_with_target",
+        "with_backend_path_parts",
+        "resolve_backend_capability_proxy_for_target",
+        "denied_literal_backend_or_dns_override_canonical",
+        "resolve_backend_tls_sni_reqwest_dial",
+        "websocket_backend_dial_refusal",
+        "connect_websocket_backend",
+        "connect_mesh_websocket_backend",
+        "connect_unix_websocket_backend",
+        "connect_unix_h2c_websocket_backend",
+    ];
+    let sources = files
+        .into_iter()
+        .chain(functions.map(|name| (name, function(name))));
     for (name, source) in sources {
         let compact: String = source.split_whitespace().collect();
         for field in DROPPED {
@@ -495,6 +510,8 @@ fn connection_pools_never_read_the_fields_a_dial_proxy_leaves_empty() {
             });
             assert!(!reads, "{name} reads `{read}` from a dial proxy");
         }
+        // Reads `listen_path` and `stream_match` when the scheme is unset.
+        assert!(!compact.contains("proxy.effective_scheme("), "{name}");
     }
 }
 
