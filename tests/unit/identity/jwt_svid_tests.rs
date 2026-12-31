@@ -810,6 +810,124 @@ fn validate_rejects_a_bad_typ_header() {
 
 // ── validate: malformed / oversized input ────────────────────────────────
 
+/// Every token here is correctly signed by the trusted key, so only the header
+/// check named in the case can refuse it.
+#[test]
+fn validate_rejects_malformed_header_members_on_a_correctly_signed_token() {
+    use ferrum_edge::identity::jwt_svid::MAX_JWT_KEY_ID_BYTES;
+
+    let key = forge_key();
+    let claims = format!(
+        r#"{{"sub":"spiffe://td.test/ns/test/sa/foo","aud":["aud"],"exp":{}}}"#,
+        now() + 300
+    );
+    let validate = |header: &str| {
+        validate_jwt_svid(
+            &sign_compact(&key, header, &claims),
+            "aud",
+            &forged_bundles(&key, "k1"),
+        )
+    };
+    assert!(validate(r#"{"alg":"ES256","kid":"k1"}"#).is_ok());
+
+    let long_kid = format!(
+        r#"{{"alg":"ES256","kid":"{}"}}"#,
+        "k".repeat(MAX_JWT_KEY_ID_BYTES + 1)
+    );
+    for (header, needle) in [
+        (r#"{"alg":"ES256","kid":""}"#, "key id is empty or too long"),
+        (long_kid.as_str(), "key id is empty or too long"),
+        (r#"{"alg":"ES256","kid":"k1\n"}"#, "control characters"),
+        (r#"{"alg":"ES256","kid":1}"#, "'kid' is not a string"),
+        (r#"{"alg":"ES256","kid":null}"#, "'kid' is not a string"),
+        (r#"{"alg":"ES256","kid":"k1","enc":"A256GCM"}"#, "encrypted"),
+        (
+            r#"{"alg":"ES256","kid":"k1","typ":7}"#,
+            "'typ' is not a string",
+        ),
+        (r#"{"kid":"k1"}"#, "no algorithm"),
+        (r#"{"alg":["ES256"],"kid":"k1"}"#, "no algorithm"),
+    ] {
+        let err = validate(header).expect_err(header);
+        assert!(err.to_string().contains(needle), "{header}: {err}");
+    }
+}
+
+/// RFC 7519 section 4.1.3 allows `aud` to be one string or an array of strings.
+/// Anything else must be refused, even when the wanted audience is in there.
+#[test]
+fn validate_accepts_only_the_two_audience_shapes_rfc_7519_defines() {
+    use ferrum_edge::identity::jwt_svid::MAX_JWT_SVID_AUDIENCES;
+
+    let key = forge_key();
+    let validate = |aud_member: &str| {
+        let claims = format!(
+            r#"{{"sub":"spiffe://td.test/ns/test/sa/foo",{aud_member}"exp":{}}}"#,
+            now() + 300
+        );
+        validate_jwt_svid(
+            &sign_compact(&key, r#"{"alg":"ES256","kid":"k1"}"#, &claims),
+            "aud",
+            &forged_bundles(&key, "k1"),
+        )
+    };
+
+    for accepted in [
+        r#""aud":"aud","#,
+        r#""aud":["aud"],"#,
+        r#""aud":["other","aud"],"#,
+    ] {
+        assert!(validate(accepted).is_ok(), "{accepted}");
+    }
+
+    let too_many = format!(
+        r#""aud":["aud"{}],"#,
+        r#","x""#.repeat(MAX_JWT_SVID_AUDIENCES)
+    );
+    for (aud_member, needle) in [
+        ("", "no audience claim"),
+        (r#""aud":"other","#, "does not include"),
+        // A substring or superstring of the audience is a different audience.
+        (r#""aud":"aud2","#, "does not include"),
+        (r#""aud":"","#, "malformed"),
+        (r#""aud":[],"#, "empty or too large"),
+        (too_many.as_str(), "empty or too large"),
+        (r#""aud":["aud",1],"#, "non-string entry"),
+        (r#""aud":["aud",""],"#, "malformed"),
+        (r#""aud":{"aud":"aud"},"#, "neither a string nor an array"),
+        (r#""aud":null,"#, "neither a string nor an array"),
+    ] {
+        let err = validate(aud_member).expect_err(aud_member);
+        assert!(err.to_string().contains(needle), "{aud_member}: {err}");
+    }
+}
+
+#[test]
+fn validate_rejects_a_token_that_expires_before_it_becomes_valid() {
+    let key = forge_key();
+    // Within clock-skew leeway of now on both sides, so neither the expiry nor
+    // the not-before check refuses it on its own.
+    let now = now();
+    let validate = |nbf: i64, exp: i64| {
+        let claims = format!(
+            r#"{{"sub":"spiffe://td.test/ns/test/sa/foo","aud":["aud"],"nbf":{nbf},"exp":{exp}}}"#
+        );
+        validate_jwt_svid(
+            &sign_compact(&key, r#"{"alg":"ES256","kid":"k1"}"#, &claims),
+            "aud",
+            &forged_bundles(&key, "k1"),
+        )
+    };
+    assert!(validate(now, now + 300).is_ok());
+    for (nbf, exp) in [(now + 1, now), (now, now)] {
+        let err = validate(nbf, exp).expect_err("an empty validity window must fail");
+        assert!(
+            err.to_string().contains("expires before it becomes valid"),
+            "nbf {nbf}, exp {exp}: {err}"
+        );
+    }
+}
+
 #[test]
 fn validate_rejects_structurally_malformed_tokens() {
     let bundles = forged_bundles(&forge_key(), "k1");

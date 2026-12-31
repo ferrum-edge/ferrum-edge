@@ -123,6 +123,88 @@ async fn v1_too_long_rejected() {
     assert!(matches!(err, ProxyProtocolError::V1TooLong));
 }
 
+/// The spec's line has exactly one space between fields and ends after the
+/// destination port; "any sequence which does not exactly match the protocol
+/// must be discarded and cause the receiver to abort the connection".
+#[tokio::test]
+async fn v1_address_line_must_match_the_spec_exactly() {
+    for line in [
+        // Separators
+        "PROXY  TCP4 1.2.3.4 5.6.7.8 100 200",
+        "PROXY TCP4  1.2.3.4 5.6.7.8 100 200",
+        "PROXY TCP4 1.2.3.4  5.6.7.8 100 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8  100 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100  200",
+        "PROXY TCP4\t1.2.3.4 5.6.7.8 100 200",
+        "PROXY TCP4 1.2.3.4\t5.6.7.8 100 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8\t100 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100\t200",
+        "PROXY TCP6 2001:db8::1  2001:db8::2 100 200",
+        // Anything after the last field, including a lone CR or LF
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 200 ",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 200\r",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 200\n",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 200 300",
+        "PROXY TCP6 2001:db8::1 2001:db8::2 100 200 300",
+        // Ports are digits
+        "PROXY TCP4 1.2.3.4 5.6.7.8 +100 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 +200",
+    ] {
+        let result = parse_bytes(format!("{line}\r\n").as_bytes()).await;
+        assert!(
+            matches!(result, Err(ProxyProtocolError::Malformed(_))),
+            "{line:?} gave {result:?}"
+        );
+    }
+}
+
+/// What must keep working: HAProxy and nginx read a zero-padded port, HAProxy
+/// sends an IPv4 client of an IPv6 listener in dotted IPv4-mapped form, and for
+/// `UNKNOWN` "the receiver must ignore anything presented before the CRLF".
+#[tokio::test]
+async fn v1_forms_that_other_proxies_send_or_read_stay_accepted() {
+    for (line, expected_src, expected_dst) in [
+        (
+            "PROXY TCP4 1.2.3.4 5.6.7.8 00100 0",
+            "1.2.3.4:100",
+            "5.6.7.8:0",
+        ),
+        (
+            "PROXY TCP6 ::ffff:192.0.2.1 2001:db8::2 100 65535",
+            "[::ffff:192.0.2.1]:100",
+            "[2001:db8::2]:65535",
+        ),
+    ] {
+        match parse_bytes(format!("{line}\r\n").as_bytes()).await {
+            Ok(ProxyProtocolResult::Forwarded { src, dst }) => {
+                assert_eq!(src, expected_src.parse().unwrap(), "{line:?}");
+                assert_eq!(dst, expected_dst.parse().unwrap(), "{line:?}");
+            }
+            other => panic!("{line:?} gave {other:?}"),
+        }
+    }
+    for line in [
+        "PROXY UNKNOWN ",
+        "PROXY UNKNOWN\t1.2.3.4",
+        "PROXY UNKNOWN  1.2.3.4   5.6.7.8 +1 2 3 4",
+        "PROXY UNKNOWN ffff::1 ffff::2 65535 65535",
+    ] {
+        let result = parse_bytes(format!("{line}\r\n").as_bytes()).await;
+        assert!(
+            matches!(result, Ok(ProxyProtocolResult::NoAddress)),
+            "{line:?} gave {result:?}"
+        );
+    }
+    // Before the keyword it is exactly one space, as for the other protocols.
+    for line in ["PROXY  UNKNOWN", "PROXY UNKNOWNS"] {
+        let result = parse_bytes(format!("{line}\r\n").as_bytes()).await;
+        assert!(
+            matches!(result, Err(ProxyProtocolError::Malformed(_))),
+            "{line:?} gave {result:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn invalid_signature_rejected() {
     let header = b"HTTP/1.1 200 OK\r\n";
@@ -292,6 +374,41 @@ async fn v2_unix_af_returns_no_address() {
     h.extend_from_slice(&[0u8; 8]);
     let result = parse_bytes(&h).await.expect("parse should succeed");
     assert!(matches!(result, ProxyProtocolResult::NoAddress));
+}
+
+/// Transports 0x3 to 0xf "must be rejected as invalid by receivers". They used
+/// to pass as if the header carried no address. A LOCAL header is accepted with
+/// any value there, because its family and transport are ignored.
+#[tokio::test]
+async fn v2_reserved_transport_rejected_for_every_family() {
+    for family in 0x0u8..=0x3 {
+        for transport in 0x0u8..=0xf {
+            for (command, reserved_is_refused) in [(0x21u8, true), (0x20, false)] {
+                let mut h = Vec::new();
+                h.extend_from_slice(b"\r\n\r\n\x00\r\nQUIT\n");
+                h.push(command);
+                h.push(family << 4 | transport);
+                // Long enough for every family, AF_UNIX included.
+                h.extend_from_slice(&216u16.to_be_bytes());
+                h.extend_from_slice(&[1u8; 216]);
+                let result = parse_bytes(&h).await;
+                let refused = matches!(result, Err(ProxyProtocolError::Malformed(_)));
+                assert_eq!(
+                    refused,
+                    reserved_is_refused && transport > 0x2,
+                    "command byte {command:#04x}, family {family:#x}, transport {transport:#x}: \
+                     {result:?}"
+                );
+                if command == 0x20 {
+                    assert!(
+                        matches!(result, Ok(ProxyProtocolResult::NoAddress)),
+                        "a LOCAL header never names a client: {result:?}"
+                    );
+                }
+                assert!(refused || result.is_ok(), "{result:?}");
+            }
+        }
+    }
 }
 
 // ── apply_proxy_result ───────────────────────────────────────────────────────
@@ -831,5 +948,112 @@ async fn v1_non_utf8_and_empty_lines_are_malformed() {
             "expected Malformed for {:?}, got {err:?}",
             String::from_utf8_lossy(case)
         );
+    }
+}
+
+// ── Forged or damaged headers must not yield a client address ────────────────
+
+fn outcome(result: Result<ProxyProtocolResult, ProxyProtocolError>) -> &'static str {
+    match result {
+        Ok(ProxyProtocolResult::Forwarded { .. }) => "forwarded",
+        Ok(ProxyProtocolResult::NoAddress) => "no address",
+        Err(ProxyProtocolError::Malformed(_)) => "malformed",
+        Err(ProxyProtocolError::InvalidSignature) => "invalid signature",
+        Err(_) => "other error",
+    }
+}
+
+#[tokio::test]
+async fn v1_incomplete_or_inconsistent_address_lines_are_malformed() {
+    for line in [
+        "PROXY",
+        "PROXY TCP4",
+        "PROXY TCP4 1.2.3.4",
+        "PROXY TCP4 1.2.3.4 5.6.7.8",
+        "PROXY TCP4 1.2.3.4 not-an-ip 100 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 not-a-port",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 65536 200",
+        "PROXY TCP4 1.2.3.4 5.6.7.8 100 65536",
+        "PROXY TCP4 1.2.3.4 2001:db8::1 100 200",
+        "PROXY TCP6 1.2.3.4 2001:db8::1 100 200",
+        "PROXY TCP6 2001:db8::1 1.2.3.4 100 200",
+    ] {
+        let result = parse_bytes(format!("{line}\r\n").as_bytes()).await;
+        // A bare keyword is refused before the line is parsed.
+        let got = outcome(result);
+        assert!(
+            got == "malformed" || (line == "PROXY" && got == "invalid signature"),
+            "{line:?} gave {got}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v2_signature_is_checked_over_all_twelve_bytes() {
+    let valid = v2_header_tcp4([10, 0, 0, 1], [10, 0, 0, 2], 9000, 5432);
+    assert_eq!(outcome(parse_bytes(&valid).await), "forwarded");
+    for position in 0..12 {
+        let mut damaged = valid.clone();
+        damaged[position] ^= 0x01;
+        assert_eq!(
+            outcome(parse_bytes(&damaged).await),
+            "invalid signature",
+            "signature byte {position} was not checked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn v2_unsupported_command_or_family_is_malformed() {
+    let valid = v2_header_tcp4([10, 0, 0, 1], [10, 0, 0, 2], 9000, 5432);
+    for (label, offset, value) in [
+        ("command 0x2", 12, 0x22),
+        ("command 0xf", 12, 0x2f),
+        ("family 0x4", 13, 0x41),
+        ("family 0xf", 13, 0xf1),
+    ] {
+        let mut header = valid.clone();
+        header[offset] = value;
+        assert_eq!(outcome(parse_bytes(&header).await), "malformed", "{label}");
+    }
+}
+
+/// The declared length is attacker-controlled: a block shorter than the family
+/// needs must be refused, never read past or padded with zeros.
+#[tokio::test]
+async fn v2_address_block_shorter_than_its_family_is_malformed() {
+    let inet = v2_header_tcp4([10, 0, 0, 1], [10, 0, 0, 2], 9000, 5432);
+    let inet6 = v2_header_tcp6([1; 16], [2; 16], 9000, 5432);
+    for (family, full, needed) in [("AF_INET", &inet, 12u16), ("AF_INET6", &inet6, 36u16)] {
+        for declared in 0..needed {
+            let mut header = full[..16 + usize::from(declared)].to_vec();
+            header[14..16].copy_from_slice(&declared.to_be_bytes());
+            assert_eq!(
+                outcome(parse_bytes(&header).await),
+                "malformed",
+                "{family} with a {declared}-byte block"
+            );
+        }
+        assert_eq!(outcome(parse_bytes(full).await), "forwarded", "{family}");
+    }
+}
+
+/// A datagram (or unspecified) transport does not describe this TCP
+/// connection, so its addresses must not replace the socket peer.
+#[tokio::test]
+async fn v2_non_stream_transport_keeps_the_socket_peer() {
+    let inet = v2_header_tcp4([10, 0, 0, 1], [10, 0, 0, 2], 9000, 5432);
+    let inet6 = v2_header_tcp6([1; 16], [2; 16], 9000, 5432);
+    for (family, header) in [(0x10u8, inet), (0x20, inet6)] {
+        for transport in [0x00u8, 0x02] {
+            let mut header = header.clone();
+            header[13] = family | transport;
+            assert_eq!(
+                outcome(parse_bytes(&header).await),
+                "no address",
+                "family/transport byte {:#04x}",
+                family | transport
+            );
+        }
     }
 }

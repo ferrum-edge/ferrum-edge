@@ -737,6 +737,57 @@ fn source_cidr_matches_v4_v6_and_ipv4_mapped_forms() {
     assert!(!trigger.evaluate(&facts));
 }
 
+/// IPv4-mapped rules land in the IPv4 space, so `::ffff:10.0.0.0/104` is
+/// `10.0.0.0/8`. A prefix shorter than the 96 mapped bits has no IPv4 meaning
+/// and is refused instead of silently becoming a wider or narrower rule.
+#[test]
+fn ipv4_mapped_source_cidr_rules_match_the_ipv4_range_they_name() {
+    for (rule, hits, misses) in [
+        (
+            "::ffff:10.0.0.0/104",
+            &["10.0.0.0", "10.255.255.255", "::ffff:10.4.5.6"][..],
+            &["9.255.255.255", "11.0.0.0", "::a04:506", "2001:db8::1"][..],
+        ),
+        (
+            "::ffff:192.0.2.7",
+            &["192.0.2.7", "::ffff:192.0.2.7"][..],
+            &["192.0.2.6", "192.0.2.8"][..],
+        ),
+        (
+            "::ffff:192.0.2.0/127",
+            &["192.0.2.0", "192.0.2.1"][..],
+            &["192.0.2.2"][..],
+        ),
+        (
+            "::ffff:0.0.0.0/96",
+            &["0.0.0.0", "255.255.255.255"][..],
+            &["2001:db8::1", "::1"][..],
+        ),
+    ] {
+        let trigger = compile(serde_json::json!({
+            "when": {"match": {"source_cidr": [rule]}}
+        }));
+        for (expected, addresses) in [(true, hits), (false, misses)] {
+            for address in addresses {
+                let mut facts = Facts::http();
+                facts.client_ip = Some(address.parse().unwrap());
+                assert_eq!(trigger.evaluate(&facts), expected, "{rule} vs {address}");
+            }
+        }
+    }
+
+    for rule in [
+        "::ffff:10.0.0.0/95",
+        "::ffff:10.0.0.0/8",
+        "::ffff:10.0.0.0/129",
+    ] {
+        let error = compile_error(serde_json::json!({
+            "when": {"match": {"source_cidr": [rule]}}
+        }));
+        assert!(error.contains("source_cidr"), "{rule}: {error}");
+    }
+}
+
 #[test]
 fn protocol_identity_is_a_set_so_transport_and_flavor_both_match() {
     let http2 = compile(serde_json::json!({"when": {"match": {"protocol": ["http2"]}}}));
