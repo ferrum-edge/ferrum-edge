@@ -9,9 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **MongoDB trims the change log after fenced deployment changes.** Replacing an API spec or removing a proxy with a token
-  from `GET /deployment-snapshot` added change records but never started the cleanup that every other write starts. In a
-  namespace that is changed only this way, the change log grew without limit. Other databases are not affected.
+- **The change log is trimmed after fenced deployment changes.** Replacing an API spec or removing a proxy with a token from
+  `GET /deployment-snapshot` added change records on MongoDB but never started the cleanup that every other write starts.
+  PostgreSQL, MySQL and SQLite skipped it when a replaced API spec changed only its document and no resource. In a
+  namespace that is changed only this way, the change log grew without limit.
 
 ## [1.7.0] - 2026-12-31
 
