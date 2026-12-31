@@ -1656,6 +1656,67 @@ macro_rules! connect_mesh_client_with_token {
 /// Default issuer used by `start_test_cp_server`'s default `CpGrpcServer::builder()` path.
 const TEST_DEFAULT_ISSUER: &str = "ferrum-edge-cp-dp";
 
+/// The verified `sub` names the data plane in the CP's registry, so a token
+/// whose subject cannot name anyone must be refused before a stream is opened.
+/// Everything else about these tokens is valid.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cp_rejects_token_whose_subject_names_no_one() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use serde_json::json;
+
+    let (addr, _update_tx, _server_handle) = start_test_cp_server(create_test_config(1)).await;
+    let now = UtcTimestamp::now().unix_timestamp();
+
+    for (subject, refusal) in [
+        (json!("dp-subject"), None),
+        (json!(""), Some("subject claim must not be empty")),
+        (json!(" \t"), Some("subject claim must not be empty")),
+        // Refused while the claims are decoded, with a generic message.
+        (json!(7), Some("Invalid token")),
+        (json!(["dp-subject"]), Some("Invalid token")),
+        (json!(null), Some("Invalid token")),
+    ] {
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &json!({
+                "sub": subject,
+                "iss": TEST_DEFAULT_ISSUER,
+                "iat": now,
+                "exp": now + 3600,
+                "role": "data_plane"
+            }),
+            &EncodingKey::from_secret(TEST_JWT_SECRET.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        let mut client = connect_client_with_token!(addr, token);
+        let result = client
+            .subscribe(tonic::Request::new(
+                ferrum_edge::grpc::proto::SubscribeRequest {
+                    node_id: "dp-subject".to_string(),
+                    ferrum_version: ferrum_edge::FERRUM_VERSION.to_string(),
+                    config_sync_build: config_sync_build_identity().to_string(),
+                    namespace: "ferrum".to_string(),
+                    real_ip_header: Some(String::new()),
+                    backend_egress_policy: None,
+                },
+            ))
+            .await;
+        match (result, refusal) {
+            (Ok(_), None) => {}
+            (Err(status), Some(needle)) => {
+                assert_eq!(status.code(), tonic::Code::Unauthenticated, "{subject}");
+                assert!(
+                    status.message().contains(needle),
+                    "{subject}: {}",
+                    status.message()
+                );
+            }
+            (Ok(_), Some(_)) => panic!("subject {subject} must be refused"),
+            (Err(status), None) => panic!("subject {subject} must be accepted: {status}"),
+        }
+    }
+}
+
 /// Verify that the CP accepts a DP token whose `iss` claim matches the
 /// configured expected issuer. Sanity check that the new issuer enforcement
 /// does not break the happy path.

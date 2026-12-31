@@ -679,6 +679,103 @@ async fn test_mtls_auth_rejects_missing_san_dns() {
     assert_reject(result, Some(401));
 }
 
+fn create_test_cert_with_email_sans(cn: &str, sans: Vec<rcgen::SanType>) -> Vec<u8> {
+    let mut params = rcgen::CertificateParams::default();
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, cn);
+    params.distinguished_name = dn;
+    params.subject_alt_names = sans;
+    params
+        .self_signed(&rcgen::KeyPair::generate().unwrap())
+        .unwrap()
+        .der()
+        .to_vec()
+}
+
+/// `san_email` reads the first email SAN, compares it exactly, and never falls
+/// back to a later email, a DNS SAN or the CN (docs/plugins.md, `mtls_auth`).
+#[tokio::test]
+async fn test_mtls_auth_san_email_uses_only_the_first_email_and_matches_exactly() {
+    let email = |value: &str| rcgen::SanType::Rfc822Name(value.try_into().unwrap());
+    let dns = |value: &str| rcgen::SanType::DnsName(value.try_into().unwrap());
+    let plugin = MtlsAuth::new(&json!({"cert_field": "san_email"})).unwrap();
+    // The DNS SAN below names a consumer too, so falling back to it would show.
+    let index = ConsumerIndex::new(&[
+        create_mtls_consumer("c1", "alice", "alice@example.com"),
+        create_mtls_consumer("c2", "mail", "mail.example.com"),
+    ]);
+
+    for (label, cn, sans, accepted) in [
+        (
+            "email after a DNS name",
+            "unused-cn",
+            vec![dns("mail.example.com"), email("alice@example.com")],
+            true,
+        ),
+        (
+            "matching email is first of two",
+            "unused-cn",
+            vec![email("alice@example.com"), email("mallory@example.com")],
+            true,
+        ),
+        (
+            "matching email is second",
+            "unused-cn",
+            vec![email("mallory@example.com"), email("alice@example.com")],
+            false,
+        ),
+        (
+            "different case",
+            "unused-cn",
+            vec![email("Alice@example.com")],
+            false,
+        ),
+        (
+            "identity in the CN and a DNS name that has a consumer",
+            "alice@example.com",
+            vec![dns("mail.example.com")],
+            false,
+        ),
+        ("no SAN at all", "alice@example.com", vec![], false),
+    ] {
+        let mut ctx = create_ctx_with_cert(create_test_cert_with_email_sans(cn, sans));
+        let result = plugin.authenticate(&mut ctx, &index).await;
+        if accepted {
+            assert_continue(result);
+        } else {
+            assert_reject(result, Some(401));
+        }
+        assert_eq!(
+            ctx.identified_consumer.as_ref().map(|c| c.id.as_str()),
+            accepted.then_some("c1"),
+            "{label}"
+        );
+    }
+}
+
+/// A certificate without the configured subject attribute has no identity.
+#[tokio::test]
+async fn test_mtls_auth_rejects_missing_cn_and_organization() {
+    let index = ConsumerIndex::new(&[create_mtls_consumer("c1", "alice", "alice")]);
+    for (cert_field, present) in [
+        ("subject_cn", rcgen::DnType::OrganizationName),
+        ("subject_o", rcgen::DnType::CommonName),
+    ] {
+        let mut params = rcgen::CertificateParams::default();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(present, "alice");
+        params.distinguished_name = dn;
+        let cert = params
+            .self_signed(&rcgen::KeyPair::generate().unwrap())
+            .unwrap();
+
+        let plugin = MtlsAuth::new(&json!({ "cert_field": cert_field })).unwrap();
+        let mut ctx = create_ctx_with_cert(cert.der().to_vec());
+        assert_reject(plugin.authenticate(&mut ctx, &index).await, Some(401));
+        assert!(ctx.identified_consumer.is_none(), "{cert_field}");
+    }
+}
+
 // --- Issuer constraint tests ---
 
 #[tokio::test]

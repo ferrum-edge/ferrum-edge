@@ -86,6 +86,11 @@ of `ai_response_guard`, `ai_semantic_firewall`, `ai_prompt_shield`,
 `ai_request_guard`, `ai_semantic_cache` and `ai_tool_governor`, no change below
 needs an action.
 
+**1.7.0 fixes a security problem.** Up to 1.6.0, one AI request can use up the memory of
+the gateway on a route with `ai_semantic_firewall` or `ai_semantic_cache`
+([GHSA-7qw3-mh9h-85g8](https://github.com/ferrum-edge/ferrum-edge/security/advisories/GHSA-7qw3-mh9h-85g8)).
+Upgrade if you use one of them. A rollback to 1.6.0 brings the problem back.
+
 There are no new `FERRUM_*` settings, and their defaults are unchanged. The default
 list `extraction.response_json_paths` of `ai_semantic_firewall` has one path more,
 `$.candidates[*].groundingMetadata`.
@@ -115,7 +120,9 @@ list `extraction.response_json_paths` of `ai_semantic_firewall` has one path mor
   of 1.5.0.
 - **Rolling back to 1.6.0:** The database needs no change. Roll back every CP and DP
   together. 1.6.0 refuses the path `$.candidates[*].groundingMetadata`: if you added it
-  to a list of `extraction.response_json_paths`, remove it before you roll back.
+  to a list of `extraction.response_json_paths`, remove it before you roll back. Keep at
+  least one path that 1.6.0 knows in the list, or remove the setting to use the defaults:
+  1.6.0 refuses an empty list while response rules are active.
 
 ### At a glance: 1.7.0
 
