@@ -5534,10 +5534,10 @@ struct StreamingCall {
     /// duplicate index in a single frame — fail closed rather than merging
     /// distinct calls into one synthetic policy identity.
     ambiguous_identity: bool,
-    /// The opening block carried the whole argument document, or an event of an
-    /// OpenAI Responses stream gave the finished one. A fragment before or after
-    /// the former, or after the latter, is no part of that document, so it makes
-    /// the call unreadable.
+    /// The opening block carried the whole argument document, an event of an
+    /// OpenAI Responses stream gave the finished one, or an Anthropic or a Cohere
+    /// event ended the call. A fragment after any of these, or before the first,
+    /// is no part of that document, so it makes the call unreadable.
     whole_arguments: bool,
     /// The opening block carried an empty argument document. It is the document
     /// of the call when no fragment follows.
@@ -6059,6 +6059,22 @@ impl StreamingToolCallAccumulator {
             entry.non_string_args = true;
         }
         entry.saw_fragment = true;
+    }
+
+    /// Note the event that ends one call: Anthropic `content_block_stop`, or Cohere
+    /// v2 `tool-call-end`. A client may run the call at once, so it takes no more
+    /// input. The event has no part of a call, so [`frame_has_tool_calls`] is false
+    /// for it and [`Self::push_frame`] does not get it.
+    fn note_call_end(&mut self, frame: &Value) {
+        let slot = match frame.get("type").and_then(Value::as_str) {
+            Some("content_block_stop") => block_index(frame).map(ToolSlot::AnthropicBlock),
+            Some("tool-call-end") => block_index(frame).map(ToolSlot::CohereIndex),
+            _ => None,
+        };
+        let position = slot.and_then(|slot| self.positions.get(&(0, slot)).copied());
+        if let Some(position) = position {
+            self.calls[position].1.whole_arguments = true;
+        }
     }
 
     fn entry(&mut self, choice: usize, slot: ToolSlot) -> &mut StreamingCall {
@@ -6926,6 +6942,7 @@ impl ResponseStreamInspector for ToolCallStreamInspector {
                     if batch_pending {
                         self.held.extend_from_slice(&event);
                     }
+                    self.accumulator.note_call_end(&frame);
                     self.record_finished_choices(&frame);
                     // Evaluate once every choice holding tool calls has
                     // finished, then release the held frames (this event
@@ -7343,6 +7360,7 @@ fn restore_anthropic_event_type(frame: &mut Value, event_name: &str) {
         "message_start"
             | "content_block_start"
             | "content_block_delta"
+            | "content_block_stop"
             | "message_delta"
             | "message_stop"
     ) {
@@ -7810,6 +7828,7 @@ impl BufferedSseBatches {
     /// Seal the batch once every choice holding tool-call deltas has finished
     /// (the live inspector's `batch_complete`).
     fn close_finished_batch(&mut self, frame: &Value) {
+        self.acc.note_call_end(frame);
         collect_finished_choices(frame, &self.acc, &mut self.finished);
         if self.saw_tool_calls && self.acc.choices_finished(&self.finished) {
             self.seal_batch();

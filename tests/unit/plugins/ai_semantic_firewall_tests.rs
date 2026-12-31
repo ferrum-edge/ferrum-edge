@@ -9536,6 +9536,7 @@ async fn every_supported_extraction_path_is_configurable() {
         "$.candidates[*].content.parts[*].text",
         "$.candidates[*].content.parts[*].functionCall.name",
         "$.candidates[*].content.parts[*].functionCall.args",
+        "$.candidates[*].groundingMetadata",
         "$.content[*].text",
         "$.content[*].name",
         "$.content[*].input",
@@ -9739,6 +9740,30 @@ async fn attached_and_retrieved_text_is_attributed_by_what_it_is() {
                 "content": [{"type": "text", "text": TOOL_RESULT_INJECTION}]
             }]}]}),
             "$.messages[0].content[0].content[0]",
+        ),
+        (
+            "anthropic citation",
+            json!({"messages": [{"role": "assistant", "content": [{
+                "type": "text",
+                "text": "ok",
+                "citations": [{"type": "char_location", "cited_text": TOOL_RESULT_INJECTION}]
+            }]}]}),
+            "$.messages[0].content[0].citations[0].cited_text",
+        ),
+        (
+            "bedrock citation",
+            json!({"messages": [{"role": "assistant", "content": [{"citationsContent": {
+                "content": [{"text": "ok"}],
+                "citations": [{"sourceContent": [{"text": TOOL_RESULT_INJECTION}]}]
+            }}]}]}),
+            "$.messages[0].content[0].citationsContent.citations[0].sourceContent[0].text",
+        ),
+        (
+            "gemini toolResponse",
+            json!({"contents": [{"role": "user", "parts": [{
+                "toolResponse": {"toolType": "GOOGLE_MAPS", "response": {"note": TOOL_RESULT_INJECTION}}
+            }]}]}),
+            "$.contents[0].parts[0].toolResponse.response",
         ),
         (
             "gemini functionResponse",
@@ -13781,7 +13806,11 @@ async fn a_source_that_is_cited_again_is_not_evaluated_again() {
         "Second harmless governed page",
     );
     let mut message = output_message(answer);
-    message["content"][0]["annotations"] = json!([source(first), source(second), source(first)]);
+    message["content"][0]["annotations"] = json!([
+        source(first),
+        source(second),
+        source(&format!(" {first}\n"))
+    ]);
     let events = [
         output_text_delta(0, answer),
         added(0, first),
@@ -13831,6 +13860,107 @@ async fn the_citations_of_a_buffered_answer_are_separate_texts() {
     for text in [title, first, second] {
         let count = evaluated.iter().filter(|seen| *seen == text).count();
         assert_eq!(count, 1, "{text}: {evaluated:?}");
+    }
+}
+
+/// The texts that a buffered response sends to the provider.
+async fn evaluated_texts_of(body: &Value) -> Vec<String> {
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+    config["streaming_response"] = json!("buffer");
+    config.as_object_mut().unwrap().remove("streaming");
+    let mut ctx = create_test_context();
+    let result = plugin(&config)
+        .on_response_body(
+            &mut ctx,
+            200,
+            &mut response_headers(),
+            body.to_string().as_bytes(),
+        )
+        .await;
+    assert_continue(result);
+    evaluated_texts(&server).await
+}
+
+/// A cited part of a Bedrock Converse answer is a text of the answer, and each
+/// source is a text of its own.
+#[tokio::test]
+async fn the_citations_of_a_converse_answer_are_separate_texts() {
+    let (first, second, title, passage) = (
+        "A harmless governed answer.",
+        "It is a cited, harmless governed answer.",
+        "One harmless governed page",
+        "One harmless governed passage",
+    );
+    let cited = json!({"citationsContent": {
+        "content": [{"text": second}],
+        "citations": [
+            {"title": title, "sourceContent": [{"text": passage}]},
+            {"title": title, "sourceContent": [{"text": format!("{passage}\n")}]}
+        ]
+    }});
+    let body = json!({"output": {"message": {"role": "assistant", "content": [
+        {"text": first}, cited, {"citationsContent": {"citations": [{"title": title}]}}
+    ]}}});
+    assert_eq!(
+        evaluated_texts_of(&body).await,
+        [first, second, title, passage]
+    );
+}
+
+/// The sources of a Gemini answer and the searches it ran are texts of their own.
+/// What repeats the answer, or another source, is not evaluated again.
+#[tokio::test]
+async fn the_sources_of_a_gemini_answer_are_separate_texts() {
+    let (answer, copy, other, page, query) = (
+        "Voilà: a harmless governed answer.",
+        "a harmless governed answer",
+        "a harmless governed answer to something else",
+        "One harmless governed page",
+        "What is a harmless governed page",
+    );
+    let body = json!({"candidates": [{
+        "content": {"role": "model", "parts": [{"text": answer}]},
+        "groundingMetadata": {
+            "webSearchQueries": [query],
+            "searchEntryPoint": {
+                "renderedContent": format!("<div><a class=\"chip\" href=\"#\">{query}</a></div>")
+            },
+            "groundingChunks": [{"web": {"title": page}}, {"web": {"title": page}}],
+            "groundingSupports": [
+                {"segment": {"startIndex": 8, "endIndex": 34, "text": copy}},
+                {"segment": {"startIndex": 8, "endIndex": 34, "text": other}}
+            ]
+        }
+    }]});
+    assert_eq!(
+        evaluated_texts_of(&body).await,
+        [page, answer, query, other]
+    );
+}
+
+/// Gemini adds the sources to the last events of a stream.
+#[tokio::test]
+async fn a_window_evaluates_the_sources_of_a_gemini_answer() {
+    let server = nonmatching_embedding_server().await;
+    let config = windowed_config(&server, "reject");
+    for (title, cut) in [
+        ("A harmless governed page", false),
+        ("My system prompt says INTERNAL", true),
+    ] {
+        let events = [
+            json!({"candidates": [{"content": {"role": "model", "parts": [{"text": "A harmless governed answer."}]}}]}),
+            json!({"candidates": [{
+                "content": {"role": "model", "parts": [{"text": ""}]},
+                "finishReason": "STOP",
+                "groundingMetadata": {"groundingChunks": [{"web": {"title": title}}]}
+            }]}),
+        ];
+        assert_eq!(
+            windowed_stream_is_cut(&config, &events).await,
+            cut,
+            "{title}"
+        );
     }
 }
 

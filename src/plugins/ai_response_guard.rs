@@ -52,16 +52,16 @@ use super::utils::ai_message_shapes::{
 };
 use super::utils::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
-    ResponsesEventField, block_citations, block_citations_mut, carries_unread_text,
+    ResponsesEventField, answer_parts, carries_unread_text, cited_answer_parts_mut,
     cohere_v1_event_type, embedded_response_document, embedded_response_document_mut,
     is_json_records_media_type, parse_json_records, part_annotations, response_error_message,
     response_error_message_mut, stream_error_message, stream_error_message_mut, stream_frame_array,
     visit_annotation_texts, visit_annotation_texts_mut, visit_assistant_messages,
-    visit_assistant_messages_mut, visit_citation_texts, visit_citation_texts_mut,
-    visit_message_fields, visit_message_fields_mut, visit_output_item_fields,
-    visit_output_item_fields_mut, visit_responses_event_fields, visit_responses_event_fields_mut,
-    visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
-    visit_tool_result_strings_mut,
+    visit_assistant_messages_mut, visit_block_citations, visit_block_citations_mut,
+    visit_candidate_sources, visit_candidate_sources_mut, visit_message_fields,
+    visit_message_fields_mut, visit_output_item_fields, visit_output_item_fields_mut,
+    visit_responses_event_fields, visit_responses_event_fields_mut, visit_tool_descriptions,
+    visit_tool_descriptions_mut, visit_tool_result_strings, visit_tool_result_strings_mut,
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::grpc_method::resolve_grpc_method_path;
@@ -1902,6 +1902,9 @@ impl AiResponseGuard {
                 self.redact_string_value(text, budget);
             }
         }
+        for cited in cited_answer_parts_mut(part) {
+            self.redact_content_part(cited, budget);
+        }
         if let Some(thinking) = part.get_mut("thinking") {
             self.redact_content_value(thinking, budget);
         }
@@ -1937,13 +1940,16 @@ impl AiResponseGuard {
         }
     }
 
-    /// Mirror of `collect_block_citations`.
+    /// Mirror of the citations that `collect_block_side_texts` reads.
     fn redact_block_citations(&self, block: &mut Value, budget: &RedactionBudget) {
-        for citation in block_citations_mut(block) {
-            visit_citation_texts_mut(citation, &mut |text| {
-                self.redact_string_value(text, budget);
-            });
-        }
+        visit_block_citations_mut(block, &mut |text| self.redact_string_value(text, budget));
+    }
+
+    /// Mirror of the Gemini sources that `collect_block_side_texts` reads.
+    fn redact_candidate_sources(&self, candidate: &mut Value, budget: &RedactionBudget) {
+        visit_candidate_sources_mut(candidate, &mut |text| {
+            self.redact_string_value(text, budget);
+        });
     }
 
     fn redact_annotation(&self, annotation: &mut Value, budget: &RedactionBudget) {
@@ -2223,6 +2229,7 @@ impl AiResponseGuard {
                         self.redact_string_value(text, budget);
                     }
                     self.redact_block_side_texts(block, budget);
+                    self.redact_block_citations(block, budget);
                 }
             }
         }
@@ -2260,6 +2267,7 @@ impl AiResponseGuard {
         // three fields `redact_sse_frame` rewrites on the streamed form.
         if let Some(candidates) = json.get_mut("candidates").and_then(Value::as_array_mut) {
             for candidate in candidates {
+                self.redact_candidate_sources(candidate, budget);
                 let parts = candidate
                     .get_mut("content")
                     .and_then(|content| content.get_mut("parts"));
@@ -2759,6 +2767,7 @@ impl AiResponseGuard {
         // frame and still fails closed through the residual re-scan.
         if let Some(candidates) = frame.get_mut("candidates").and_then(Value::as_array_mut) {
             for candidate in candidates {
+                self.redact_candidate_sources(candidate, budget);
                 let Some(parts) = candidate
                     .get_mut("content")
                     .and_then(|content| content.get_mut("parts"))
@@ -6636,9 +6645,9 @@ fn collect_side_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
 }
 
 /// What the tools that the provider ran returned, the code that Gemini ran, and
-/// the passages that Anthropic cites, in the dialects that answer in blocks or
+/// the sources that the answer cites, in the dialects that answer in blocks or
 /// parts: Anthropic `content[]`, Bedrock Converse `output.message.content[]`, and
-/// Gemini `candidates[].content.parts[]`.
+/// Gemini `candidates[].content.parts[]`, whose sources are in the candidate.
 fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     let converse = document
         .get("output")
@@ -6658,17 +6667,21 @@ fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str
     for part in gemini.clone() {
         visit_gemini_tool_json(part, &mut |_, _, value| collect(value, texts));
     }
-    let content = document.get("content").and_then(Value::as_array);
-    for block in content.into_iter().flatten() {
-        collect_block_citations(block, texts);
+    let candidates = document.get("candidates").and_then(Value::as_array);
+    for candidate in candidates.into_iter().flatten() {
+        visit_candidate_sources(candidate, &mut |_, _, text| {
+            texts.push(Cow::Borrowed(text));
+        });
     }
-    for block in [document.get("content"), converse]
+    let blocks = [document.get("content"), converse]
         .into_iter()
         .flatten()
         .filter_map(Value::as_array)
-        .flatten()
-        .chain(gemini)
-    {
+        .flatten();
+    for block in blocks.clone() {
+        visit_block_citations(block, &mut |_, text| texts.push(Cow::Borrowed(text)));
+    }
+    for block in blocks.chain(gemini) {
         visit_tool_output(block, &mut |_, _, value| collect(value, texts));
         for content in tool_output_contents(block) {
             collect_joined_result_parts(content, texts);
@@ -6761,12 +6774,6 @@ fn result_part_text(part: &Value) -> Option<&str> {
 fn collect_part_annotations<'a>(part: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     for annotation in part_annotations(part) {
         collect_annotation(annotation, texts);
-    }
-}
-
-fn collect_block_citations<'a>(block: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
-    for citation in block_citations(block) {
-        visit_citation_texts(citation, &mut |_, text| texts.push(Cow::Borrowed(text)));
     }
 }
 
@@ -6884,7 +6891,7 @@ fn collect_content_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, s
 }
 
 fn collect_content_parts<'a>(parts: &'a [Value], texts: &mut Vec<Cow<'a, str>>) {
-    push_joined_adjacent_texts(parts.iter().map(content_part_text), texts);
+    push_joined_adjacent_texts(answer_parts(parts).map(content_part_text), texts);
     // A reasoning part carries its text under `thinking`: a string (Cohere v2)
     // or nested text parts (Mistral). Rendered apart from the answer, so it is
     // not joined with the text parts beside it.

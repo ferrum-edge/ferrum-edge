@@ -377,10 +377,9 @@ const GEMINI_FUNCTION_RESPONSE: GeminiToolJson = (
     "response",
     ContextKind::ToolResult,
 );
-/// What [`visit_gemini_tool_json`] reads: the result of a function, and the input
-/// and the result of a tool that Google ran.
-const GEMINI_ANSWER_TOOL_JSON: [GeminiToolJson; 3] = [
-    GEMINI_FUNCTION_RESPONSE,
+/// The input and the result of a tool that Google ran. A client sends both back in
+/// the next request.
+const GEMINI_HOSTED_TOOL_JSON: [GeminiToolJson; 2] = [
     (GEMINI_TOOL_CALL_KEYS, "args", ContextKind::ToolArguments),
     (
         GEMINI_TOOL_RESPONSE_KEYS,
@@ -481,9 +480,12 @@ pub fn is_context_block(block: &Value) -> bool {
 /// such shape is visited too, but the result is `false`: the caller still has
 /// to read the block as what its `type` says.
 ///
-/// A block's own prose (`text`), and the tool-call inputs that each plugin
-/// attributes in its own way (`tool_use`, `toolUse`, `functionCall`), are not
-/// visited.
+/// The input and the result of a tool that Google ran are visited the same way:
+/// they never decide what the block is.
+///
+/// A block's own prose (`text`), what it cites, and the tool-call inputs that each
+/// plugin attributes in its own way (`tool_use`, `toolUse`, `functionCall`), are
+/// not visited.
 pub fn visit_context_block<'a>(
     block: &'a Value,
     visit: &mut dyn FnMut(ContextKind, &TextPath<'_>, ContextValue<'a>),
@@ -491,6 +493,9 @@ pub fn visit_context_block<'a>(
     let Some(object) = block.as_object() else {
         return false;
     };
+    for member in GEMINI_HOSTED_TOOL_JSON {
+        visit_gemini_json(object, member, &TextPath::ROOT, visit);
+    }
     let Some(shape) = message_block_shape(object) else {
         return false;
     };
@@ -532,7 +537,8 @@ pub fn visit_gemini_tool_json<'a>(
     visit: &mut dyn FnMut(ContextKind, &TextPath<'_>, ContextValue<'a>),
 ) {
     if let Some(part) = part.as_object() {
-        for member in GEMINI_ANSWER_TOOL_JSON {
+        visit_gemini_json(part, GEMINI_FUNCTION_RESPONSE, &TextPath::ROOT, visit);
+        for member in GEMINI_HOSTED_TOOL_JSON {
             visit_gemini_json(part, member, &TextPath::ROOT, visit);
         }
     }
@@ -838,6 +844,9 @@ pub fn rewrite_context_block(block: &mut Value, rewrite: &mut dyn FnMut(&mut Str
     let Some(object) = block.as_object_mut() else {
         return false;
     };
+    for member in GEMINI_HOSTED_TOOL_JSON {
+        rewrite_gemini_json(object, member, rewrite);
+    }
     let Some(shape) = message_block_shape(object) else {
         return false;
     };
@@ -861,7 +870,8 @@ pub fn rewrite_tool_output(block: &mut Value, rewrite: &mut dyn FnMut(&mut Strin
 /// Rewriting twin of [`visit_gemini_tool_json`].
 pub fn rewrite_gemini_tool_json(part: &mut Value, rewrite: &mut dyn FnMut(&mut String)) {
     if let Some(part) = part.as_object_mut() {
-        for member in GEMINI_ANSWER_TOOL_JSON {
+        rewrite_gemini_json(part, GEMINI_FUNCTION_RESPONSE, rewrite);
+        for member in GEMINI_HOSTED_TOOL_JSON {
             rewrite_gemini_json(part, member, rewrite);
         }
     }

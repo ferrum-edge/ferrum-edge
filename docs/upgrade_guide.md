@@ -74,6 +74,71 @@ remove them from `extraction.response_json_paths` for this purpose. An ordinary 
 have no text to inspect, and the defaults (`on_error: reject` and `fail_on_uninspectable_body: true`)
 refuse it.
 
+### AI plugins read the sources of Bedrock and Gemini answers
+
+**Breaking.** `ai_response_guard` and `ai_semantic_firewall` also read:
+
+| Provider | Now read | Where |
+|---|---|---|
+| Bedrock Converse | the cited parts of the answer in `citationsContent.content[]`, and the `title`, `source` and `sourceContent[].text` of each entry in `citationsContent.citations[]` | buffered answers; a Converse stream is still uninspectable |
+| Gemini, Vertex | in `groundingMetadata` and `citationMetadata` of each candidate: titles and passages of the sources, the searches that the model ran, and the text of the search suggestions. Links and identifiers are left out | buffered and streamed answers |
+
+A match there has the same effect as one in other text. In `ai_response_guard`,
+`max_completion_length` now counts the cited parts of a Bedrock answer. It counts no source.
+
+**You are affected if** your routes use citations of Bedrock, or Gemini with Google Search, Google
+Maps, file search or a Vertex data store, and a rule matches a text of these sources. For example, a
+page that Google Search finds can have a telephone number in its title. `ferrum-edge validate` cannot
+see this.
+
+`ai_semantic_firewall` sends this text to its embedding provider, also in `mode: dry_run`. Check that
+the provider may receive it. Each different text counts towards the limit of 1024 texts in one answer.
+
+**Operator action:**
+
+- If an instance lists `extraction.response_json_paths`, add `$.candidates[*].groundingMetadata` to
+  read the Gemini sources. Without the path nothing changes for Gemini. To leave the sources out of an
+  instance without a list, list the other default paths.
+- The citations of Bedrock belong to `$.output.message.content[*].text`, which also selects the
+  answer. Do not remove that path to leave them out.
+- To see first what your rules match, use `action: warn` in `ai_response_guard` and `mode: dry_run`
+  in `ai_semantic_firewall`, in a test environment.
+
+A Bedrock answer that consists of cited parts alone was refused before, as an answer without readable
+text. It now passes if no rule matches.
+
+### AI plugins read what an earlier answer cites
+
+**Breaking.** A client sends earlier answers back in each request of a conversation. Of these,
+`ai_prompt_shield`, `ai_semantic_firewall` and `ai_request_guard` also read:
+
+| Provider | Now read |
+|---|---|
+| Anthropic | `cited_text`, `document_title`, `title` and `source` of each entry in the `citations[]` of a text block. `ai_request_guard` does not count them, as Anthropic does not count them as input |
+| Bedrock Converse | `citationsContent.content[]`, and the `title`, `source` and `sourceContent[].text` of each entry in `citationsContent.citations[]` |
+| Gemini | `toolCall.args` and `toolResponse.response`, the input and the result of a tool that Google ran. The firewall also reads `toolCall.toolName` |
+
+**You are affected if** a rule matches this text, or if a conversation is now longer than
+`max_prompt_characters`. A match can refuse every later request of a conversation, because the client
+sends the same answer again. With `action: redact`, `ai_prompt_shield` rewrites the text. In
+`citations[]` of Anthropic that changes a passage that the client sends back, so try this first with
+the models that you use. The firewall sends this text to its embedding provider.
+
+A request with one of these member names in another letter case, such as `ToolCall`, is refused with
+400, like the names that the plugins already read.
+
+**Operator action:** none if your rules should apply to this text. If long conversations are refused,
+raise `max_prompt_characters`.
+
+### `ai_tool_governor` refuses input after the end of a streamed call
+
+**Breaking.** In an Anthropic stream, `content_block_stop` ends a tool call, and in a Cohere v2 stream
+`tool-call-end` does. With `mode: enforce`, input for a call after its end makes the call unreadable,
+and it is refused. Both APIs send all input before that event, so their streams are not affected.
+
+**Operator action:** none. If a proxy or a compatible server of yours is refused, send the events in
+the order of the API.
+
 ### `ai_tool_governor` governs custom tool calls of the Responses API
 
 **Breaking.** A `custom_tool_call` item in an answer of the OpenAI Responses API follows the tool

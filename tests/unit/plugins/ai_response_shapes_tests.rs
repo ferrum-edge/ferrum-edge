@@ -2,15 +2,15 @@
 //! the AI response plugins.
 
 use ferrum_edge::plugins::utils::ai_response_shapes::{
-    MessageField, MessageSideText, OutputItemField, RecordField, RecordTextAssembler,
-    block_citations, block_citations_mut, carries_unread_text, is_json_record_stream,
+    CandidateText, MessageField, MessageSideText, OutputItemField, RecordField,
+    RecordTextAssembler, answer_parts, carries_unread_text, is_json_record_stream,
     is_json_records_media_type, looks_like_json, parse_json_records, response_error_message,
     response_error_message_mut, stream_error_message, stream_error_message_mut, stream_frame_array,
-    visit_annotation_texts, visit_annotation_texts_mut, visit_citation_texts,
-    visit_citation_texts_mut, visit_message_fields, visit_message_fields_mut,
-    visit_message_side_texts, visit_output_item_fields, visit_output_item_fields_mut,
-    visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
-    visit_tool_result_strings_mut,
+    visit_annotation_texts, visit_annotation_texts_mut, visit_block_citations,
+    visit_block_citations_mut, visit_candidate_sources, visit_candidate_sources_mut,
+    visit_message_fields, visit_message_fields_mut, visit_message_side_texts,
+    visit_output_item_fields, visit_output_item_fields_mut, visit_tool_descriptions,
+    visit_tool_descriptions_mut, visit_tool_result_strings, visit_tool_result_strings_mut,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -314,54 +314,289 @@ fn an_annotation_names_its_source() {
     }
 }
 
+/// The texts of the sources that `block` cites, with their paths. The rewriting
+/// twin must be handed the same ones.
+fn cited_texts(block: &Value) -> Vec<(String, String)> {
+    let mut read = Vec::new();
+    visit_block_citations(block, &mut |path, text| {
+        read.push((path.to_string(), text.to_string()));
+    });
+    let mut rewritten = Vec::new();
+    visit_block_citations_mut(&mut block.clone(), &mut |text| rewritten.push(text.take()));
+    let texts: Vec<Value> = read.iter().map(|(_, text)| json!(text)).collect();
+    assert_eq!(rewritten, texts, "{block}");
+    read
+}
+
+fn with_paths(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+    expected
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.to_string()))
+        .collect()
+}
+
 #[test]
 fn a_citation_repeats_and_names_its_source() {
-    let block = json!({"type": "text", "text": "x", "citations": [{
+    let anthropic = json!({"type": "text", "text": "x", "citations": [{"title": "z"}, {
         "type": "char_location", "cited_text": "a", "document_title": "b", "title": "c",
         "source": "d", "url": "x", "encrypted_index": "x", "file_id": "x", "document_index": 0
     }]});
-    let [citation] = block_citations(&block) else {
-        panic!("one citation");
-    };
     assert_eq!(
-        block_citations_mut(&mut block.clone()),
-        std::slice::from_ref(citation)
+        cited_texts(&anthropic),
+        with_paths(&[
+            (".citations[0].title", "z"),
+            (".citations[1].cited_text", "a"),
+            (".citations[1].document_title", "b"),
+            (".citations[1].title", "c"),
+            (".citations[1].source", "d"),
+        ])
     );
-    let mut read: Vec<(&str, &str)> = Vec::new();
-    visit_citation_texts(citation, &mut |name, text| read.push((name, text)));
+    // The part of the answer is no source.
+    let converse = json!({"citationsContent": {"content": [{"text": "x"}], "citations": [{
+        "title": "a", "source": "b", "sourceContent": [{"text": "c"}, {"other": "x"}, {"text": "d"}],
+        "location": {"web": {"url": "x", "domain": "x"}}
+    }]}});
     assert_eq!(
-        read,
-        [
-            ("cited_text", "a"),
-            ("document_title", "b"),
-            ("title", "c"),
-            ("source", "d")
-        ]
+        cited_texts(&converse),
+        with_paths(&[
+            (".citationsContent.citations[0].title", "a"),
+            (".citationsContent.citations[0].source", "b"),
+            (".citationsContent.citations[0].sourceContent[0].text", "c"),
+            (".citationsContent.citations[0].sourceContent[2].text", "d"),
+        ])
     );
-    let mut citation = citation.clone();
-    let mut rewritten: Vec<Value> = Vec::new();
-    visit_citation_texts_mut(&mut citation, &mut |value| rewritten.push(value.take()));
-    assert_eq!(rewritten, [json!("a"), json!("b"), json!("c"), json!("d")]);
 
-    for none in [
-        json!({"title": null, "cited_text": 1}),
-        json!({"url": "x"}),
-        json!("x"),
-    ] {
-        visit_citation_texts(&none, &mut |_, text| panic!("{none}: {text}"));
-        visit_citation_texts_mut(&mut none.clone(), &mut |text| panic!("{none}: {text}"));
-    }
     for none in [
         json!({"type": "text", "citations": null}),
         json!({"type": "text", "citations": "x"}),
+        json!({"type": "text", "citations": ["x", {"title": null, "cited_text": 1}, {"url": "x"}]}),
         json!({"type": "text"}),
         // A list of anything else can be called `citations` too.
         json!({"citations": [{"title": "x"}]}),
         json!({"type": "article", "citations": [{"title": "x"}]}),
+        json!({"citationsContent": "x"}),
+        json!({"citationsContent": {"citations": {"title": "x"}}}),
         json!("x"),
     ] {
-        assert!(block_citations(&none).is_empty(), "{none}");
-        assert!(block_citations_mut(&mut none.clone()).is_empty(), "{none}");
+        assert_eq!(cited_texts(&none), [], "{none}");
+    }
+}
+
+/// A cited part continues the text of the part before it, and nothing else in its
+/// block hides it.
+#[test]
+fn the_cited_parts_of_an_answer_are_among_its_other_parts() {
+    let cited = |parts: Value| json!({"citationsContent": {"content": parts}});
+    let mut both = cited(json!([{"text": "e"}]));
+    both["text"] = json!("d");
+    let blocks = [
+        json!({"text": "a"}),
+        cited(json!([{"text": "b"}, {"text": "c"}])),
+        both,
+        json!({"toolUse": {}}),
+        cited(json!([])),
+        json!("f"),
+    ];
+    let texts: Vec<Option<&str>> = answer_parts(&blocks)
+        .map(|part| part.get("text").unwrap_or(part).as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            Some("d"),
+            Some("e"),
+            None,
+            None,
+            Some("f")
+        ]
+    );
+}
+
+/// The texts that say where the answer of `candidate` comes from, with their
+/// paths. The rewriting twin must be handed the same ones.
+fn source_texts(candidate: &Value) -> Vec<(CandidateText, String, String)> {
+    let mut read = Vec::new();
+    visit_candidate_sources(candidate, &mut |path, kind, text| {
+        read.push((kind, path.to_string(), text.to_string()));
+    });
+    let mut rewritten = Vec::new();
+    visit_candidate_sources_mut(&mut candidate.clone(), &mut |text| {
+        rewritten.push(text.as_str().expect("a string").to_string());
+    });
+    let mut texts: Vec<&String> = read.iter().map(|(_, _, text)| text).collect();
+    texts.sort();
+    rewritten.sort();
+    assert_eq!(rewritten.iter().collect::<Vec<_>>(), texts, "{candidate}");
+    read
+}
+
+#[test]
+fn a_gemini_candidate_names_its_sources() {
+    use CandidateText::{AnswerCopy, Source};
+    let candidate = json!({
+        "content": {"parts": [{"text": "x"}, {"text": "Où est-ce ?"}]},
+        "finishMessage": "x",
+        "groundingMetadata": {
+            "webSearchQueries": ["a"],
+            "groundingChunks": [
+                {"web": {"uri": "x", "title": "b", "domain": "x"}},
+                {"image": {"sourceUri": "x", "imageUri": "x", "title": "c", "domain": "x"}},
+                {"retrievedContext": {
+                    "uri": "x", "title": "d", "text": "e", "fileSearchStore": "x", "documentName": "x",
+                    "customMetadata": [{"key": "x", "stringListValue": {"values": ["f"]}}, {"key": "x", "numericValue": 1}]
+                }},
+                {"maps": {"uri": "x", "title": "g", "text": "h", "placeId": "x", "placeAnswerSources": {
+                    "flagContentUri": "x",
+                    "reviewSnippets": [{"reviewId": "x", "googleMapsUri": "x", "title": "i"}]
+                }}}
+            ],
+            "googleMapsWidgetContextToken": "x",
+            "retrievalMetadata": {"googleSearchDynamicRetrievalScore": 0.5},
+            "searchEntryPoint": {"sdkBlob": "x", "renderedContent": "<a href=\"x\">j</a>"}
+        },
+        "citationMetadata": {"citationSources": [{"startIndex": 1, "uri": "x", "license": "x"}], "citations": [{"title": "k"}]}
+    });
+    let mut read = source_texts(&candidate);
+    read.sort_by(|a, b| a.2.cmp(&b.2));
+    let paths: Vec<&str> = read.iter().map(|(_, path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            ".groundingMetadata.webSearchQueries[0]",
+            ".groundingMetadata.groundingChunks[0].web.title",
+            ".groundingMetadata.groundingChunks[1].image.title",
+            ".groundingMetadata.groundingChunks[2].retrievedContext.title",
+            ".groundingMetadata.groundingChunks[2].retrievedContext.text",
+            ".groundingMetadata.groundingChunks[2].retrievedContext.customMetadata[0].stringListValue.values[0]",
+            ".groundingMetadata.groundingChunks[3].maps.title",
+            ".groundingMetadata.groundingChunks[3].maps.text",
+            ".groundingMetadata.groundingChunks[3].maps.placeAnswerSources.reviewSnippets[0].title",
+            ".groundingMetadata.searchEntryPoint.renderedContent",
+            ".citationMetadata.citations[0].title",
+        ]
+    );
+    assert!(read.iter().all(|(kind, _, _)| *kind == Source));
+
+    // Positions count bytes, and a zero is left out.
+    let support = |segment: Value| {
+        let mut candidate = candidate.clone();
+        candidate["groundingMetadata"] = json!({"groundingSupports": [{"segment": segment}]});
+        candidate["citationMetadata"] = Value::Null;
+        source_texts(&candidate)
+    };
+    for (segment, kind) in [
+        (
+            json!({"partIndex": 1, "startIndex": 4, "endIndex": 12, "text": "est-ce ?"}),
+            AnswerCopy,
+        ),
+        (
+            json!({"partIndex": 1, "endIndex": 3, "text": "Où"}),
+            AnswerCopy,
+        ),
+        (json!({"endIndex": 1, "text": "x"}), AnswerCopy),
+        // Not what is there, or not there at all.
+        (
+            json!({"partIndex": 1, "startIndex": 4, "endIndex": 12, "text": "est-ce !"}),
+            Source,
+        ),
+        (
+            json!({"partIndex": 1, "startIndex": 3, "endIndex": 11, "text": "est-ce ?"}),
+            Source,
+        ),
+        (
+            json!({"partIndex": 1, "startIndex": 1, "endIndex": 99, "text": "est-ce ?"}),
+            Source,
+        ),
+        (
+            json!({"partIndex": 1, "startIndex": 9, "endIndex": 2, "text": "est-ce ?"}),
+            Source,
+        ),
+        (json!({"partIndex": 7, "endIndex": 1, "text": "x"}), Source),
+        (json!({"partIndex": -1, "endIndex": 1, "text": "x"}), Source),
+        (
+            json!({"startIndex": "0", "endIndex": 1, "text": "x"}),
+            Source,
+        ),
+        (json!({"text": "x"}), Source),
+    ] {
+        let path = ".groundingMetadata.groundingSupports[0].segment.text";
+        let mut read = support(segment.clone());
+        read.retain(|text| text.1 == path);
+        assert_eq!(read.len(), 1, "{segment}");
+        assert_eq!(read[0].0, kind, "{segment}");
+    }
+    // Only the text of the segment repeats the answer.
+    let mut candidate = candidate.clone();
+    candidate["groundingMetadata"] = json!({"grounding_supports": [
+        {"segment": {"end_index": 1, "text": "x"}, "note": "y"}
+    ]});
+    candidate["citationMetadata"] = Value::Null;
+    let mut kinds: Vec<_> = source_texts(&candidate)
+        .into_iter()
+        .map(|(kind, _, text)| (text, kind))
+        .collect();
+    kinds.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        kinds,
+        [("x".to_string(), AnswerCopy), ("y".to_string(), Source)]
+    );
+
+    for none in [
+        json!({"groundingMetadata": null}),
+        json!({"groundingMetadata": "x", "citationMetadata": ["x"]}),
+        json!({"content": {"parts": [{"text": "x"}]}}),
+        json!("x"),
+    ] {
+        assert_eq!(source_texts(&none), [], "{none}");
+    }
+}
+
+/// The search suggestions are HTML. Only what a page shows is text, and no broken
+/// markup hides any.
+#[test]
+fn the_text_of_search_suggestions_is_read_and_rewritten_in_place() {
+    for (markup, texts, rewritten) in [
+        ("plain", &["plain"][..], "[seen]"),
+        (
+            "<style>\n.a > b { color: #123456 }\n</style>\n<a href=\"x\">one</a> <b>two</b>",
+            &["one", "two"],
+            "<style>\n.a > b { color: #123456 }\n</style>\n<a href=\"x\">[seen]</a> <b>[seen]</b>",
+        ),
+        (
+            "<STYLE media=\"all\">x</STYLE>a",
+            &["a"],
+            "<STYLE media=\"all\">x</STYLE>[seen]",
+        ),
+        ("<styled>a</styled>", &["a"], "<styled>[seen]</styled>"),
+        ("a <b", &["a ", "<b"], "[seen][seen]"),
+        ("<style>a", &["<style>a"], "[seen]"),
+        ("1 < 2 > 0", &["1 ", "< 2 > 0"], "[seen][seen]"),
+        ("<<b>é</b><", &["<", "é", "<"], "[seen]<b>[seen]</b>[seen]"),
+        ("<!-- a -->é", &["é"], "<!-- a -->[seen]"),
+        ("é<br>ü", &["é", "ü"], "[seen]<br>[seen]"),
+        (
+            "<svg><path d=\"M 1 2\"/></svg>\n",
+            &[],
+            "<svg><path d=\"M 1 2\"/></svg>\n",
+        ),
+        ("", &[], ""),
+    ] {
+        let mut candidate =
+            json!({"groundingMetadata": {"searchEntryPoint": {"renderedContent": markup}}});
+        let read: Vec<String> = source_texts(&candidate)
+            .into_iter()
+            .map(|(_, _, text)| text)
+            .collect();
+        assert_eq!(read, texts, "{markup}");
+        visit_candidate_sources_mut(&mut candidate, &mut |text| *text = json!("[seen]"));
+        assert_eq!(
+            candidate["groundingMetadata"]["searchEntryPoint"]["renderedContent"],
+            json!(rewritten),
+            "{markup}"
+        );
     }
 }
 

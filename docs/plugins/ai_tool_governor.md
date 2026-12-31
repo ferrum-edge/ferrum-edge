@@ -125,8 +125,10 @@ the client runs.
 - **Anthropic events.** The type of an event is read from its JSON `type`, or from
   its `event:` line if the JSON has none. A tool block that `message_start` already
   has in `message.content` is governed like one that `content_block_start` opens.
-  A second tool block at the same content-block index makes the batch
-  ungovernable.
+  A second tool block at the same content-block index, or input for a block after
+  its `content_block_stop`, makes the batch ungovernable.
+- **Cohere v2 events.** Input for a call after its `tool-call-end` makes the batch
+  ungovernable too.
 - **Uninspectable events.** An SSE event whose bytes are not valid UTF-8 (even
   in an ignored comment line — a WHATWG client still decodes the event's intact
   `data:` lines), or whose `data:` payload is well-formed JSON nested past the

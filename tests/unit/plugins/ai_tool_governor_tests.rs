@@ -13881,6 +13881,140 @@ async fn cohere_streaming_tool_call_is_released_when_permitted() {
     assert_eq!(out, body.as_bytes());
 }
 
+/// A client may run a call when the event that ends it arrives. Input after that
+/// event is no part of the call, so nobody can say which arguments it has.
+#[tokio::test]
+async fn streaming_input_after_the_end_of_a_call_is_unreadable() {
+    let plugin = make(provider_streaming_config("deny"));
+    let anthropic_input = |index: usize| {
+        let delta = json!({ "type": "input_json_delta", "partial_json": "{\"city\":\"NYC\"}" });
+        json!({ "type": "content_block_delta", "index": index, "delta": delta })
+    };
+    let anthropic_open = |index: usize| {
+        json!({ "type": "content_block_start", "index": index, "content_block": {
+            "type": "tool_use", "id": format!("toolu_{index}"), "name": "get_weather", "input": {}
+        } })
+    };
+    let anthropic_end = |index: usize| json!({ "type": "content_block_stop", "index": index });
+    let cohere = |kind: &str, index: usize, function: Value| {
+        json!({ "type": kind, "index": index, "delta": { "message": { "tool_calls": {
+            "id": format!("tc{index}"), "type": "function", "function": function
+        } } } })
+    };
+    let cohere_open = |index: usize| {
+        cohere(
+            "tool-call-start",
+            index,
+            json!({ "name": "get_weather", "arguments": "" }),
+        )
+    };
+    let cohere_input = |index: usize| {
+        json!({ "type": "tool-call-delta", "index": index, "delta": { "message": { "tool_calls": {
+            "function": { "arguments": "{\"city\":\"NYC\"}" }
+        } } } })
+    };
+    let cohere_end = |index: usize| json!({ "type": "tool-call-end", "index": index });
+
+    let anthropic_last = json!({ "type": "message_stop" });
+    let cohere_last = json!({ "type": "message-end", "delta": { "finish_reason": "TOOL_CALL" } });
+    for (events, last, unreadable) in [
+        (
+            vec![anthropic_open(0), anthropic_input(0), anthropic_end(0)],
+            &anthropic_last,
+            false,
+        ),
+        (
+            vec![anthropic_open(0), anthropic_end(0), anthropic_input(0)],
+            &anthropic_last,
+            true,
+        ),
+        (
+            vec![
+                anthropic_open(0),
+                anthropic_input(0),
+                anthropic_end(0),
+                anthropic_input(0),
+            ],
+            &anthropic_last,
+            true,
+        ),
+        // The end of one call says nothing about another one.
+        (
+            vec![
+                anthropic_open(0),
+                anthropic_open(1),
+                anthropic_end(0),
+                anthropic_input(1),
+                anthropic_end(1),
+            ],
+            &anthropic_last,
+            false,
+        ),
+        (
+            vec![cohere_open(0), cohere_input(0), cohere_end(0)],
+            &cohere_last,
+            false,
+        ),
+        (
+            vec![cohere_open(0), cohere_end(0), cohere_input(0)],
+            &cohere_last,
+            true,
+        ),
+        (
+            vec![
+                cohere_open(0),
+                cohere_input(0),
+                cohere_end(0),
+                cohere_input(0),
+            ],
+            &cohere_last,
+            true,
+        ),
+        (
+            vec![
+                cohere_open(0),
+                cohere_open(1),
+                cohere_end(0),
+                cohere_input(1),
+                cohere_end(1),
+            ],
+            &cohere_last,
+            false,
+        ),
+    ] {
+        let events = [events, vec![last.clone()]].concat();
+        let body = anthropic_events(&events);
+        let records: String = events.iter().map(|event| format!("{event}\n")).collect();
+        for (media_type, body) in [
+            ("text/event-stream", &body),
+            ("application/x-ndjson", &records),
+        ] {
+            let mut headers = HashMap::from([("content-type".into(), media_type.into())]);
+            let result = plugin
+                .on_response_body(
+                    &mut create_test_context(),
+                    200,
+                    &mut headers,
+                    body.as_bytes(),
+                )
+                .await;
+            if unreadable {
+                assert_reject(result, Some(502));
+            } else {
+                assert_continue(result);
+            }
+        }
+        let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+        assert_eq!(terminated, unreadable, "{body}");
+        let out = String::from_utf8_lossy(&out);
+        if unreadable {
+            assert!(!out.contains("get_weather"), "held frames leaked: {out}");
+        } else {
+            assert_eq!(out, body);
+        }
+    }
+}
+
 /// Google SSE: each chunk carries a whole `functionCall`.
 fn gemini_stream(name: &str) -> String {
     format!(

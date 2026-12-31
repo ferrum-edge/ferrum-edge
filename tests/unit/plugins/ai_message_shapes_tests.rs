@@ -189,6 +189,55 @@ fn a_tool_output_is_rewritten_exactly_where_it_is_read() {
     }
 }
 
+/// What a tool that Google ran was asked for and returned is read beside whatever
+/// else a part is. It does not make a block of the part, and inside a tool result
+/// the same names belong to the tool.
+#[test]
+fn hosted_gemini_tools_are_read_beside_the_rest_of_a_part() {
+    for (part, is_block, expected) in [
+        (
+            json!({"toolCall": {"toolType": "x", "args": {"k": "v"}}}),
+            false,
+            vec![seen(ContextKind::ToolArguments, ".toolCall.args", "k\nv")],
+        ),
+        (
+            json!({"text": "x", "tool_response": {"response": {"k": "v"}}}),
+            false,
+            vec![seen(
+                ContextKind::ToolResult,
+                ".tool_response.response",
+                "k\nv",
+            )],
+        ),
+        (
+            json!({
+                "toolResponse": {"response": "v"},
+                "functionResponse": {"name": "x", "response": "w"}
+            }),
+            true,
+            vec![
+                seen(ContextKind::ToolResult, ".toolResponse.response", "v"),
+                seen(ContextKind::ToolResult, ".functionResponse.response", "w"),
+            ],
+        ),
+    ] {
+        assert_eq!(is_context_block(&part), is_block, "{part}");
+        assert_eq!(context_texts(&part), expected, "{part}");
+        assert_twins(
+            &part.to_string(),
+            &part,
+            |part, strings| {
+                visit_context_block(part, &mut |_, _, value| {
+                    value.each_string(&mut |text| strings.push(text.to_string()));
+                });
+            },
+            |part, rewrite| {
+                rewrite_context_block(part, rewrite);
+            },
+        );
+    }
+}
+
 /// What a part of a Gemini answer says about its tools, apart from the function
 /// call and the code, which have readers of their own.
 #[test]

@@ -29,12 +29,12 @@ use super::utils::ai_request_schemas::{
     visit_tool_definitions,
 };
 use super::utils::ai_response_shapes::{
-    JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
-    block_citations, cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
-    is_responses_event, looks_like_json, parse_json_records, part_annotations,
-    response_error_message, stream_frame_array, strip_json_bom, tool_call_values,
-    visit_annotation_texts, visit_citation_texts, visit_message_side_texts,
-    visit_output_item_fields,
+    CandidateText, JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField,
+    RecordTextAssembler, cited_answer_parts, cohere_v1_event_type, is_json_records_media_type,
+    is_model_response_document, is_responses_event, looks_like_json, parse_json_records,
+    part_annotations, response_error_message, stream_frame_array, strip_json_bom, tool_call_values,
+    visit_annotation_texts, visit_block_citations, visit_candidate_sources,
+    visit_message_side_texts, visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -176,6 +176,8 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.candidates[*].content.parts[*].text",
     "$.candidates[*].content.parts[*].functionCall.name",
     "$.candidates[*].content.parts[*].functionCall.args",
+    // The sources of a Gemini answer, and the searches the model ran.
+    "$.candidates[*].groundingMetadata",
     // Anthropic Messages completion — a buffered response, and the document a
     // streamed one is reassembled into by `SseReassembler`.
     "$.content[*].text",
@@ -8207,6 +8209,9 @@ fn extract_known_path(
             prefix,
             segments,
         ),
+        "$.candidates[*].groundingMetadata" => {
+            extract_candidate_sources(json, direction, prefix, segments);
+        }
         // Anthropic Messages non-streaming completion, and the sources it cites.
         "$.content[*].text" => {
             extract_content_block_text(
@@ -8218,7 +8223,13 @@ fn extract_known_path(
                 prefix,
                 segments,
             );
-            extract_block_citations(json, direction, prefix, segments);
+            extract_block_citations(
+                json.get("content"),
+                direction,
+                "$.content",
+                prefix,
+                segments,
+            );
         }
         // Anthropic Messages tool-use blocks, in a buffered response and in the
         // document a streamed response is reassembled into.
@@ -8251,17 +8262,28 @@ fn extract_known_path(
         ),
         // Amazon Bedrock Converse. `output` is an object here, so this cannot
         // collide with the Responses-API `$.output[*].…` array paths above.
-        "$.output.message.content[*].text" => extract_content_block_text(
-            json.get("output")
+        "$.output.message.content[*].text" => {
+            let content = json
+                .get("output")
                 .and_then(|output| output.get("message"))
-                .and_then(|message| message.get("content")),
-            direction,
-            SegmentKind::AssistantMessage,
-            Some("assistant"),
-            "$.output.message.content",
-            prefix,
-            segments,
-        ),
+                .and_then(|message| message.get("content"));
+            extract_content_block_text(
+                content,
+                direction,
+                SegmentKind::AssistantMessage,
+                Some("assistant"),
+                "$.output.message.content",
+                prefix,
+                segments,
+            );
+            extract_block_citations(
+                content,
+                direction,
+                "$.output.message.content",
+                prefix,
+                segments,
+            );
+        }
         "$.output.message.content[*].toolUse.name" => extract_converse_block_field(
             json,
             direction,
@@ -8427,9 +8449,9 @@ fn extract_gemini_contents(
 }
 
 /// Push everything each request part hands the model: its `text`, the tool
-/// result or code it carries, and the `name` and `args` of a `functionCall` the
-/// client replays in its history. Both ProtoJSON spellings of the call are
-/// read, because either reaches the model.
+/// result or code it carries, the `name` and `args` of a `functionCall` the
+/// client replays in its history, and the name of a tool that Google ran. Both
+/// ProtoJSON spellings are read, because either reaches the model.
 fn extract_gemini_prompt_parts(
     parts: Option<&Value>,
     direction: Direction,
@@ -8442,20 +8464,21 @@ fn extract_gemini_prompt_parts(
     for (part_index, part) in one_or_many(parts).iter().enumerate() {
         let part_path = format!("{base_path}[{part_index}]");
         extract_context_block(part, direction, role, Some(&part_path), segments);
-        for key in ["functionCall", "function_call"] {
-            let Some(call) = part.get(key) else {
-                continue;
-            };
-            for (field, field_kind) in [
-                ("name", SegmentKind::ToolCall),
-                ("args", SegmentKind::ToolArguments),
-            ] {
+        for (key, field, field_kind) in [
+            ("functionCall", "name", SegmentKind::ToolCall),
+            ("functionCall", "args", SegmentKind::ToolArguments),
+            ("function_call", "name", SegmentKind::ToolCall),
+            ("function_call", "args", SegmentKind::ToolArguments),
+            ("toolCall", "toolName", SegmentKind::ToolCall),
+            ("tool_call", "tool_name", SegmentKind::ToolCall),
+        ] {
+            if let Some(call) = part.get(key) {
                 extract_text_value(
                     call.get(field),
                     direction,
                     field_kind,
                     role.map(str::to_string),
-                    Some(format!("{base_path}[{part_index}].{key}.{field}")),
+                    Some(format!("{part_path}.{key}.{field}")),
                     segments,
                 );
             }
@@ -8651,11 +8674,11 @@ fn extract_parts_text(
 /// Push the text of each block in a provider content-block array — Anthropic
 /// Messages `content[]` and Bedrock Converse `output.message.content[]`.
 ///
-/// A block contributes its own `text`, and a Converse `guardContent` block its
-/// guarded text. A Converse `toolResult` block and an Anthropic block whose
-/// `type` ends in `tool_result`, which includes the results of the tools that
-/// Anthropic runs, contribute what the tool returned (see
-/// [`extract_tool_output`]). Blocks with none of those (`tool_use`, `image`,
+/// A block contributes its own `text`, a Converse `guardContent` block its guarded
+/// text, and a Converse `citationsContent` block its part of the answer. A Converse
+/// `toolResult` block and an Anthropic block whose `type` ends in `tool_result`,
+/// which includes the results of the tools that Anthropic runs, contribute what the
+/// tool returned (see [`extract_tool_output`]). Blocks with none of those (`tool_use`, `image`,
 /// `reasoning`) are skipped.
 fn extract_content_block_text(
     blocks: Option<&Value>,
@@ -8692,7 +8715,9 @@ fn extract_content_block_text(
                 segments,
             );
         }
-        // Read beside the members above: another member must not hide a result.
+        // Read beside the members above: another member must not hide the rest of
+        // the answer or a result.
+        extract_cited_answer(block, direction, kind, role, &block_path, segments);
         extract_tool_output(block, direction, role, &block_path, segments);
     }
 }
@@ -9046,35 +9071,69 @@ fn extract_output_annotations(
     }
 }
 
-/// Push the passages that an Anthropic answer cites, and the names of their
-/// sources. Like [`extract_output_annotations`], each is a text of its own that is
-/// pushed only where it is cited first.
+/// Push the passages that an Anthropic or a Bedrock Converse answer cites, and the
+/// names of their sources. Like [`extract_output_annotations`], each is a text of
+/// its own that is pushed only where it is cited first.
 fn extract_block_citations(
+    blocks: Option<&Value>,
+    direction: Direction,
+    base_path: &str,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let blocks = blocks.and_then(Value::as_array);
+    for (block_index, block) in blocks.into_iter().flatten().enumerate() {
+        visit_block_citations(block, &mut |path, text| {
+            // As `push_segment` trims it.
+            if !seen.insert(text.trim()) {
+                return;
+            }
+            push_segment(
+                direction,
+                SegmentKind::GenericText,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("{base_path}[{block_index}]{path}"),
+                )),
+                text,
+                segments,
+            );
+        });
+    }
+}
+
+/// Push the titles and passages of the sources of a Gemini answer, and the
+/// searches the model ran. Like [`extract_output_annotations`], each is a text of
+/// its own that is pushed only where it is first. A part of the answer that the
+/// entry of a source repeats is evaluated with the answer.
+fn extract_candidate_sources(
     json: &Value,
     direction: Direction,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
     let mut seen: HashSet<&str> = HashSet::new();
-    let content = json.get("content").and_then(Value::as_array);
-    for (block_index, block) in content.into_iter().flatten().enumerate() {
-        for (index, citation) in block_citations(block).iter().enumerate() {
-            visit_citation_texts(citation, &mut |member, text| {
-                // As `push_segment` trims it.
-                if !seen.insert(text.trim()) {
-                    return;
-                }
-                let path = format!("$.content[{block_index}].citations[{index}].{member}");
-                push_segment(
-                    direction,
-                    SegmentKind::GenericText,
-                    Some("assistant".to_string()),
-                    Some(prefixed_json_path(prefix, path)),
-                    text,
-                    segments,
-                );
-            });
-        }
+    let candidates = json.get("candidates").and_then(Value::as_array);
+    for (candidate_index, candidate) in candidates.into_iter().flatten().enumerate() {
+        visit_candidate_sources(candidate, &mut |path, kind, text| {
+            // As `push_segment` trims it.
+            if kind == CandidateText::AnswerCopy || !seen.insert(text.trim()) {
+                return;
+            }
+            push_segment(
+                direction,
+                SegmentKind::GenericText,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("$.candidates[{candidate_index}]{path}"),
+                )),
+                text,
+                segments,
+            );
+        });
     }
 }
 
@@ -9621,6 +9680,70 @@ fn extract_tool_output(
     });
 }
 
+/// Push the parts of an answer in one Bedrock Converse `citationsContent` block.
+/// `base_path` is called only for a block that holds some.
+fn extract_cited_answer(
+    block: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    role: Option<&str>,
+    base_path: &dyn Fn() -> String,
+    segments: &mut Vec<TextSegment>,
+) {
+    for (index, part) in cited_answer_parts(block).iter().enumerate() {
+        if let Some(text) = part.get("text").and_then(Value::as_str) {
+            push_segment(
+                direction,
+                kind,
+                role.map(str::to_string),
+                Some(format!(
+                    "{}.citationsContent.content[{index}].text",
+                    base_path()
+                )),
+                text,
+                segments,
+            );
+        }
+    }
+}
+
+/// Push what a block of an earlier answer cites: the answer itself in a Bedrock
+/// Converse `citationsContent` block, and the passages and names of the sources.
+/// The sources did not come from the model, so they are documents, as when the
+/// client attached them.
+fn extract_replayed_citations(
+    block: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    role: Option<&str>,
+    base_path: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let base_path = base_path.unwrap_or_default();
+    extract_cited_answer(
+        block,
+        direction,
+        kind,
+        role,
+        &|| base_path.to_string(),
+        segments,
+    );
+    let mut seen: HashSet<&str> = HashSet::new();
+    visit_block_citations(block, &mut |path, text| {
+        // As `push_segment` trims it.
+        if seen.insert(text.trim()) {
+            push_segment(
+                direction,
+                SegmentKind::Document,
+                role.map(str::to_string),
+                Some(format!("{base_path}{path}")),
+                text,
+                segments,
+            );
+        }
+    });
+}
+
 fn context_segment_kind(kind: ContextKind) -> SegmentKind {
     match kind {
         ContextKind::Document => SegmentKind::Document,
@@ -9688,6 +9811,16 @@ fn extract_text_value(
                         push_segment(direction, kind, role.clone(), child_path, text, segments)
                     }
                     Value::Object(object) => {
+                        if direction == Direction::Request {
+                            extract_replayed_citations(
+                                item,
+                                direction,
+                                kind,
+                                role.as_deref(),
+                                child_path.as_deref(),
+                                segments,
+                            );
+                        }
                         let block_type = object.get("type").and_then(Value::as_str);
                         if matches!(
                             block_type,

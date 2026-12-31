@@ -140,7 +140,9 @@ use super::utils::ai_providers::{IntegerControl, parse_integer_control};
 use super::utils::ai_request_schemas::{
     replayed_tool_lists, request_conflict, structured_members, tool_lists,
 };
-use super::utils::ai_response_shapes::TOOL_CALL_WRAPPERS;
+use super::utils::ai_response_shapes::{
+    TOOL_CALL_WRAPPERS, cited_answer_parts, visit_block_citations,
+};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
 use super::utils::json_sniff;
@@ -2317,6 +2319,11 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
             }
         }
         Value::Object(obj) => {
+            // An earlier answer that cites its sources. Beside whatever else the
+            // block is.
+            if obj.contains_key("citationsContent") {
+                count_cited_answer(value, total);
+            }
             // Documents, search results, and tool results re-fed to the model
             // are often the largest text in the turn. They keep it below the
             // block, so they are counted before the arms that return on the
@@ -2364,6 +2371,18 @@ fn count_context_block(block: &Value, total: &mut u64) -> bool {
         add_chars(total, text);
     }
     is_context_block
+}
+
+/// Counts a Bedrock Converse `citationsContent` block that the client replays: the
+/// answer, and the passages and names of its sources.
+///
+/// The `citations[]` of an Anthropic text block are not counted. Anthropic does
+/// not count them as input either: the model reads the documents themselves.
+fn count_cited_answer(block: &Value, total: &mut u64) {
+    for part in cited_answer_parts(block) {
+        count_text_value(Some(part), total);
+    }
+    visit_block_citations(block, &mut |_, text| add_chars(total, text));
 }
 
 /// Counts the tool exchange of a Cohere v1 body or history turn.

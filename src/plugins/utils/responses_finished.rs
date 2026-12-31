@@ -224,7 +224,8 @@ fn visit_annotation<'a>(
             annotation,
             member,
         };
-        let text = Some(Cow::Borrowed(text));
+        // A text that differs only in the white space around it is the same one.
+        let text = Some(Cow::Borrowed(text.trim()));
         push_text(text, SseTextKind::ResponsesToolResult, place, visit);
     });
 }
