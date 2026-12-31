@@ -4312,8 +4312,8 @@ pub async fn run(
 
                                 // These deltas are live, so their cursors move now. A
                                 // failed escalation reload below leaves this tick
-                                // early, and an old cursor would publish the same rows
-                                // again at a higher mesh revision on every poll.
+                                // early, and with an old cursor the next poll would
+                                // publish the same rows again at a higher mesh revision.
                                 advance_published_change_sequences(
                                     &mut last_change_sequences,
                                     &next_sequences,

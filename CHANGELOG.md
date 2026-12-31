@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Mesh updates from a control plane that serves several namespaces.** An update that sent only the changes carried the
-  change number of the changed namespace, not the revision of the whole configuration, which is higher. The mesh data
-  plane then saw new content at a revision it already had, refused it and ended the stream. Affected: mesh data planes
-  that get their configuration over MeshSubscribe from a control plane that reads several namespaces from a database.
-- **A control plane no longer sends the same changes at every poll.** When one namespace had invalid changes and the full
-  reload that follows was refused or failed, the control plane did not remember which changes of the other namespaces it
-  had already sent. It sent them again at every poll, and the mesh revision grew each time.
+- **Mesh updates from a control plane that reads several namespaces from a database.** An update that sent only the changes
+  carried the change number of the changed namespace, not the revision of the whole configuration, which is higher. When
+  the change was a VirtualService TCP or TLS route stored in the database, the mesh data plane saw new content at a
+  revision that it already had, refused it and ended the stream. Control planes with the Kubernetes controller and other
+  changes in the database were not affected.
+- **A control plane no longer sends the same changes twice after a failed full reload.** When invalid changes of one
+  namespace led to a full reload and that reload was refused or failed, the control plane did not remember which changes
+  of the other namespaces it had already sent in that poll. It sent them again at the next poll with a higher mesh
+  revision, and at every poll with `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` set to `1`.
 
 ## [1.7.0] - 2026-12-31
 

@@ -550,8 +550,9 @@ impl MeshGrpcServer {
         bearer_namespaces: Option<&HashSet<String>>,
     ) -> Result<(MeshSlice, Option<MeshConfigUpdate>), Status> {
         let mut candidate = stream_config.clone();
-        // Advance the authoritative revision from the delta's durable change
-        // cursor before the slice is built (issue #2473). `max` guards a peer
+        // Advance the authoritative revision before the slice is built (issue
+        // #2473). On this channel the cursor is the revision of the snapshot
+        // that committed the delta, a sum over namespaces. `max` guards a peer
         // that sent no cursor (0): the per-stream base must never move
         // backwards, or a subscriber would quarantine its own CP's frames.
         //
