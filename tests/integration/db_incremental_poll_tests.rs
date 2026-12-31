@@ -1218,12 +1218,12 @@ async fn full_reload_publishes_when_the_change_watermark_read_fails() {
 /// Proxies provisioned by
 /// [`saturated_change_log_fallback_converges_within_two_poll_cycles`].
 ///
-/// Each proxy insert records one `config_changes` row and each of its two
-/// proxy-scoped plugin configs records two (the plugin row plus the proxy
-/// re-upsert), so 2,100 proxies append 10,500 rows — past the 10,000-row cap
+/// Each proxy insert records one `config_changes` row, each of its two
+/// proxy-scoped plugin configs one more, and the plugin batch records the proxy
+/// once again, so 2,600 proxies append 10,400 rows — past the 10,000-row cap
 /// the test sets, the shape one scale-harness wave produces against the
 /// production cap.
-const SATURATED_BATCH_PROXIES: usize = 2_100;
+const SATURATED_BATCH_PROXIES: usize = 2_600;
 
 fn scale_proxy_plugin_config(
     id: &str,
@@ -1338,7 +1338,7 @@ async fn saturated_change_log_fallback_converges_within_two_poll_cycles() {
     use std::sync::Arc;
 
     let (store, _temp_dir) = sqlite_store().await;
-    // The fixture's 10,500 rows saturate a 10,000-row cap, as a scale wave
+    // The fixture's 10,400 rows saturate a 10,000-row cap, as a scale wave
     // would saturate the production cap (issue #6058 raised it to 100,000).
     let _cap = ChangeLogCap::set("ferrum", 10_000);
     let db: Arc<dyn DatabaseBackend> = Arc::new(store);
