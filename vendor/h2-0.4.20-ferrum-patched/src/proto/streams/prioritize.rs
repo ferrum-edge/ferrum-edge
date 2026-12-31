@@ -54,8 +54,21 @@ pub(super) struct Prioritize {
     /// What `DATA` frame is currently being sent in the codec.
     in_flight_data_frame: InFlightData,
 
+    /// FERRUM PATCH 003: whether the connection must look for queued DATA
+    /// without window.
+    stall_check: StallCheck,
+
     /// The maximum amount of bytes a stream should buffer.
     max_buffer_size: usize,
+}
+
+/// FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StallCheck {
+    Idle,
+    /// Due once the DATA frame in the codec has been written.
+    AfterInFlight,
+    Due,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -100,6 +113,7 @@ impl Prioritize {
             flow,
             last_opened_id: StreamId::ZERO,
             in_flight_data_frame: InFlightData::Nothing,
+            stall_check: StallCheck::Idle,
             max_buffer_size: config.local_max_buffer_size,
         }
     }
@@ -216,6 +230,16 @@ impl Prioritize {
             // don't notify the connection task. Once additional capacity
             // becomes available, the frame will be flushed.
             stream.pending_send.push_back(buffer, frame.into());
+        }
+
+        // FERRUM PATCH 003: the peer can take window back between the caller
+        // reading its capacity and this call. The SETTINGS then found nothing
+        // queued to report, so report it here.
+        if stream.is_send_uncovered() && counts.peer().is_server() {
+            self.request_stall_check();
+            if let Some(task) = task.take() {
+                task.wake();
+            }
         }
 
         Ok(())
@@ -557,6 +581,32 @@ impl Prioritize {
         }
     }
 
+    /// FERRUM PATCH 003: whether the codec is still writing a DATA frame of
+    /// the stream `key`.
+    pub fn is_in_flight(&self, key: store::Key) -> bool {
+        self.in_flight_data_frame == InFlightData::DataFrame(key)
+    }
+
+    /// FERRUM PATCH 003: ask for a stalled-send check now.
+    pub fn request_stall_check(&mut self) {
+        self.stall_check = StallCheck::Due;
+    }
+
+    /// FERRUM PATCH 003: ask for one once the DATA frame in the codec has been
+    /// written.
+    pub fn request_stall_check_after_in_flight(&mut self) {
+        self.stall_check = StallCheck::AfterInFlight;
+    }
+
+    /// FERRUM PATCH 003: whether a check became due since the last call.
+    pub fn take_stall_check(&mut self) -> bool {
+        let due = self.stall_check == StallCheck::Due;
+        if due {
+            self.stall_check = StallCheck::Idle;
+        }
+        due
+    }
+
     pub fn reclaim_written_frame<T, B>(
         &mut self,
         buffer: &mut Buffer<Frame<B>>,
@@ -613,6 +663,11 @@ impl Prioritize {
 
         let mut eos = false;
         let key = frame.payload().stream;
+
+        // FERRUM PATCH 003: the frame a stalled-send check waited for is out.
+        if self.stall_check == StallCheck::AfterInFlight {
+            self.stall_check = StallCheck::Due;
+        }
 
         match mem::replace(&mut self.in_flight_data_frame, InFlightData::Nothing) {
             InFlightData::Nothing => panic!("wasn't expecting a frame to reclaim"),

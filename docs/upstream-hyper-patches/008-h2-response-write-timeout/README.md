@@ -98,13 +98,10 @@ bounds the same pipe on the client side.
   headers are sent, rather than serving a body nothing bounds. Bodiless
   responses are unaffected.
 
-Time the pipe spends waiting on an idle response body with no DATA sitting in
-`h2`'s flow-controlled `pending_send` queue (a slow backend, an SSE stream
-between events) never counts: the timer runs only while a ready chunk is held
-by the pipe or queued DATA remains in `pending_send` with zero assigned
-flow-control window. Patch 004's lazy timer behavior carries over unchanged. A
-stall only records its start, and the single sleep is re-armed at most once per
-bound.
+Time the pipe spends waiting on an idle response body (a slow backend, an SSE
+stream between events) never counts. Patch 004's lazy timer behavior carries
+over unchanged: a stall only records its start, and the single sleep is
+re-armed at most once per bound.
 
 ### Gateway wiring
 
@@ -118,33 +115,45 @@ bound, so one setting means: when the gateway has response bytes to send, a
 client that takes none of them for this long is cut. On HTTP/1.1 and HTTP/2 the
 socket must accept something. On HTTP/2 the stream must also be granted window.
 
-### Flow-controlled queue vs. codec transport buffer
+### DATA h2 already holds
 
-`SendStream::queued_send_state()` from
-[h2 patch 003](../../upstream-h2-patches/003-assigned-send-capacity/README.md)
-exposes `(buffered_send_data, assigned_send_window)` under one lock,
-distinguishing bytes still waiting in `h2`'s flow-controlled `pending_send`
-queue (`buffered > 0`) from bytes `h2` has already moved past flow control
-into its codec (`FramedWrite`, where `buffered == 0`). Bytes already in the
-codec are waiting on transport I/O (bounded below Hyper by the transport write
-timeout), not on HTTP/2 flow control.
+The pipe hands h2 only DATA that assigned window covers, so a body that is
+pending or has ended leaves nothing for the pipe to time. One thing can still
+strand such DATA: the client lowers `SETTINGS_INITIAL_WINDOW_SIZE` before h2
+has framed it. h2 takes the window back and wakes no stream, and a response
+whose body has ended has no task left to wake.
 
-The bound tracks both chunks the pipe still holds AND DATA still sitting in
-`h2`'s flow-controlled `pending_send` queue (`SendBuf::TrackedBuf` /
-`SendBuf::TrackedBytes` paired with `queued_send_state()`,
-`reset_if_no_capacity()`, and `reset_if_queued_stalled()` from
-[h2 patch 003](../../upstream-h2-patches/003-assigned-send-capacity/README.md))
-while `poll_frame` is pending or after `END_STREAM` was queued: if a client
-withholds window or takes it back with `SETTINGS_INITIAL_WINDOW_SIZE` while
-bytes remain held or in `pending_send` (`buffered > 0 && assigned == 0`) and
-makes zero progress for a full bound, the pipe atomically rechecks send credit
-and resets only that stream with `RST_STREAM(CANCEL)` under the `h2` streams
-lock while leaving healthy sibling streams intact. Once `h2` moves all queued
-bytes past flow control into the codec (`buffered == 0`) or while window covers
-them (`assigned > 0`), transport backpressure and an idle backend body never
-trip the bound. When the client's window is no larger than what Hyper has
-already handed to `h2` and the next chunk is held by the pipe, the timer runs
-only while `capacity == 0 && assigned == 0` with zero progress on queued bytes.
+The connection times that case (`Serving::poll_queued_stalls` in
+`src/proto/h2/server.rs`), with two `server::Connection` methods from
+[h2 patch 003](../../upstream-h2-patches/003-assigned-send-capacity/README.md):
+
+- `take_stalled_send_check()` reports that such a SETTINGS left queued DATA
+  without window, or that a response queued DATA just after its window went. It
+  reads one field and takes no lock, and it is all that a connection pays until
+  a client does this. While a check waits for a DATA frame the codec was still
+  writing, it also reports that the frame is out, so a stall counts from there;
+- `reset_stalled_sends()` then resets with `CANCEL` each stream whose queued
+  DATA has had no window for a whole bound, under h2's streams lock, so a
+  `WINDOW_UPDATE` never loses to the bound. It returns when to look again. The
+  connection keeps one sleep for that until window covers all queued DATA.
+
+DATA with window waits only on the transport, which is bounded below hyper, and
+never trips this bound. A stream that carries an accepted CONNECT is no response
+body, so the server exempts it (`SendStream::exempt_from_stall_resets()`).
+
+While the pipe holds a chunk behind DATA h2 still has, `queued_send_state()`
+tells it whether h2 made progress. The timer then runs only while
+`capacity == 0 && assigned == 0` with none, and `reset_if_no_capacity()` checks
+that again under the lock before it resets.
+
+**Do not track DATA per response.** Patch 008 did so at first: every response
+allocated a shared progress tracker, and one whose tail h2 had not yet framed
+when its body ended kept its task, armed a timer, and was woken once more to
+finish. That is nearly every small response under load. On the hosted protocol
+benchmark, HTTP/2 and gRPC throughput at 10 KiB fell by about 3% against the
+direct-backend control when that landed, while HTTP/1.1, WSS and TCP did not
+move. `a_covered_response_ends_at_end_stream_without_a_timer` fails if it comes
+back.
 
 ## Regression tests
 
@@ -174,6 +183,19 @@ h2 client on tokio's paused clock:
 - `a_window_taken_back_briefly_is_not_cut_early`: a window taken back just
   before the pipe's wakeup fires and given back within a bound is never
   reset;
+- `queued_data_while_body_is_pending_resets_only_stalled_stream_on_window_shrink`
+  and `queued_eos_tail_resets_only_stalled_stream_on_window_shrink`: DATA h2
+  holds when the client shrinks its window to zero, behind a pending and an
+  ended body. Only that stream is reset, between one and two bounds later;
+- `a_window_partly_taken_back_still_resets_the_queued_tail`: the shrunken
+  window covers part of the tail. That part arrives, then the stream is reset;
+- `a_queued_tail_whose_window_returns_in_time_is_delivered`: a shrunken window
+  that keeps reopening within the bound delivers the whole tail;
+- `queued_data_while_body_is_pending_with_exact_window_survives_transport_backpressure`
+  and `queued_eos_tail_with_exact_window_survives_transport_backpressure`:
+  covered DATA behind a blocked transport is never reset;
+- `a_covered_response_ends_at_end_stream_without_a_timer`: a response its
+  window covers creates no timer and leaves no task behind;
 - `a_bound_without_a_timer_resets_the_stream`: fail closed.
 
 ```bash
@@ -206,13 +228,11 @@ Before proposing this to hyper:
   required `h2` primitives together. Against stock `h2`,
   `capacity_and_assigned()` falls back to `capacity()` twice (timing a full
   send buffer, which is stricter), `queued_send_state()` falls back to
-  `(usize::MAX, capacity())`, and `reset_if_no_capacity()` /
-  `reset_if_queued_stalled()` fall back to an unlocked `capacity() == 0` check
-  plus `send_reset`. Preserving queued-DATA timeout behavior (distinguishing
-  `pending_send` from codec transport backpressure) and race-free timeout
-  reset/signal ordering requires upstream `h2` equivalents for
-  `queued_send_state()`, `reset_if_no_capacity()`, and
-  `reset_if_queued_stalled()`.
+  `(usize::MAX, capacity(), false)`, `reset_if_no_capacity()` falls back to an
+  unlocked `capacity() == 0` check plus `send_reset`, and the two
+  `server::Connection` methods never report a stall, so DATA stranded inside h2
+  is not bounded. Preserving that bound and race-free reset/signal ordering
+  requires upstream `h2` equivalents.
 - Rewrite patch 004's `let ... else` as noted in its README.
 
 ## Retirement

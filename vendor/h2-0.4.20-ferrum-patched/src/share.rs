@@ -307,20 +307,24 @@ impl<B: Buf> SendStream<B> {
         (capacity as usize, assigned as usize)
     }
 
-    /// FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
-    /// under one acquisition of the streams lock. `buffered_send_data` counts bytes
-    /// still waiting in this stream's flow-controlled `pending_send` queue (excluding
-    /// bytes already moved into the codec after flow-control debit). Queued DATA is
-    /// blocked on flow control only when `buffered_send_data > 0 && assigned_send_window == 0`.
-    pub fn queued_send_state(&self) -> (usize, usize) {
-        let (buffered, assigned) = self.inner.queued_send_state();
-        (buffered, assigned as usize)
+    /// FERRUM PATCH 003: atomic snapshot of
+    /// `(buffered_send_data, assigned_send_window, in_flight)` under one
+    /// acquisition of the streams lock. `buffered_send_data` counts bytes still
+    /// waiting in this stream's flow-controlled `pending_send` queue (excluding
+    /// bytes already moved into the codec after flow-control debit), and
+    /// `in_flight` says whether the codec is still writing such bytes. Queued
+    /// DATA is blocked on flow control only when
+    /// `buffered_send_data > 0 && assigned_send_window == 0`.
+    pub fn queued_send_state(&self) -> (usize, usize, bool) {
+        let (buffered, assigned, in_flight) = self.inner.queued_send_state();
+        (buffered, assigned as usize, in_flight)
     }
 
     /// FERRUM PATCH 003: atomically reset this stream under the streams lock
     /// only if it still has zero send capacity — and, when
     /// `require_zero_assigned` is true, zero assigned flow-control window (both
-    /// unclaimed and total covering queued DATA) plus `buffered_send_data` not
+    /// unclaimed and total covering queued DATA), no DATA frame of it still in
+    /// the codec, plus `buffered_send_data` not
     /// reduced below `expected_buffered`. Invokes `before_reset` under the lock
     /// right before sending `RST_STREAM` so timeout signals are visible before
     /// the reset wakes any response task.
@@ -339,15 +343,11 @@ impl<B: Buf> SendStream<B> {
         )
     }
 
-    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
-    /// only if flow-controlled queued DATA is still present without having
-    /// drained below `expected_buffered` and with zero assigned window
-    /// (`buffered_send_data >= expected_buffered && buffered_send_data > 0 && assigned_send_window == 0`).
-    /// Returns `true` if the reset was issued and `false` if queued bytes
-    /// drained or window opened before locking.
-    pub fn reset_if_queued_stalled(&mut self, reason: Reason, expected_buffered: usize) -> bool {
-        self.inner
-            .reset_if_queued_stalled(reason, expected_buffered)
+    /// FERRUM PATCH 003: leave this stream out of
+    /// [`Connection::reset_stalled_sends`](crate::server::Connection::reset_stalled_sends).
+    /// For a stream that carries a tunnel rather than a response body.
+    pub fn exempt_from_stall_resets(&mut self) {
+        self.inner.exempt_from_stall_resets()
     }
 
     /// Requests to be notified when the stream's capacity increases.
@@ -667,7 +667,7 @@ mod ferrum_assigned_capacity_tests {
     use std::future::{poll_fn, Future};
     use std::pin::Pin;
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// Polls the client connection until `done` holds, letting other tasks
     /// run in between. Bounded by time, never by a fixed poll count.
@@ -754,11 +754,10 @@ mod ferrum_assigned_capacity_tests {
             .send_data(Bytes::from(vec![b'x'; BUFFERED]), false)
             .unwrap();
         assert_eq!(stream.capacity_and_assigned(), (0, RESERVED - BUFFERED));
-        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED));
+        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED, false));
 
         // While queued DATA is covered by assigned window (total_assigned > 0),
-        // neither `reset_if_queued_stalled` nor `reset_if_no_capacity` resets.
-        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, BUFFERED));
+        // `reset_if_no_capacity` does not reset.
         let mut hook_ran = false;
         assert!(!stream.reset_if_no_capacity(Reason::CANCEL, true, Some(BUFFERED), || {
             hook_ran = true;
@@ -773,8 +772,7 @@ mod ferrum_assigned_capacity_tests {
 
     /// `reset_if_no_capacity` checks total assigned window (including window
     /// covering queued DATA) and `expected_buffered`, and runs `before_reset`
-    /// before issuing `RST_STREAM`; `reset_if_queued_stalled` skips reset if
-    /// queued bytes shrank below `expected_buffered`.
+    /// before issuing `RST_STREAM`.
     #[tokio::test]
     async fn atomic_conditional_resets_honor_progress_and_total_assigned_window() {
         const WINDOW: usize = 4096;
@@ -823,7 +821,7 @@ mod ferrum_assigned_capacity_tests {
             .send_data(Bytes::from(vec![b'a'; WINDOW]), false)
             .unwrap();
         assert_eq!(stream.capacity_and_assigned(), (0, 0));
-        assert_eq!(stream.queued_send_state(), (WINDOW, WINDOW));
+        assert_eq!(stream.queued_send_state(), (WINDOW, WINDOW, false));
         let mut hook_ran = false;
         assert!(
             !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(WINDOW), || {
@@ -834,18 +832,14 @@ mod ferrum_assigned_capacity_tests {
         assert!(!hook_ran);
 
         // Drain the first WINDOW bytes and queue more DATA with zero window left.
-        drive_until(&mut conn, || stream.queued_send_state() == (0, 0)).await;
+        drive_until(&mut conn, || stream.queued_send_state() == (0, 0, false)).await;
         stream
             .send_data(Bytes::from(vec![b'b'; 512]), false)
             .unwrap();
-        assert_eq!(stream.queued_send_state(), (512, 0));
+        assert_eq!(stream.queued_send_state(), (512, 0, false));
 
         // If the caller observed a larger queue (e.g. 1024 bytes) before a
         // partial drain brought it to 512, progress occurred: skip reset.
-        assert!(
-            !stream.reset_if_queued_stalled(Reason::CANCEL, 1024),
-            "shrunk queued_send_data must be treated as progress and skip reset"
-        );
         assert!(
             !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(1024), || {
                 hook_ran = true;
@@ -917,7 +911,6 @@ mod ferrum_assigned_capacity_tests {
             hook_ran = true;
         }));
         assert!(!hook_ran);
-        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
         assert_eq!(
             match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
                 Poll::Ready(Ok(r)) => Some(r),
@@ -981,12 +974,220 @@ mod ferrum_assigned_capacity_tests {
             hook_ran = true;
         }));
         assert!(!hook_ran);
-        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
 
         drop(stream);
         drop(client);
         drop(conn);
         let _ = server.await;
+    }
+
+    /// The body every `stranded_tail` response queues, and its first window.
+    const TAIL: usize = 4096;
+    const BOUND: Duration = Duration::from_secs(60);
+
+    type ServerConn = crate::server::Connection<tokio::io::DuplexStream, Bytes>;
+    type ClientConn = crate::client::Connection<tokio::io::DuplexStream, Bytes>;
+
+    fn poll_server(server: &mut ServerConn) -> Option<crate::server::SendResponse<Bytes>> {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        match server.poll_accept(&mut cx) {
+            Poll::Ready(Some(accepted)) => Some(accepted.unwrap().1),
+            Poll::Ready(None) => panic!("the connection closed"),
+            Poll::Pending => None,
+        }
+    }
+
+    fn poll_client(client: &mut ClientConn) {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(Pin::new(client).poll(&mut cx).is_pending());
+    }
+
+    /// The parts of a connection holding one finished response whose DATA is
+    /// still queued, with its `SendStream` gone.
+    struct Stranded {
+        server: ServerConn,
+        client: ClientConn,
+        body: crate::RecvStream,
+        // Keeps the client connection open.
+        _requests: crate::client::SendRequest<Bytes>,
+    }
+
+    impl Stranded {
+        /// The client lowers its stream window from `TAIL` to zero before the
+        /// server writes any of the queued DATA.
+        async fn new(exempt: bool) -> Self {
+            let (mut stranded, mut stream) = Self::open(exempt).await;
+            // Queued while window covers it; the connection then reads the
+            // SETTINGS before it writes the DATA.
+            stream.reserve_capacity(TAIL);
+            assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
+            stream
+                .send_data(Bytes::from(vec![b't'; TAIL]), true)
+                .unwrap();
+            drop(stream);
+            assert!(!stranded.server.take_stalled_send_check());
+            stranded.set_window(0);
+            stranded
+        }
+
+        /// A response whose head the client has, with no DATA queued yet.
+        async fn open(exempt: bool) -> (Self, SendStream<Bytes>) {
+            let (client_io, server_io) = tokio::io::duplex(1 << 20);
+            let (client, server) = tokio::join!(
+                crate::client::Builder::new()
+                    .initial_window_size(TAIL as u32)
+                    .handshake::<_, Bytes>(client_io),
+                crate::server::handshake(server_io),
+            );
+            let (mut requests, mut client) = client.unwrap();
+            let mut server: ServerConn = server.unwrap();
+
+            let request = http::Request::get("https://example.com/")
+                .body(())
+                .unwrap();
+            let (response, _) = requests.send_request(request, true).unwrap();
+            let mut respond = None;
+            for _ in 0..16 {
+                poll_client(&mut client);
+                respond = respond.or(poll_server(&mut server));
+            }
+            let mut stream = respond
+                .expect("the request arrives")
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            if exempt {
+                stream.exempt_from_stall_resets();
+            }
+            assert!(poll_server(&mut server).is_none());
+            poll_client(&mut client);
+            let body = response.await.unwrap().into_body();
+
+            let stranded = Stranded {
+                server,
+                client,
+                body,
+                _requests: requests,
+            };
+            (stranded, stream)
+        }
+
+        fn set_window(&mut self, window: usize) {
+            self.client.set_initial_window_size(window as u32).unwrap();
+            poll_client(&mut self.client);
+            assert!(poll_server(&mut self.server).is_none());
+            // Read what the window let through, and the SETTINGS ACK.
+            poll_client(&mut self.client);
+        }
+
+        fn check(&mut self, now: Instant) -> Option<Instant> {
+            let next = self.server.reset_stalled_sends(now, BOUND, Reason::CANCEL);
+            assert!(poll_server(&mut self.server).is_none());
+            poll_client(&mut self.client);
+            next
+        }
+
+        /// The bytes that arrived since the last call and the reset, if any.
+        fn received(&mut self) -> (usize, Option<Reason>) {
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let mut bytes = 0;
+            loop {
+                match self.body.poll_data(&mut cx) {
+                    Poll::Ready(Some(Ok(data))) => bytes += data.len(),
+                    Poll::Ready(Some(Err(err))) => return (bytes, err.reason()),
+                    Poll::Ready(None) | Poll::Pending => return (bytes, None),
+                }
+            }
+        }
+    }
+
+    /// A finished response has no task left to notice that a SETTINGS took
+    /// its window back. The connection reports it once, and resets the stream
+    /// after a whole bound without window, never sooner.
+    #[tokio::test]
+    async fn a_tail_whose_window_was_taken_back_is_reset_after_the_bound() {
+        let mut tail = Stranded::new(false).await;
+        assert!(tail.server.take_stalled_send_check());
+        assert!(!tail.server.take_stalled_send_check(), "reported once");
+
+        let start = Instant::now();
+        let due = start + BOUND;
+        assert_eq!(tail.check(start), Some(due));
+        assert_eq!(tail.check(due - Duration::from_millis(1)), Some(due));
+        assert_eq!(tail.received(), (0, None));
+
+        assert_eq!(tail.check(due), None);
+        assert_eq!(tail.received(), (0, Some(Reason::CANCEL)));
+    }
+
+    /// Window that comes back ends the stall, and a later stall is timed from
+    /// its own start.
+    #[tokio::test]
+    async fn window_given_back_ends_the_stall_of_a_tail() {
+        let mut tail = Stranded::new(false).await;
+        let start = Instant::now();
+        assert_eq!(tail.check(start), Some(start + BOUND));
+
+        // Window for half the tail, used up at once.
+        tail.set_window(TAIL / 2);
+        let late = start + BOUND * 2;
+        assert_eq!(
+            tail.check(late),
+            Some(late + BOUND),
+            "a new stall, not the end of the first"
+        );
+        assert_eq!(tail.received(), (TAIL / 2, None));
+
+        tail.set_window(TAIL);
+        assert_eq!(tail.check(late + BOUND * 2), None, "nothing is queued");
+        assert_eq!(tail.received(), (TAIL / 2, None));
+    }
+
+    /// Window can be taken back between a producer reading its capacity and
+    /// queueing DATA for it. The SETTINGS then finds nothing to report, so
+    /// queueing the DATA must, and must wake the connection to look.
+    #[tokio::test]
+    async fn data_queued_just_after_its_window_was_taken_back_is_reported() {
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let (mut tail, mut stream) = Stranded::open(false).await;
+        stream.reserve_capacity(TAIL);
+        assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
+        tail.set_window(0);
+        assert!(!tail.server.take_stalled_send_check(), "nothing is queued");
+
+        let woken = Arc::new(Woken(Default::default()));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        assert!(tail.server.poll_accept(&mut cx).is_pending());
+        stream
+            .send_data(Bytes::from(vec![b't'; TAIL]), true)
+            .unwrap();
+        drop(stream);
+        assert!(woken.0.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(tail.server.poll_accept(&mut cx).is_pending());
+        assert!(tail.server.take_stalled_send_check());
+
+        let start = Instant::now();
+        assert_eq!(tail.check(start), Some(start + BOUND));
+        assert_eq!(tail.check(start + BOUND), None);
+        assert_eq!(tail.received(), (0, Some(Reason::CANCEL)));
+    }
+
+    /// A stream that opted out (a tunnel) is neither reported nor reset.
+    #[tokio::test]
+    async fn an_exempt_stream_is_never_reset_for_a_stall() {
+        let mut tail = Stranded::new(true).await;
+        assert!(!tail.server.take_stalled_send_check());
+        let start = Instant::now();
+        for bounds in 0..3 {
+            assert_eq!(tail.check(start + BOUND * bounds), None);
+        }
+        assert_eq!(tail.received(), (0, None));
     }
 
     fn poll_ready_now<B: Buf>(

@@ -13,6 +13,7 @@ use std::task::{Context, Poll, Waker};
 use tokio::io::AsyncWrite;
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 
 #[derive(Debug)]
@@ -33,6 +34,10 @@ where
     /// bit of unsafe code. This optimization has been postponed until it has
     /// been shown to be necessary.
     send_buffer: Arc<SendBuffer<B>>,
+
+    /// FERRUM PATCH 003: `poll_complete` saw that a stalled-send check is due.
+    /// It is kept here so that asking takes no lock.
+    stall_check_due: bool,
 
     _p: ::std::marker::PhantomData<P>,
 }
@@ -124,6 +129,7 @@ where
         Streams {
             inner: Inner::new(peer, config),
             send_buffer: Arc::new(SendBuffer::new()),
+            stall_check_due: false,
             _p: ::std::marker::PhantomData,
         }
     }
@@ -201,6 +207,7 @@ where
             let status = {
                 let mut me = self.inner.lock().unwrap();
                 let status = me.buffer_pending(&self.send_buffer, dst)?;
+                self.stall_check_due |= me.actions.send.take_stall_check();
 
                 // Register the task while holding the same lock used to
                 // observe that all pending frames have been buffered. A
@@ -224,7 +231,9 @@ where
 
             let reclaimed = {
                 let mut me = self.inner.lock().unwrap();
-                me.reclaim_written_frame(&self.send_buffer, dst)
+                let reclaimed = me.reclaim_written_frame(&self.send_buffer, dst);
+                self.stall_check_due |= me.actions.send.take_stall_check();
+                reclaimed
             };
 
             if !reclaimed {
@@ -257,6 +266,73 @@ where
             &mut me.counts,
             &mut me.actions.task,
         )
+    }
+
+    // FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
+    pub fn take_stalled_send_check(&mut self) -> bool {
+        std::mem::take(&mut self.stall_check_due)
+    }
+
+    // FERRUM PATCH 003: see `server::Connection::reset_stalled_sends`.
+    pub fn reset_stalled_sends(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        reason: Reason,
+    ) -> Option<Instant> {
+        // Never ask for a check in the past or right now: a zero bound still
+        // looks again a moment later.
+        let later = now.checked_add(timeout.max(Duration::from_millis(1)));
+        let mut next: Option<Instant> = None;
+        let mut look_at = |at: Option<Instant>| {
+            if let Some(at) = at {
+                next = Some(next.map_or(at, |next| next.min(at)));
+            }
+        };
+
+        let mut me = self.inner.lock().unwrap();
+        let me = &mut *me;
+        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
+        let send_buffer = &mut *send_buffer;
+        let actions = &mut me.actions;
+        let counts = &mut me.counts;
+
+        me.store.for_each(|mut stream| {
+            let (_, assigned, in_flight) = actions.send.queued_send_state(&mut stream);
+            if !stream.is_send_uncovered() || stream.state.is_reset() {
+                stream.send_stalled_since = None;
+                return;
+            }
+            if assigned > 0 {
+                // Part of the queue can still go out, so this is no stall yet.
+                // h2 tells nobody when that window is used up: look again.
+                stream.send_stalled_since = None;
+                look_at(later);
+                return;
+            }
+            if in_flight {
+                // Bytes of this stream are still on their way to the
+                // transport, so the peer has had no chance to answer them.
+                // Time the stall from when they are out.
+                stream.send_stalled_since = None;
+                actions.send.request_stall_check_after_in_flight();
+                look_at(later);
+                return;
+            }
+            let since = *stream.send_stalled_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < timeout {
+                look_at(since.checked_add(timeout));
+                return;
+            }
+            match actions.send_reset(stream, reason, Initiator::User, counts, send_buffer) {
+                Ok(()) => {}
+                Err(crate::proto::error::GoAway { .. }) => {
+                    unreachable!("Initiator::User should not error sending reset");
+                }
+            }
+        });
+
+        next
     }
 
     pub fn apply_local_settings(&mut self, frame: &frame::Settings) -> Result<(), Error> {
@@ -1113,6 +1189,7 @@ where
         let Self {
             inner,
             send_buffer,
+            stall_check_due: _,
             _p,
         } = self;
         DynStreams {
@@ -1170,6 +1247,7 @@ where
         Streams {
             inner: self.inner.clone(),
             send_buffer: self.send_buffer.clone(),
+            stall_check_due: false,
             _p: ::std::marker::PhantomData,
         }
     }
@@ -1443,7 +1521,7 @@ impl<B> StreamRef<B> {
     }
 
     // FERRUM PATCH 003: see `SendStream::queued_send_state`.
-    pub fn queued_send_state(&self) -> (usize, WindowSize) {
+    pub fn queued_send_state(&self) -> (usize, WindowSize, bool) {
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
 
@@ -1455,8 +1533,8 @@ impl<B> StreamRef<B> {
     // FERRUM PATCH 003: atomically check under the streams lock whether the
     // stream still has zero send capacity — and, when `require_zero_assigned`
     // is true, zero assigned flow-control window (both unclaimed and total
-    // covering queued DATA) plus no reduction in `buffered_send_data` below
-    // `expected_buffered` — then invoke `before_reset` (so timeout signals are
+    // covering queued DATA) and no DATA frame of it still in the codec, plus no
+    // reduction in `buffered_send_data` below `expected_buffered` — then invoke `before_reset` (so timeout signals are
     // published before waking the peer/response task) and issue `RST_STREAM`.
     pub fn reset_if_no_capacity(
         &mut self,
@@ -1473,9 +1551,10 @@ impl<B> StreamRef<B> {
             return false;
         }
         let (capacity, unclaimed_assigned) = me.actions.send.capacity_and_assigned(&mut stream);
-        let (buffered, total_assigned) = me.actions.send.queued_send_state(&mut stream);
+        let (buffered, total_assigned, in_flight) = me.actions.send.queued_send_state(&mut stream);
         if capacity > 0
-            || (require_zero_assigned && (unclaimed_assigned > 0 || total_assigned > 0))
+            || (require_zero_assigned
+                && (unclaimed_assigned > 0 || total_assigned > 0 || in_flight))
             || expected_buffered.is_some_and(|exp| buffered < exp)
         {
             return false;
@@ -1495,35 +1574,13 @@ impl<B> StreamRef<B> {
         }
     }
 
-    // FERRUM PATCH 003: atomically check under the streams lock whether
-    // flow-controlled queued DATA is still present without having drained below
-    // `expected_buffered` and with zero assigned window
-    // (`buffered_send_data >= expected_buffered && buffered_send_data > 0 && send_flow.available() == 0`)
-    // before issuing `RST_STREAM`.
-    pub fn reset_if_queued_stalled(&mut self, reason: Reason, expected_buffered: usize) -> bool {
+    // FERRUM PATCH 003: see `SendStream::exempt_from_stall_resets`.
+    pub fn exempt_from_stall_resets(&mut self) {
         let mut me = self.opaque.inner.lock().unwrap();
         let me = &mut *me;
 
         let mut stream = me.store.resolve(self.opaque.key);
-        if stream.state.is_reset() || stream.is_closed() {
-            return false;
-        }
-        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
-        if buffered == 0 || assigned > 0 || buffered < expected_buffered {
-            return false;
-        }
-        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
-        let send_buffer = &mut *send_buffer;
-
-        match me
-            .actions
-            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
-        {
-            Ok(()) => true,
-            Err(crate::proto::error::GoAway { .. }) => {
-                unreachable!();
-            }
-        }
+        stream.send_stall_exempt = true;
     }
 
     /// Request to be notified when the stream's capacity increases

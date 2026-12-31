@@ -17,8 +17,8 @@ need it, and it retires only when neither does (see [Retirement](#retirement)).
 reads the assigned window.
 [Hyper patch 008](../../upstream-hyper-patches/008-h2-response-write-timeout/README.md)
 reads it too, because its server response bound counts only a stream with no
-window assigned, and also uses the queued-DATA state and the stall-checked
-resets.
+window assigned, and also uses the queued-DATA state, the stall-checked reset
+and the connection's stalled-send check.
 
 ## Problem
 
@@ -45,7 +45,8 @@ chunk was split and the frontend response pipe stalled mid-chunk.
 
 [`h2-assigned-send-capacity.patch`](h2-assigned-send-capacity.patch) applies
 after Ferrum's h2 patch 001, against h2 0.4.20. It adds two read-only accessors
-and two lock-atomic conditional reset helpers on `SendStream`:
+and a lock-atomic conditional reset on `SendStream`, and a stalled-send check on
+`server::Connection`:
 
 - `SendStream::capacity_and_assigned()` (`src/share.rs`) returns
   `capacity()` together with the window already assigned to the stream that
@@ -57,20 +58,34 @@ and two lock-atomic conditional reset helpers on `SendStream`:
   evaluate the existing `Stream::capacity` with and without the buffer
   limit.
 - `SendStream::queued_send_state()` (`src/share.rs`) returns an atomic snapshot
-  of `(buffered_send_data, assigned_send_window)` (`stream.buffered_send_data`
-  and `stream.send_flow.available()`) from one acquisition of the streams lock.
-  Once `h2` moves a DATA frame out of `pending_send` into the codec (debiting
-  flow control), `buffered_send_data` drops to zero even if the codec chains
-  the frame under transport backpressure. Hyper patch 008 reads this snapshot
-  to time queued DATA only when `buffered_send_data > 0 && assigned_send_window == 0`.
+  of `(buffered_send_data, assigned_send_window, in_flight)` from one
+  acquisition of the streams lock. Once `h2` moves a DATA frame out of
+  `pending_send` into the codec (debiting flow control), `buffered_send_data`
+  drops even if the codec chains the frame under transport backpressure;
+  `in_flight` (from h2's own `in_flight_data_frame`) says that the codec is
+  still writing one.
 - `SendStream::reset_if_no_capacity(reason, require_zero_assigned, expected_buffered, before_reset)`
-  and `SendStream::reset_if_queued_stalled(reason, expected_buffered)`
-  (`src/share.rs`, `src/proto/streams/streams.rs`) perform the final
+  (`src/share.rs`, `src/proto/streams/streams.rs`) performs the final
   flow-control stall check (including total assigned window covering queued
-  DATA and queued-byte progress), run `before_reset` so client timeout signals
-  are published before waking response tasks, and issue `send_reset(reason)`
-  under a single acquisition of the streams lock, so a concurrent
-  `WINDOW_UPDATE` or partial drain can never lose to a write timeout.
+  DATA, a frame still in the codec and queued-byte progress), runs
+  `before_reset` so client timeout signals are published before waking response
+  tasks, and issues `send_reset(reason)` under a single acquisition of the
+  streams lock, so a concurrent `WINDOW_UPDATE` or partial drain can never lose
+  to a write timeout.
+- `server::Connection::take_stalled_send_check()` (`src/server.rs`) reports that
+  some stream was left with queued DATA that no assigned window covers. The peer
+  causes that by lowering `SETTINGS_INITIAL_WINDOW_SIZE`, for which h2 wakes no
+  producer (it has an open TODO in `Send::apply_remote_settings`). The peer can
+  also do so between a producer reading its capacity and calling `send_data()`,
+  so `send_data()` reports it too, on server connections, and wakes the
+  connection. `poll_complete` copies the flag out under the lock it already
+  holds, so reading it takes none.
+- `server::Connection::reset_stalled_sends(now, timeout, reason)` resets every
+  stream whose queued DATA has had no assigned window for `timeout`, and returns
+  when to call again. The caller supplies the clock. Any window assigned to a
+  stream ends its stall. For a stream with a frame still in the codec, the stall
+  counts from the end of that frame, which `take_stalled_send_check()` reports.
+  `SendStream::exempt_from_stall_resets()` leaves a stream out.
 
 `capacity()`, `reserve_capacity()`, `poll_capacity()`, flow control and
 framing are unchanged.
@@ -85,6 +100,12 @@ by `send_data` before the connection writes it. It waits for the server to
 accept the request and for the assignment to land, bounded by a deadline,
 rather than polling a fixed number of times.
 
+`a_tail_whose_window_was_taken_back_is_reset_after_the_bound`,
+`window_given_back_ends_the_stall_of_a_tail`,
+`data_queued_just_after_its_window_was_taken_back_is_reported` and
+`an_exempt_stream_is_never_reset_for_a_stall` cover the stalled-send check on a
+finished response whose `SendStream` is gone.
+
 ```bash
 cargo test --manifest-path vendor/h2-0.4.20-ferrum-patched/Cargo.toml --lib ferrum_assigned_capacity
 ```
@@ -98,6 +119,8 @@ Ferrum's
 binds the accessor's exact signature, so dropping or changing it breaks the
 gateway's test build instead of silently disabling Hyper patch 005's
 window-aware path.
+`tests/unit/gateway_core/frontend_h2_response_write_stall_tests.rs::vendored_h2_exposes_the_stalled_send_check_hyper_patch_008_runs`
+does the same for the stalled-send check.
 
 ## Retirement
 
@@ -107,5 +130,5 @@ stall-reset semantics (or Hyper adopts an equivalent timeout and coalescing
 implementation). Then remove this lifecycle entry and patch document and
 regenerate `vendor/VENDOR_INTEGRITY.sha256`. Retiring this patch alone is not
 a throughput-only change: Hyper patch 008 relies on `queued_send_state()`,
-`reset_if_no_capacity()`, and `reset_if_queued_stalled()` for timeout
-correctness and race-free stream resets.
+`reset_if_no_capacity()` and the stalled-send check for timeout correctness and
+race-free stream resets.

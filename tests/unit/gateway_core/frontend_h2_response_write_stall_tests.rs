@@ -269,3 +269,21 @@ fn vendored_hyper_util_forwards_the_response_write_timeout() {
         .http2()
         .response_write_timeout(Some(Duration::from_secs(1)));
 }
+
+/// Hyper patch 008 bounds response DATA that h2 already holds, after the client
+/// took its window back, with h2 patch 003's inherent methods. It reaches them
+/// through traits whose fallbacks compile against stock h2 and never report a
+/// stall, so dropping, renaming or changing one would silently leave such a
+/// response unbounded. Binding the exact vendored signatures here makes that
+/// fail the gateway's own test build.
+#[test]
+fn vendored_h2_exposes_the_stalled_send_check_hyper_patch_008_runs() {
+    type Connection = h2::server::Connection<TcpStream, Bytes>;
+    let due: fn(&mut Connection) -> bool = Connection::take_stalled_send_check;
+    let reset: fn(&mut Connection, Instant, Duration, h2::Reason) -> Option<Instant> =
+        Connection::reset_stalled_sends;
+    let queued: fn(&h2::SendStream<Bytes>) -> (usize, usize, bool) =
+        h2::SendStream::<Bytes>::queued_send_state;
+    let exempt: fn(&mut h2::SendStream<Bytes>) = h2::SendStream::<Bytes>::exempt_from_stall_resets;
+    let _ = (due, reset, queued, exempt);
+}

@@ -125,7 +125,7 @@ use http::{HeaderMap, Method, Request, Response};
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fmt, io};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::instrument::{Instrument, Instrumented};
@@ -518,6 +518,38 @@ where
     /// [`SendStream`]: ../struct.SendStream.html
     pub fn poll_closed(&mut self, cx: &mut Context) -> Poll<Result<(), crate::Error>> {
         self.connection.poll(cx).map_err(Into::into)
+    }
+
+    /// FERRUM PATCH 003: whether, since the last call, some stream was left
+    /// with queued DATA that no assigned window covers, or a DATA frame that
+    /// [`reset_stalled_sends`](Self::reset_stalled_sends) was waiting for has
+    /// been written. The owner of the connection then runs that check.
+    ///
+    /// The peer uncovers queued DATA by lowering
+    /// `SETTINGS_INITIAL_WINDOW_SIZE`. h2 wakes no stream task for that, and a
+    /// response whose `SendStream` is gone has none. This reads a plain field
+    /// that polling the connection updates, and takes no lock, so it is cheap
+    /// to call after every poll.
+    pub fn take_stalled_send_check(&mut self) -> bool {
+        self.connection.take_stalled_send_check()
+    }
+
+    /// FERRUM PATCH 003: reset with `reason` every stream whose queued DATA
+    /// has had no assigned send window for `timeout`, and return when to call
+    /// again, or `None` once window covers all queued DATA.
+    ///
+    /// A stall counts from the first call that finds it, or from the end of
+    /// the stream's DATA frame the codec was still writing then. Any window
+    /// assigned to the stream ends it. The check and the reset share one
+    /// acquisition of the streams lock, so a `WINDOW_UPDATE` never loses to
+    /// the timeout.
+    pub fn reset_stalled_sends(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        reason: Reason,
+    ) -> Option<Instant> {
+        self.connection.reset_stalled_sends(now, timeout, reason)
     }
 
     /// Sets the connection to a GOAWAY state.
