@@ -5936,8 +5936,8 @@ paths:
         transaction-log schema graph, and inserts only missing snapshot resources.
         It never clears the intervening write; an invalid combined graph, or a
         missing snapshot HTTP proxy that has the same `listen_path` and
-        `listen_port` as a proxy of the intervening writer and an overlapping
-        host, is rejected before replay. Conflicts between stream proxies are
+        `listen_port` as an HTTP proxy of the intervening writer and an overlapping
+        host, is rejected before replay. Stream proxies on either side are
         not checked there.
 
         On unconditional restores, the recovery snapshot uses a **non-validating
@@ -6162,10 +6162,10 @@ paths:
             best-effort rollback was incomplete. Additive reconciliation rejects
             an invalid combined transaction-log schema graph, or a missing
             snapshot HTTP proxy that has the same `listen_path` and `listen_port`
-            as a proxy of the intervening writer and an overlapping host, before
-            replaying any snapshot resources. It does not check
-            conflicts between stream proxies. Also returned when a stored row/document cannot
-            be decoded for the pre-delete rollback snapshot; that fail-safe
+            as an HTTP proxy of the intervening writer and an overlapping host, before
+            replaying any snapshot resources. Stream proxies
+            on either side are not checked. Also returned when a stored
+            row/document cannot be decoded for the pre-delete rollback snapshot; that fail-safe
             response has `failure_class: data_integrity` and no delete is
             attempted.
           content:
