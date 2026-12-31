@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **BREAKING: `POST /restore` refuses routes that the database cannot store before it deletes anything (#8503).** A payload
-  with an exact host and a wildcard host that covers it on the same `listen_path` (`api.example.com` and `*.example.com`)
+- **BREAKING: `POST /restore` refuses routes that the database cannot store before it deletes anything (issue #8503).** A
+  payload with an exact host and a wildcard host that covers it on the same `listen_path` (`api.example.com` and `*.example.com`)
   passed validation. The restore then cleared the namespace, failed at the import and had to roll back. It now answers
   `400` and changes nothing, and `ferrum-edge validate --backup` reports the pair too. A backup of a gateway in file mode
   can contain such a pair. Standalone MongoDB stored such a payload until now, although the Admin API refuses the pair in

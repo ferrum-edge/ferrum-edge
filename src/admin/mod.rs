@@ -8860,12 +8860,19 @@ async fn persist_payload_resources(
     // A rollback goes on after an error, and its proxy writes do not check
     // references. Proxies that point at upstreams which were just not written
     // would make every later load of the namespace fail.
-    let proxy_graph_blocked = !upstreams_persisted
-        && payload
+    let proxies_blocked = !upstreams_persisted && {
+        let upstream_ids: HashSet<&str> = payload
+            .upstreams
+            .iter()
+            .map(|upstream| upstream.id.as_str())
+            .collect();
+        payload
             .proxies
             .iter()
-            .any(|proxy| proxy.upstream_id.is_some());
-    if proxy_graph_atomic && proxy_graph_blocked && should_continue(&errors) {
+            .filter_map(|proxy| proxy.upstream_id.as_deref())
+            .any(|id| upstream_ids.contains(id))
+    };
+    if proxies_blocked && should_continue(&errors) {
         errors.push(
             "proxies and plugin_configs: not written, because the upstreams they reference \
              could not be written"
@@ -8873,7 +8880,7 @@ async fn persist_payload_resources(
         );
     }
     if proxy_graph_atomic
-        && !proxy_graph_blocked
+        && !proxies_blocked
         && should_continue(&errors)
         && (!payload.proxies.is_empty() || !payload.plugin_configs.is_empty())
     {
@@ -8919,7 +8926,11 @@ async fn persist_payload_resources(
             })
         };
     let mut shared_plugin_configs_persisted = true;
-    if !proxy_graph_atomic && should_continue(&errors) && !early_plugin_configs.is_empty() {
+    if !proxy_graph_atomic
+        && !proxies_blocked
+        && should_continue(&errors)
+        && !early_plugin_configs.is_empty()
+    {
         match db
             .batch_create_plugin_configs(&early_plugin_configs, mode)
             .await
@@ -8934,6 +8945,7 @@ async fn persist_payload_resources(
         }
     }
     if !proxy_graph_atomic
+        && !proxies_blocked
         && shared_plugin_configs_persisted
         && should_continue(&errors)
         && !payload.proxies.is_empty()
@@ -8951,6 +8963,7 @@ async fn persist_payload_resources(
         }
     }
     if !proxy_graph_atomic
+        && !proxies_blocked
         && shared_plugin_configs_persisted
         && should_continue(&errors)
         && !late_plugin_configs.is_empty()
@@ -8968,6 +8981,7 @@ async fn persist_payload_resources(
         }
     }
     if !proxy_graph_atomic
+        && !proxies_blocked
         && shared_plugin_configs_persisted
         && should_continue(&errors)
         && !payload.proxies.is_empty()
