@@ -3311,8 +3311,8 @@ fn every_change_recording_transaction_compacts_after_its_commit() {
             continue;
         };
         transactions += 1;
-        // `and_run` commits before it returns, so its closing parenthesis
-        // separates the callback from the code after the commit.
+        // The transaction runs when the call is awaited, and it is committed
+        // once the error exit after that await is passed.
         let mut depth = 0usize;
         let end = body[start..]
             .find(|c: char| {
@@ -3324,11 +3324,21 @@ fn every_change_recording_transaction_compacts_after_its_commit() {
                 depth == 0
             })
             .expect("the and_run call is closed");
-        let (callback, after_commit) = body[start..].split_at(end);
-        assert!(
-            !callback.contains("compact_config_changes"),
-            "compaction must not run inside the transaction: {callback}"
-        );
+        let (callback, rest) = body[start..].split_at(end);
+        let rest = rest[1..].trim_start();
+        assert!(rest.starts_with(".await"), "not awaited at once: {rest}");
+        let error_exit = ["?", "return Err("]
+            .iter()
+            .filter_map(|exit| rest.find(exit))
+            .min()
+            .expect("a failed transaction leaves the method");
+        let (before_commit, after_commit) = rest.split_at(error_exit);
+        for early in [callback, before_commit] {
+            assert!(
+                !early.contains("compact_config_changes"),
+                "compaction must wait for the confirmed commit: {early}"
+            );
+        }
         if !after_commit.contains("compact_config_changes_best_effort(") {
             without_compaction.push(body.split('(').next().unwrap_or(body));
         }
