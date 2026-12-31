@@ -12217,3 +12217,58 @@ async fn restore_rollback_writes_no_proxies_without_their_upstreams() {
         .expect("Failed to count proxies");
     assert_eq!(proxies, 0);
 }
+
+/// Upstreams are stored in chunks of 1,000. When a later chunk fails, the
+/// proxies whose upstreams are all in an earlier one are still put back.
+#[tokio::test]
+async fn restore_rollback_writes_proxies_whose_upstreams_were_stored() {
+    let (_temp_dir, pool, base_url, token, _shutdown) =
+        restore_fence_test_server("test_restore_rollback_partial_upstreams.db").await;
+    let upstreams: Vec<Value> = (0..=1000)
+        .map(|i| {
+            json!({
+                "id": format!("up-{i:04}"),
+                "targets": [{"host": "localhost", "port": 8080}]
+            })
+        })
+        .collect();
+    let seed = json!({
+        "upstreams": upstreams,
+        "proxies": [{
+            "id": "uses-first",
+            "listen_path": "/first",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080,
+            "upstream_id": "up-0000"
+        }]
+    });
+    let (status, body) = admin_post(&base_url, "/batch", &token, &seed).await;
+    assert_eq!(status, 201, "{body:?}");
+    for (table, id) in [("proxies", "restore-fail"), ("upstreams", "up-1000")] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER fail_{table} BEFORE INSERT ON {table} WHEN NEW.id = '{id}' \
+             BEGIN SELECT RAISE(FAIL, 'injected persistence failure'); END"
+        )))
+        .execute(&pool)
+        .await
+        .expect("Failed to install fault-injection trigger");
+    }
+
+    let payload = restore_fence_failing_import_payload();
+    let (status, body) = admin_post(&base_url, "/restore?confirm=true", &token, &payload).await;
+    assert_eq!(status, 500, "{body:?}");
+    assert_eq!(body["rollback"].as_str(), Some("incomplete"), "{body:?}");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstreams")
+        .fetch_one(&pool)
+        .await
+        .expect("Failed to count upstreams");
+    assert_eq!(stored, 1000, "only the last chunk is missing");
+    let proxies: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM proxies WHERE id IN ('uses-first', 'restore-keep')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("Failed to count proxies");
+    assert_eq!(proxies, 2, "{body:?}");
+}

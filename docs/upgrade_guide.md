@@ -53,8 +53,23 @@ MongoDB stored such a payload.
 **You are affected if** you restore a backup of a file-mode gateway, which can serve such a pair, or
 one from a standalone MongoDB. Running gateways and stored configurations do not change.
 
-**To find such pairs,** run `ferrum-edge validate --backup <file>`. It names both proxies. Give one of
-them another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
+**To find out whether a backup has such pairs,** run this with the environment of the gateway that you
+restore on (`-m cp` for a control plane):
+
+```bash
+ferrum-edge validate -m database --backup backup.json
+```
+
+It reports `Overlapping host+listen_path` for each pair, but it withholds the path and the proxy IDs.
+This lists the proxies that share a `listen_path` and `listen_port`, with their hosts:
+
+```bash
+jq -c '[.proxies[] | select(.listen_path)] | group_by([.listen_path, .listen_port])[]
+  | select(length > 1) | map({id, listen_path, listen_port, hosts})' backup.json
+```
+
+Look for a wildcard host that covers a host of another proxy in the same line. Give one of the two
+another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
 
 ## Upgrading to 1.7.0
 

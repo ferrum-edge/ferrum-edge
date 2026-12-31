@@ -8807,6 +8807,37 @@ pub(crate) fn payload_persist_error_message(error: &anyhow::Error) -> String {
     }
 }
 
+/// Whether every upstream of `payload` that one of its proxies references is
+/// stored. A failed read counts as not stored.
+async fn referenced_upstreams_stored(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    payload: &RestorePayload,
+) -> bool {
+    let written: HashSet<&str> = payload
+        .upstreams
+        .iter()
+        .map(|upstream| upstream.id.as_str())
+        .collect();
+    let referenced: HashSet<&str> = payload
+        .proxies
+        .iter()
+        .filter_map(|proxy| proxy.upstream_id.as_deref())
+        .filter(|id| written.contains(id))
+        .collect();
+    let ids: Vec<String> = referenced.iter().map(|id| id.to_string()).collect();
+    match db.get_upstreams_by_ids(namespace, &ids).await {
+        Ok(stored) => {
+            let stored: HashSet<&str> = stored.iter().map(|u| u.id.as_str()).collect();
+            referenced.is_subset(&stored)
+        }
+        Err(_) => {
+            warn_persistence_failure_redacted("restore_upstream_readback");
+            false
+        }
+    }
+}
+
 async fn persist_payload_resources(
     db: &dyn DatabaseBackend,
     payload: &RestorePayload,
@@ -8859,20 +8890,12 @@ async fn persist_payload_resources(
     let proxy_graph_atomic = db.ensure_atomic_batch_supported().is_ok();
     // A rollback goes on after an error, and its proxy writes do not check
     // references. Proxies that point at upstreams which were just not written
-    // would make every later load of the namespace fail.
-    let proxies_blocked = !upstreams_persisted && {
-        let upstream_ids: HashSet<&str> = payload
-            .upstreams
-            .iter()
-            .map(|upstream| upstream.id.as_str())
-            .collect();
-        payload
-            .proxies
-            .iter()
-            .filter_map(|proxy| proxy.upstream_id.as_deref())
-            .any(|id| upstream_ids.contains(id))
-    };
-    if proxies_blocked && should_continue(&errors) {
+    // would make every later load of the namespace fail. Upstreams commit in
+    // chunks, so a failed write can still have stored the referenced ones.
+    let proxies_blocked = !upstreams_persisted
+        && should_continue(&errors)
+        && !referenced_upstreams_stored(db, namespace, payload).await;
+    if proxies_blocked {
         errors.push(
             "proxies and plugin_configs: not written, because the upstreams they reference \
              could not be written"
