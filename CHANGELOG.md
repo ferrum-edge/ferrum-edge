@@ -22,12 +22,24 @@ Read these points before you upgrade:
 - **Custom tools of the OpenAI Responses API need a key in `ai_tool_governor`.** With
   the default `default_action: deny`, a call without one is refused.
 
+1.7.0 also fixes a security problem of `ai_semantic_firewall` and `ai_semantic_cache` in
+1.6.0 and earlier: see "Security" below. Upgrade if you use one of them.
+
 There are no new `FERRUM_*` settings and no database migration, so a 1.6.0 database
 is used as is. From 1.4.0 or earlier, the migration of 1.5.0 applies: back up the
 database first. ConfigSync revision `12` is unchanged; the build identity becomes
 `1.7.0+configsync.r12`, so mixed `1.6.0`/`1.7.0` CP/DP peers refuse to sync and must
 be upgraded together. Consumers pair Edge `v1.7.0` with `contracts-edge-1.7.0`. See
 [Upgrading to 1.7.0](docs/upgrade_guide.md#upgrading-to-170) for the steps.
+
+### Security
+
+- **One AI request can no longer use up the memory of the gateway**
+  ([GHSA-7qw3-mh9h-85g8](https://github.com/ferrum-edge/ferrum-edge/security/advisories/GHSA-7qw3-mh9h-85g8),
+  high). `ai_semantic_firewall` and `ai_semantic_cache` copied a text that the client chooses, such as the message `role`,
+  once for every part of a message. A request within the body limit could make the gateway allocate many times its own
+  size. Affected are 1.6.0 and earlier, on routes with `ai_semantic_cache`, or with `ai_semantic_firewall` and request
+  inspection. If you cannot upgrade yet, set a lower request body limit on these routes.
 
 ### Changed
 
