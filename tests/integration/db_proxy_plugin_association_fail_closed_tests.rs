@@ -490,6 +490,11 @@ async fn association_with_a_plugin_targeted_at_another_proxy_is_rejected_everywh
         None,
     )
     .expect("the baseline must publish");
+    let published = state.request_epoch.load();
+    let cursor = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("the baseline must have a change cursor");
 
     sqlx::query(
         "INSERT INTO proxy_plugins (namespace, proxy_id, plugin_config_id) VALUES ('ferrum', ?, ?)",
@@ -530,12 +535,20 @@ async fn association_with_a_plugin_targeted_at_another_proxy_is_rejected_everywh
         assert!(!message.contains("X-API-Key"), "{operation}: {message}");
     }
 
-    // A poll reads only the changed rows, so the merged candidate is what gets
-    // refused, and the last good config stays live.
+    // A poll reads only the rows changed since the baseline. The plugin and its
+    // owner are not among them, so the delta alone looks sound and must be
+    // checked against the published config.
     let delta = store
-        .load_incremental_config("ferrum", 0)
+        .load_incremental_config("ferrum", cursor)
         .await
         .expect("the changed rows themselves decode");
+    let changed: Vec<&str> = delta
+        .added_or_modified_proxies
+        .iter()
+        .map(|proxy| proxy.id.as_str())
+        .collect();
+    assert_eq!(changed, ["proxy-2"]);
+    assert!(delta.added_or_modified_plugin_configs.is_empty());
     match state.apply_incremental(delta).await {
         ConfigApplyOutcome::Rejected { errors } => assert!(
             errors
@@ -545,6 +558,10 @@ async fn association_with_a_plugin_targeted_at_another_proxy_is_rejected_everywh
         ),
         other => panic!("the delta must be rejected, got {other:?}"),
     }
+    assert!(
+        std::sync::Arc::ptr_eq(&published, &state.request_epoch.load()),
+        "a rejected delta must leave the last good config live"
+    );
     let live = state.current_config();
     let second = live
         .proxies

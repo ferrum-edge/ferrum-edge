@@ -191,7 +191,7 @@ fn test_proxy_stream_proxy_protocol_rejected_on_http_proxy() {
 /// it on another scheme would let an operator believe the backend receives the
 /// client address when it does not.
 #[test]
-fn test_proxy_backend_proxy_protocol_is_accepted_only_on_tcp_stream_proxies() {
+fn test_config_backend_proxy_protocol_is_accepted_only_on_tcp_stream_proxies() {
     use ferrum_edge::config::types::BackendProxyProtocol;
 
     for (scheme, accepted) in [
@@ -208,23 +208,23 @@ fn test_proxy_backend_proxy_protocol_is_accepted_only_on_tcp_stream_proxies() {
             proxy.listen_path = None;
             proxy.listen_port = Some(5353);
         }
-        assert!(
-            proxy.validate_fields().is_ok(),
-            "{scheme:?} baseline: {:?}",
-            proxy.validate_fields()
-        );
-
-        proxy.backend_proxy_protocol = Some(BackendProxyProtocol::V2);
         proxy.dispatch_kind = DispatchKind::from(scheme);
-        // Admin writes check one proxy; config loads check the whole set.
+        proxy.backend_proxy_protocol = Some(BackendProxyProtocol::V2);
+
+        // Config loads check the whole set, with a rule of their own. The
+        // per-proxy rule has separate tests below for http, udp and tcp.
         let config = GatewayConfig {
             proxies: vec![proxy.clone()],
             ..Default::default()
         };
-        for (path, result) in [
-            ("validate_fields", proxy.validate_fields()),
-            ("validate_stream_proxies", config.validate_stream_proxies()),
-        ] {
+        let mut results = vec![("validate_stream_proxies", config.validate_stream_proxies())];
+        if matches!(
+            scheme,
+            BackendScheme::Https | BackendScheme::Tcps | BackendScheme::Dtls
+        ) {
+            results.push(("validate_fields", proxy.validate_fields()));
+        }
+        for (path, result) in results {
             assert_eq!(result.is_ok(), accepted, "{scheme:?} {path}: {result:?}");
             if let Err(errs) = result {
                 assert!(

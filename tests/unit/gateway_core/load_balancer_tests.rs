@@ -5056,12 +5056,15 @@ fn subset_retry_above_128_targets_honors_exclusion_health_and_subset() {
         "a retry must rotate over the healthy subset survivors only"
     );
 
-    // An additional eligibility rule narrows the same candidate list.
-    let only_host2 = |target: &UpstreamTarget| target.host == "host2" || target.host == "host131";
+    // An additional eligibility rule narrows the same candidate list. It admits
+    // the failed target and one outside the subset, so the rule itself does not
+    // hide a missing exclusion.
+    let eligible =
+        |target: &UpstreamTarget| ["host0", "host2", "host131"].contains(&target.host.as_str());
     for _ in 0..8 {
         assert_eq!(
             retry(
-                RetryCandidateFilter::excluding_eligible(failed, &only_host2),
+                RetryCandidateFilter::excluding_eligible(failed, &eligible),
                 &active
             )
             .as_deref(),
@@ -5200,17 +5203,18 @@ fn min_health_percent_is_evaluated_on_the_winning_locality_tier() {
                 };
                 (0..32)
                     .map(|_| {
-                        LoadBalancerCache::select_target_from(
+                        let selection = LoadBalancerCache::select_target_from(
                             &snapshot,
                             "ferrum",
                             "u1",
                             "",
                             Some(&ctx),
                         )
-                        .expect("a target must be selected")
-                        .target
-                        .host
-                        .clone()
+                        .expect("a target must be selected");
+                        // The all-unhealthy fallback can pick the same hosts as
+                        // a panic readmission, but reports degraded routing.
+                        assert!(!selection.is_fallback, "{} ({path})", case.label);
+                        selection.target.host.clone()
                     })
                     .collect()
             };

@@ -4190,25 +4190,41 @@ fn dpop_plugin(jwks: &serde_json::Value, config_id: &str) -> JwksAuth {
     .expect("inline-JWKS DPoP provider with a declared replay scope")
 }
 
-/// A proof is bound to the request URL. Without a `Host` there is no URL to
-/// compare, so the request must be refused, not matched on the path alone.
+/// A proof is bound to the request URL, whose authority comes from `Host` or,
+/// without one, from `:authority`. With neither there is no URL to compare, so
+/// the request must be refused, not matched on the path alone.
 #[tokio::test]
-async fn dpop_proof_without_a_request_host_is_rejected() {
+async fn dpop_proof_needs_a_host_or_a_matching_authority() {
     let (fixture, jwks) = build_dpop_fixture("dpop-without-host");
     let plugin = dpop_plugin(&jwks, "dpop-without-host");
     let consumer_index = ConsumerIndex::new(&[create_consumer("idp-user")]);
 
-    let mut no_host = dpop_ctx(&fixture);
-    no_host.headers.remove("host");
-    assert_reject_body(
-        plugin.authenticate(&mut no_host, &consumer_index).await,
-        r#"{"error":"DPoP URL mismatch"}"#,
-    );
-    assert!(no_host.authenticated_identity.is_none());
-
-    // The refused attempt must not have spent the proof.
-    let mut with_host = dpop_ctx(&fixture);
-    assert_continue(plugin.authenticate(&mut with_host, &consumer_index).await);
+    // The accepted case comes last: a refused attempt must not spend the proof.
+    for (authority, rejection) in [
+        (None, Some(r#"{"error":"DPoP URL mismatch"}"#)),
+        (
+            Some("other.example.com"),
+            Some(r#"{"error":"DPoP validation failed"}"#),
+        ),
+        (Some("example.com"), None),
+    ] {
+        let mut ctx = dpop_ctx(&fixture);
+        ctx.headers.remove("host");
+        if let Some(authority) = authority {
+            ctx.headers
+                .insert(":authority".to_string(), authority.to_string());
+        }
+        let result = plugin.authenticate(&mut ctx, &consumer_index).await;
+        match rejection {
+            Some(body) => assert_reject_body(result, body),
+            None => assert_continue(result),
+        }
+        assert_eq!(
+            ctx.authenticated_identity.is_some(),
+            rejection.is_none(),
+            "{authority:?}"
+        );
+    }
 }
 
 #[tokio::test]

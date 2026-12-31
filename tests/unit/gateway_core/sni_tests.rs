@@ -987,9 +987,10 @@ fn cut_dtls_client_hello(full: &[u8], body_len: usize, total_len: usize) -> Vec<
 
 /// `NoSni` sends a client to the catch-all proxy, so only a hello that really
 /// has no `server_name` may produce it. Cut a hello that does have one at every
-/// byte and check that no cut reaches the catch-all.
+/// byte. One cut is such a hello: a whole message that ends right before the
+/// extension block, which is optional. Every other cut must be refused.
 #[test]
-fn test_extract_sni_dtls_cut_hello_never_reaches_the_catch_all() {
+fn test_extract_sni_dtls_cut_hello_is_no_sni_only_without_an_extension_block() {
     // supported_groups before the name, so cuts also land inside and between
     // extensions ahead of it.
     let mut extensions = dtls_extension(0x000a, &[0x00, 0x02, 0x00, 0x1d]);
@@ -1006,8 +1007,7 @@ fn test_extract_sni_dtls_cut_hello_never_reaches_the_catch_all() {
     );
 
     for cut in 0..body_len {
-        // Presented as a whole message. With the extension block gone entirely
-        // the remaining bytes are a valid hello that has no name.
+        // Presented as a whole message.
         let expected = if cut == extensions_at {
             DtlsSniResult::NoSni
         } else {

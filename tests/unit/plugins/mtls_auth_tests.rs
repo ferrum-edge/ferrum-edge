@@ -699,13 +699,23 @@ async fn test_mtls_auth_san_email_uses_only_the_first_email_and_matches_exactly(
     let email = |value: &str| rcgen::SanType::Rfc822Name(value.try_into().unwrap());
     let dns = |value: &str| rcgen::SanType::DnsName(value.try_into().unwrap());
     let plugin = MtlsAuth::new(&json!({"cert_field": "san_email"})).unwrap();
-    let index = ConsumerIndex::new(&[create_mtls_consumer("c1", "alice", "alice@example.com")]);
+    // The DNS SAN below names a consumer too, so falling back to it would show.
+    let index = ConsumerIndex::new(&[
+        create_mtls_consumer("c1", "alice", "alice@example.com"),
+        create_mtls_consumer("c2", "mail", "mail.example.com"),
+    ]);
 
     for (label, cn, sans, accepted) in [
         (
             "email after a DNS name",
             "unused-cn",
             vec![dns("mail.example.com"), email("alice@example.com")],
+            true,
+        ),
+        (
+            "matching email is first of two",
+            "unused-cn",
+            vec![email("alice@example.com"), email("mallory@example.com")],
             true,
         ),
         (
@@ -721,7 +731,7 @@ async fn test_mtls_auth_san_email_uses_only_the_first_email_and_matches_exactly(
             false,
         ),
         (
-            "identity only in the CN",
+            "identity in the CN and a DNS name that has a consumer",
             "alice@example.com",
             vec![dns("mail.example.com")],
             false,
@@ -735,7 +745,11 @@ async fn test_mtls_auth_san_email_uses_only_the_first_email_and_matches_exactly(
         } else {
             assert_reject(result, Some(401));
         }
-        assert_eq!(ctx.identified_consumer.is_some(), accepted, "{label}");
+        assert_eq!(
+            ctx.identified_consumer.as_ref().map(|c| c.id.as_str()),
+            accepted.then_some("c1"),
+            "{label}"
+        );
     }
 }
 
