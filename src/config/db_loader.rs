@@ -8523,34 +8523,21 @@ impl DatabaseStore {
         operation: &str,
     ) -> Result<(), anyhow::Error> {
         self.lock_config_change_sequence_tx(tx, namespace).await?;
-        self.insert_config_change_row_tx(tx, namespace, resource_type, resource_id, operation)
-            .await
-    }
-
-    /// Insert one change row WITHOUT taking the namespace change-sequence
-    /// lock.
-    ///
-    /// Only for callers that already hold [`Self::lock_config_change_sequences_tx`]
-    /// for `namespace` in this transaction (the batch insert helpers, whose
-    /// callers lock every item's namespace in sorted order first). Re-taking
-    /// the lock per row cost an upsert plus `SELECT ... FOR UPDATE` (or an
-    /// SQLite `UPDATE`) for every one of up to thousands of rows (issue
-    /// #7209). Everyone else uses [`Self::record_config_change_tx`].
-    async fn insert_config_change_row_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        namespace: &str,
-        resource_type: &str,
-        resource_id: &str,
-        operation: &str,
-    ) -> Result<(), anyhow::Error> {
         self.insert_config_change_rows_tx(tx, resource_type, operation, &[(namespace, resource_id)])
             .await
     }
 
-    /// [`Self::insert_config_change_row_tx`] for several `(namespace,
-    /// resource_id)` pairs, under the same lock requirement. Rows take their
-    /// sequence in slice order.
+    /// Insert one change row per `(namespace, resource_id)` pair WITHOUT taking
+    /// the namespace change-sequence lock. Rows take their sequence in slice
+    /// order.
+    ///
+    /// Only for callers that already hold [`Self::lock_config_change_sequences_tx`]
+    /// for every namespace in this transaction: the batch insert helpers, whose
+    /// callers lock every item's namespace in sorted order first, and the
+    /// namespace clear and rename. Re-taking the lock per row cost an upsert
+    /// plus `SELECT ... FOR UPDATE` (or an SQLite `UPDATE`) for every one of up
+    /// to thousands of rows (issue #7209). Everyone else uses
+    /// [`Self::record_config_change_tx`].
     async fn insert_config_change_rows_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
@@ -9093,18 +9080,14 @@ impl DatabaseStore {
                 .execute(&mut **tx)
                 .await?;
 
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &proxy.namespace,
-                "proxy",
-                &proxy.id,
-                "upsert",
-            )
-            .await?;
             touched_namespaces.insert(proxy.namespace.clone());
         }
-
-        Ok(())
+        let changes: Vec<(&str, &str)> = proxies
+            .iter()
+            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+            .collect();
+        self.insert_config_change_rows_tx(&mut *tx, "proxy", "upsert", &changes)
+            .await
     }
 
     pub async fn batch_attach_proxy_plugins(
@@ -9165,7 +9148,8 @@ impl DatabaseStore {
         let touch_proxy_sql =
             self.q("UPDATE proxies SET updated_at = ? WHERE id = ? AND namespace = ?");
         let mut seen = HashSet::new();
-        let mut touched_proxies: HashSet<(&str, &str)> = HashSet::new();
+        // `(namespace, id)`, ordered so the change log does not depend on hashing.
+        let mut touched_proxies: BTreeSet<(&str, &str)> = BTreeSet::new();
         for proxy in proxies {
             for assoc in &proxy.plugins {
                 // Proxy and plugin-config ids are unique per namespace only, so
@@ -9193,22 +9177,23 @@ impl DatabaseStore {
                     .bind(&assoc.plugin_config_id)
                     .execute(&mut **tx)
                     .await?;
-                touched_proxies.insert((proxy.id.as_str(), proxy.namespace.as_str()));
+                touched_proxies.insert((proxy.namespace.as_str(), proxy.id.as_str()));
                 touched_namespaces.insert(proxy.namespace.clone());
             }
         }
         if !touched_proxies.is_empty() {
             let touch_ts = crate::time_compat::UtcTimestamp::now().to_rfc3339();
-            for (proxy_id, namespace) in touched_proxies {
+            for (namespace, proxy_id) in &touched_proxies {
                 sqlx::query(&touch_proxy_sql)
                     .bind(&touch_ts)
-                    .bind(proxy_id)
-                    .bind(namespace)
+                    .bind(*proxy_id)
+                    .bind(*namespace)
                     .execute(&mut **tx)
                     .await?;
-                self.insert_config_change_row_tx(&mut *tx, namespace, "proxy", proxy_id, "upsert")
-                    .await?;
             }
+            let changes: Vec<(&str, &str)> = touched_proxies.into_iter().collect();
+            self.insert_config_change_rows_tx(&mut *tx, "proxy", "upsert", &changes)
+                .await?;
         }
         Ok(())
     }
@@ -9439,6 +9424,9 @@ impl DatabaseStore {
             "INSERT INTO proxy_plugins (namespace, proxy_id, plugin_config_id) VALUES (?, ?, ?)",
         );
 
+        // Each proxy that gains an association, once, in first-seen order.
+        let mut attached_proxies: Vec<(&str, &str)> = Vec::new();
+        let mut attached_proxies_seen: HashSet<(&str, &str)> = HashSet::new();
         for pc in configs {
             let config_json = serde_json::to_string(&pc.config)?;
             let scope_str = match pc.scope {
@@ -9469,27 +9457,20 @@ impl DatabaseStore {
                     .bind(&pc.id)
                     .execute(&mut **tx)
                     .await?;
-                self.insert_config_change_row_tx(
-                    &mut *tx,
-                    &pc.namespace,
-                    "proxy",
-                    proxy_id,
-                    "upsert",
-                )
-                .await?;
+                if attached_proxies_seen.insert((pc.namespace.as_str(), proxy_id)) {
+                    attached_proxies.push((pc.namespace.as_str(), proxy_id));
+                }
             }
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &pc.namespace,
-                "plugin_config",
-                &pc.id,
-                "upsert",
-            )
-            .await?;
             touched_namespaces.insert(pc.namespace.clone());
         }
-
-        Ok(())
+        self.insert_config_change_rows_tx(&mut *tx, "proxy", "upsert", &attached_proxies)
+            .await?;
+        let changes: Vec<(&str, &str)> = configs
+            .iter()
+            .map(|pc| (pc.namespace.as_str(), pc.id.as_str()))
+            .collect();
+        self.insert_config_change_rows_tx(&mut *tx, "plugin_config", "upsert", &changes)
+            .await
     }
 
     /// Batch-create multiple upstreams, chunked into transactions of
@@ -9599,18 +9580,14 @@ impl DatabaseStore {
                 .bind(upstream.updated_at.to_rfc3339())
                 .execute(&mut **tx)
                 .await?;
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &upstream.namespace,
-                "upstream",
-                &upstream.id,
-                "upsert",
-            )
-            .await?;
             touched_namespaces.insert(upstream.namespace.clone());
         }
-
-        Ok(())
+        let changes: Vec<(&str, &str)> = upstreams
+            .iter()
+            .map(|upstream| (upstream.namespace.as_str(), upstream.id.as_str()))
+            .collect();
+        self.insert_config_change_rows_tx(&mut *tx, "upstream", "upsert", &changes)
+            .await
     }
 
     /// Persist an entire validated batch graph in one transaction.
@@ -10090,20 +10067,15 @@ impl DatabaseStore {
         // Every row below is in this one namespace: take its change-sequence
         // lock once instead of once per deleted resource (issue #7209).
         self.lock_config_change_sequence_tx(tx, namespace).await?;
-        for id in proxy_ids {
-            self.insert_config_change_row_tx(tx, namespace, "proxy", &id, "delete")
-                .await?;
-        }
-        for id in plugin_config_ids {
-            self.insert_config_change_row_tx(tx, namespace, "plugin_config", &id, "delete")
-                .await?;
-        }
-        for id in consumer_ids {
-            self.insert_config_change_row_tx(tx, namespace, "consumer", &id, "delete")
-                .await?;
-        }
-        for id in upstream_ids {
-            self.insert_config_change_row_tx(tx, namespace, "upstream", &id, "delete")
+        for (resource_type, ids) in [
+            ("proxy", &proxy_ids),
+            ("plugin_config", &plugin_config_ids),
+            ("consumer", &consumer_ids),
+            ("upstream", &upstream_ids),
+        ] {
+            let changes: Vec<(&str, &str)> =
+                ids.iter().map(|id| (namespace, id.as_str())).collect();
+            self.insert_config_change_rows_tx(tx, resource_type, "delete", &changes)
                 .await?;
         }
         self.compact_config_changes_tx(tx, namespace).await?;
@@ -11505,6 +11477,7 @@ impl DatabaseStore {
         // an `upsert` under the new one. Historical `config_changes` rows and
         // the old name's `config_change_retention` floor stay put — the
         // tombstones we just wrote live under the old name and still need it.
+        // The caller holds the change-sequence locks of both names.
         for (resource_type, table) in [
             ("proxy", "proxies"),
             ("consumer", "consumers"),
@@ -11515,10 +11488,10 @@ impl DatabaseStore {
             let ids = self
                 .select_resource_ids_tx(tx, table, new_name, None, false)
                 .await?;
-            for id in ids {
-                self.record_config_change_tx(tx, current_name, resource_type, &id, "delete")
-                    .await?;
-                self.record_config_change_tx(tx, new_name, resource_type, &id, "upsert")
+            for (namespace, operation) in [(current_name, "delete"), (new_name, "upsert")] {
+                let changes: Vec<(&str, &str)> =
+                    ids.iter().map(|id| (namespace, id.as_str())).collect();
+                self.insert_config_change_rows_tx(tx, resource_type, operation, &changes)
                     .await?;
             }
         }
