@@ -3304,19 +3304,37 @@ fn transactional_bulk_writes_record_their_changes_in_batches() {
     );
     assert!(recorder.contains(".insert_many(docs)"));
 
-    for (marker, batches) in [
+    // Trust bundles and API specs are one record each and keep the single form.
+    for (marker, batches, singles) in [
+        (
+            "        async fn write_atomic_batch_graph_in_session(",
+            1,
+            1,
+        ),
         (
             "        async fn attach_proxy_scoped_plugin_configs_in_session(",
             1,
+            0,
+        ),
+        ("        async fn mutate_deployment_in_session(", 1, 1),
+        (
+            "        async fn rename_namespace_documents_in_session(",
+            2,
+            2,
         ),
         (
             "        async fn delete_all_namespace_resources_in_session(",
             1,
+            0,
         ),
-        ("        async fn batch_create_proxies_without_plugins(", 1),
-        ("        async fn batch_create_consumers(", 1),
-        ("        async fn batch_create_plugin_configs(", 1),
-        ("        async fn batch_create_upstreams(", 1),
+        (
+            "        async fn batch_create_proxies_without_plugins(",
+            1,
+            0,
+        ),
+        ("        async fn batch_create_consumers(", 1, 0),
+        ("        async fn batch_create_plugin_configs(", 1, 0),
+        ("        async fn batch_create_upstreams(", 1, 0),
     ] {
         let body = mongo_fn_body(marker);
         assert_eq!(
@@ -3325,9 +3343,10 @@ fn transactional_bulk_writes_record_their_changes_in_batches() {
             batches,
             "{marker}"
         );
-        assert!(
-            !body.contains("record_config_change_in_session("),
-            "{marker} records a change per resource"
+        assert_eq!(
+            body.matches("record_config_change_in_session(").count(),
+            singles,
+            "{marker}"
         );
     }
 }

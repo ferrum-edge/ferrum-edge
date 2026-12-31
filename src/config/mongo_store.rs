@@ -297,7 +297,7 @@ mod inner {
         current_name: &'a str,
         new_name: &'a str,
         resource_type: &'a str,
-        ids: &'a [String],
+        ids: &'a HashSet<String>,
     ) -> Vec<ConfigChangeWrite<'a>> {
         ids.iter()
             .flat_map(|id| {
@@ -8741,11 +8741,6 @@ mod inner {
                     index + 1,
                 )?;
             }
-            self.record_config_changes_batch_in_session(
-                &mut *session,
-                &config_change_writes(&plan.consumer_changes, "consumer", "upsert"),
-            )
-            .await?;
 
             Self::check_atomic_batch_fault_in_session(plan.fault, AtomicBatchPhase::Upstreams, 0)?;
             for (index, chunk) in plan.upstream_docs.chunks(plan.chunk_size).enumerate() {
@@ -8760,11 +8755,6 @@ mod inner {
                     index + 1,
                 )?;
             }
-            self.record_config_changes_batch_in_session(
-                &mut *session,
-                &config_change_writes(&plan.upstream_changes, "upstream", "upsert"),
-            )
-            .await?;
 
             Self::check_atomic_batch_fault_in_session(plan.fault, AtomicBatchPhase::Proxies, 0)?;
             self.ensure_batch_proxy_admission_guards_in_session(
@@ -8784,11 +8774,6 @@ mod inner {
                     index + 1,
                 )?;
             }
-            self.record_config_changes_batch_in_session(
-                &mut *session,
-                &config_change_writes(&plan.proxy_changes, "proxy", "upsert"),
-            )
-            .await?;
 
             Self::check_atomic_batch_fault_in_session(
                 plan.fault,
@@ -8807,11 +8792,20 @@ mod inner {
                     index + 1,
                 )?;
             }
-            self.record_config_changes_batch_in_session(
-                &mut *session,
-                &config_change_writes(&plan.plugin_config_changes, "plugin_config", "upsert"),
-            )
-            .await?;
+            // One counter update for all four kinds, after every insert.
+            let changes: Vec<ConfigChangeWrite<'_>> = [
+                ("consumer", &plan.consumer_changes),
+                ("upstream", &plan.upstream_changes),
+                ("proxy", &plan.proxy_changes),
+                ("plugin_config", &plan.plugin_config_changes),
+            ]
+            .into_iter()
+            .flat_map(|(resource_type, written)| {
+                config_change_writes(written, resource_type, "upsert")
+            })
+            .collect();
+            self.record_config_changes_batch_in_session(&mut *session, &changes)
+                .await?;
 
             // MongoDB embeds plugin associations in the proxy document, so a
             // proxy's own `plugins` list was written with the proxy above. A
@@ -9418,7 +9412,7 @@ mod inner {
                 .delete_many(ns_filter)
                 .session(&mut *session)
                 .await?;
-            let consumer_plain_ids: Vec<String> =
+            let consumer_plain_ids: HashSet<String> =
                 consumers.iter().map(|(_, suffix)| suffix.clone()).collect();
             let consumer_doc_ids: Vec<String> = consumers.into_iter().map(|(id, _)| id).collect();
             let identity_doc_ids: Vec<String> =

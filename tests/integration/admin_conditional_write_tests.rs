@@ -5353,8 +5353,6 @@ async fn add_hand_added_deployment_association(base: &str, namespace: &str, prox
     assert_eq!(updated.status, 200, "{}", updated.body);
 }
 
-/// MongoDB can retain a spec after a partial/out-of-band proxy deletion. SQL's
-/// baseline foreign keys cascade that spec, so exercise the actual orphan here.
 /// The replica-set bulk writes reserve their change sequences in one step. The
 /// records must still be one per resource, in write order, on consecutive
 /// sequences that end at the counter, so the next write continues after them.
@@ -5438,6 +5436,8 @@ async fn assert_mongo_bulk_change_records(db: &dyn DatabaseBackend, raw: &mongod
     assert!(counter.get_i64("sequence").unwrap() >= *sequences.last().unwrap());
 }
 
+/// MongoDB can retain a spec after a partial/out-of-band proxy deletion. SQL's
+/// baseline foreign keys cascade that spec, so exercise the actual orphan here.
 async fn assert_mongo_orphaned_spec_refused(db: Arc<dyn DatabaseBackend>, raw: &mongodb::Database) {
     use ferrum_edge::config::types::Consumer;
     use mongodb::bson::{Document, doc};
