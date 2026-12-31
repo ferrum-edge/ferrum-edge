@@ -80,20 +80,24 @@ frames.
 
 ## Measured effect
 
-A prototype with an 8 KiB and a 32 KiB arm in one binary, run side by side in an
-arm64 Linux VM (200 streams, TLS on both legs, mean change ± standard error):
+Run side by side in an arm64 Linux VM (200 streams, TLS on both legs, mean
+change ± standard error), the patched gateway against `main`:
 
 | Payload | Throughput | Gateway CPU per request |
 |---|---|---|
-| HTTP/2, 10 KiB | +1.9% ±0.3 | -3.0% ±0.2 |
-| gRPC, 10 KiB | +2.1% ±0.8 | -4.1% ±0.4 |
-| HTTP/2, 1 KiB | 0.0% ±0.9 | |
-| HTTP/2, 70 KiB | +0.4% ±0.4 | |
-| HTTP/2, 1 MiB | -0.6% ±0.3 | |
-| gRPC, 70 KiB | -0.8% ±0.6 | |
+| HTTP/2, 10 KiB | +0.9% ±0.2 | -1.6% ±0.2 |
+| gRPC, 10 KiB | +1.8% ±0.3 | -3.1% ±0.3 |
+| HTTP/2, 1 KiB | -0.5% ±0.2 | +0.5% ±0.3 |
+| HTTP/2, 70 KiB | -0.1% ±0.5 | +0.8% ±0.3 |
+| HTTP/2, 1 MiB | -0.1% ±0.4 | +0.3% ±0.3 |
+| gRPC, 70 KiB | +0.3% ±0.6 | 0.0% ±0.6 |
 
-A 32 KiB buffer for every connection cost 1.0% at 70 KiB and 2.2% at 1 MiB, so
-the size follows the frames.
+With the large buffer turned on and off in one binary, which leaves out
+differences between two builds, HTTP/2 at 10 KiB gained 1.9% ±0.3 in throughput
+and 3.0% ±0.2 in CPU per request.
+
+In a prototype, a 32 KiB buffer for every connection cost 1.0% at 70 KiB and 2.2%
+at 1 MiB, so the size follows the frames.
 
 ## Regression tests
 
@@ -112,6 +116,8 @@ They check that:
   switch a connection back to it.
 - A client and a server connection hold no large buffer once their last stream
   has ended, keep it while one is open, and get one again for the next request.
+- A server connection frees the buffer after its last stream also while its own
+  writes are blocked.
 - Freeing the buffer never drops bytes that were read, and the next read gets a
   large buffer, not a tiny one.
 - A connection that waits in the middle of a frame, at any offset around its

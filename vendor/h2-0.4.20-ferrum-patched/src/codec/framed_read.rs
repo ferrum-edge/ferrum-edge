@@ -809,6 +809,54 @@ mod ferrum_sized_read_buffer_tests {
         accepted
     }
 
+    #[tokio::test]
+    async fn a_blocked_write_does_not_keep_the_large_buffer() {
+        let (client_io, server_io) = tokio::io::duplex(MEDIUM);
+        let (client, server) = tokio::join!(
+            crate::client::handshake(client_io),
+            crate::server::handshake(server_io)
+        );
+        let (mut send_request, mut client) = client.unwrap();
+        let mut server: Server = server.unwrap();
+        let chunk = Bytes::from(vec![7; MEDIUM]);
+
+        let request = http::Request::post("https://example.com/")
+            .body(())
+            .unwrap();
+        let (response, mut upload) = send_request.send_request(request, false).unwrap();
+        for i in 0..5 {
+            upload.send_data(chunk.clone(), i == 4).unwrap();
+        }
+        let (_request, mut respond) = drive(&mut client, &mut server).await.unwrap();
+        assert!(server.holds_large_read_buf());
+
+        // The whole response fits in the codec's write buffer, which ends the
+        // stream, but the client reads none of it.
+        let mut download = respond
+            .send_response(http::Response::new(()), false)
+            .unwrap();
+        for i in 0..5 {
+            download.send_data(chunk.clone(), i == 4).unwrap();
+        }
+        for _ in 0..8 {
+            std::future::poll_fn(|cx| {
+                assert!(server.poll_accept(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            tokio::task::yield_now().await;
+        }
+        assert!(!server.has_streams());
+        assert!(!server.holds_large_read_buf());
+
+        let response = tokio::spawn(async move {
+            let response = response.await.unwrap();
+            read_body(response.into_body()).await
+        });
+        drive(&mut client, &mut server).await;
+        assert_eq!(response.await.unwrap(), 5 * MEDIUM);
+    }
+
     async fn read_body(mut body: crate::RecvStream) -> usize {
         let mut len = 0;
         while let Some(chunk) = body.data().await {

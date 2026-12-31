@@ -155,7 +155,7 @@ b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d  vendor/h2-0.4.
 5981f9df0b61ed7e098fb802b154f892401ceea00fd83cf43fc55b11a4dee303  vendor/h2-0.4.20-ferrum-patched/README.md
 bee545ef5898ef6137645ba3b856403a91018f190198a2c0fd7ed70cd21d5779  vendor/h2-0.4.20-ferrum-patched/src/client.rs
 4384868a883fc21676888f61380ddf43cd15703bd6377b79d2eec2183e8edecf  vendor/h2-0.4.20-ferrum-patched/src/codec/error.rs
-d9d6a5dd14e2ca33a392e8eed398b87183ba7049c123b7dbc1d9a3f179bd93c5  vendor/h2-0.4.20-ferrum-patched/src/codec/framed_read.rs
+df680d332a4c15e5ad6d2076c3cba7b20aba39cbd69fefba974ec743aa5db0f2  vendor/h2-0.4.20-ferrum-patched/src/codec/framed_read.rs
 9e634d75a9701dfe33c77ae500e82822242567a0c5bc1d62e13f43448c40e476  vendor/h2-0.4.20-ferrum-patched/src/codec/framed_write.rs
 6130c4c6141890214b6c6e5315b6d5d35af2d44c73aa54418b7d90caabae4e3f  vendor/h2-0.4.20-ferrum-patched/src/codec/mod.rs
 b05dc52f36a29b29b1b3e0705a3f1ecf102a89896e173356f3e5fb1165dd6090  vendor/h2-0.4.20-ferrum-patched/src/error.rs
@@ -187,7 +187,7 @@ b75bb471c80d747d37c775bd1324540dc0205d5e6fdc5f8fa1754ae1c0883c88  vendor/h2-0.4.
 4ff6130c3f7eb2e0cc30416976e6c8f54b42378ff55ab47fe3a1b04465f19cb6  vendor/h2-0.4.20-ferrum-patched/src/hpack/test/fuzz.rs
 56ad5643e7f1e273e5bce8a6fc0552be39c326dacfffd7f9757ccdbe75e9b66e  vendor/h2-0.4.20-ferrum-patched/src/hpack/test/mod.rs
 c8680fc4eb13ccb4ce944716042bd33c6554677cf8261c371442f91fbee352e0  vendor/h2-0.4.20-ferrum-patched/src/lib.rs
-c6e31592775f99c5445c62eaf33bdc23137815b6ee25eda7793461cc9cb7cf7c  vendor/h2-0.4.20-ferrum-patched/src/proto/connection.rs
+00e9a67e5c097b3b9d1f06377a7af4132ed6d4807d2434850c683467f87adc4d  vendor/h2-0.4.20-ferrum-patched/src/proto/connection.rs
 ae3d3e0613586970bbcae17af539cfab739d1b8df5cabce3b9d866cdba11315a  vendor/h2-0.4.20-ferrum-patched/src/proto/error.rs
 51d467027bc30873fc76166ed731e968a23725e7b106b58ecadcb85044466a5f  vendor/h2-0.4.20-ferrum-patched/src/proto/go_away.rs
 592f8c60d97425946ff62cf694e3f36097a793863fc218fb4357dd440ed377e8  vendor/h2-0.4.20-ferrum-patched/src/proto/mod.rs

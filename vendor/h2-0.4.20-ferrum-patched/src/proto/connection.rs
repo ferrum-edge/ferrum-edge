@@ -334,7 +334,18 @@ where
                             // Ensure all window updates have been sent.
                             //
                             // This will also handle flushing `self.codec`
-                            ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
+                            let flushed = self.inner.streams.poll_complete(cx, &mut self.codec);
+
+                            // FERRUM PATCH 005: a connection without streams
+                            // keeps no large read buffer, even if its writes
+                            // are blocked. One with streams does, as it often
+                            // has nothing to read for a moment only.
+                            if self.codec.has_empty_large_read_buf()
+                                && !self.inner.streams.has_streams()
+                            {
+                                self.codec.release_empty_large_read_buf();
+                            }
+                            ready!(flushed)?;
 
                             if (self.inner.error.is_some()
                                 || self.inner.go_away.should_close_on_idle())
@@ -342,16 +353,6 @@ where
                             {
                                 self.inner.as_dyn().go_away_now(Reason::NO_ERROR);
                                 continue;
-                            }
-
-                            // FERRUM PATCH 005: a connection without streams
-                            // keeps no large read buffer. One with streams
-                            // does, as it often has nothing to read for a
-                            // moment only.
-                            if self.codec.has_empty_large_read_buf()
-                                && !self.inner.streams.has_streams()
-                            {
-                                self.codec.release_empty_large_read_buf();
                             }
 
                             return Poll::Pending;

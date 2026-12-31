@@ -16,7 +16,7 @@ index da1a9e9e7..452bf31bd 100644
      #[cfg(test)]
      pub(crate) fn write_buf_state(&self) -> (usize, bool) {
 diff --git a/src/codec/framed_read.rs b/src/codec/framed_read.rs
-index 1ec0e2c1d..fe99df2f8 100644
+index 1ec0e2c1d..6e7b022f1 100644
 --- a/src/codec/framed_read.rs
 +++ b/src/codec/framed_read.rs
 @@ -21,11 +21,33 @@ use tokio_util::codec::{LengthDelimitedCodec, LengthDelimitedCodecError};
@@ -140,7 +140,7 @@ index 1ec0e2c1d..fe99df2f8 100644
              if let Some(frame) = self.decoder.decode(bytes)? {
                  tracing::debug!(?frame, "received");
                  return Poll::Ready(Some(Ok(frame)));
-@@ -491,3 +577,342 @@ impl<T> From<Continuable> for Frame<T> {
+@@ -491,3 +577,390 @@ impl<T> From<Continuable> for Frame<T> {
          }
      }
  }
@@ -376,6 +376,54 @@ index 1ec0e2c1d..fe99df2f8 100644
 +        accepted
 +    }
 +
++    #[tokio::test]
++    async fn a_blocked_write_does_not_keep_the_large_buffer() {
++        let (client_io, server_io) = tokio::io::duplex(MEDIUM);
++        let (client, server) = tokio::join!(
++            crate::client::handshake(client_io),
++            crate::server::handshake(server_io)
++        );
++        let (mut send_request, mut client) = client.unwrap();
++        let mut server: Server = server.unwrap();
++        let chunk = Bytes::from(vec![7; MEDIUM]);
++
++        let request = http::Request::post("https://example.com/")
++            .body(())
++            .unwrap();
++        let (response, mut upload) = send_request.send_request(request, false).unwrap();
++        for i in 0..5 {
++            upload.send_data(chunk.clone(), i == 4).unwrap();
++        }
++        let (_request, mut respond) = drive(&mut client, &mut server).await.unwrap();
++        assert!(server.holds_large_read_buf());
++
++        // The whole response fits in the codec's write buffer, which ends the
++        // stream, but the client reads none of it.
++        let mut download = respond
++            .send_response(http::Response::new(()), false)
++            .unwrap();
++        for i in 0..5 {
++            download.send_data(chunk.clone(), i == 4).unwrap();
++        }
++        for _ in 0..8 {
++            std::future::poll_fn(|cx| {
++                assert!(server.poll_accept(cx).is_pending());
++                Poll::Ready(())
++            })
++            .await;
++            tokio::task::yield_now().await;
++        }
++        assert!(!server.has_streams());
++        assert!(!server.holds_large_read_buf());
++
++        let response = tokio::spawn(async move {
++            let response = response.await.unwrap();
++            read_body(response.into_body()).await
++        });
++        drive(&mut client, &mut server).await;
++        assert_eq!(response.await.unwrap(), 5 * MEDIUM);
++    }
++
 +    async fn read_body(mut body: crate::RecvStream) -> usize {
 +        let mut len = 0;
 +        while let Some(chunk) = body.data().await {
@@ -510,7 +558,7 @@ index c01a69295..f4833514e 100644
      pub(crate) fn write_buf_state(&self) -> (usize, bool) {
          self.inner.get_ref().write_buf_state()
 diff --git a/src/proto/connection.rs b/src/proto/connection.rs
-index f465c9a6b..ed4596972 100644
+index f465c9a6b..afa375f29 100644
 --- a/src/proto/connection.rs
 +++ b/src/proto/connection.rs
 @@ -131,6 +131,12 @@ where
@@ -526,23 +574,26 @@ index f465c9a6b..ed4596972 100644
      /// FERRUM PATCH test hook: the codec's write-buffer state.
      #[cfg(test)]
      pub(crate) fn write_buf_state(&self) -> (usize, bool) {
-@@ -338,6 +344,16 @@ where
-                                 continue;
-                             }
- 
+@@ -328,7 +334,18 @@ where
+                             // Ensure all window updates have been sent.
+                             //
+                             // This will also handle flushing `self.codec`
+-                            ready!(self.inner.streams.poll_complete(cx, &mut self.codec))?;
++                            let flushed = self.inner.streams.poll_complete(cx, &mut self.codec);
++
 +                            // FERRUM PATCH 005: a connection without streams
-+                            // keeps no large read buffer. One with streams
-+                            // does, as it often has nothing to read for a
-+                            // moment only.
++                            // keeps no large read buffer, even if its writes
++                            // are blocked. One with streams does, as it often
++                            // has nothing to read for a moment only.
 +                            if self.codec.has_empty_large_read_buf()
 +                                && !self.inner.streams.has_streams()
 +                            {
 +                                self.codec.release_empty_large_read_buf();
 +                            }
-+
-                             return Poll::Pending;
-                         }
-                     };
++                            ready!(flushed)?;
+ 
+                             if (self.inner.error.is_some()
+                                 || self.inner.go_away.should_close_on_idle())
 diff --git a/src/server.rs b/src/server.rs
 index b81321fe8..f2b355985 100644
 --- a/src/server.rs

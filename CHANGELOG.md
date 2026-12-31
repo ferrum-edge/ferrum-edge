@@ -11,9 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
   connection that receives such bodies now reads several of them at a time,
-  into a 32 KB buffer instead of 8 KB. It frees this buffer when no stream is
-  open. While a stream stays open, the connection can hold up to 24 KB more than
-  before.
+  into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
+  open. While a stream stays open, this buffer can take up to 24 KB more than
+  before. As before, a body that is read slowly keeps the buffers it was read
+  into, and these can now be 32 KB each.
 
 ## [1.7.0] - 2026-12-31
 
