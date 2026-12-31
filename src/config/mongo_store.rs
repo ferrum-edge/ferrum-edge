@@ -4683,8 +4683,10 @@ mod inner {
         /// the last reserved sequence.
         ///
         /// The counter document is one for the whole deployment, and the first
-        /// call write-locks it until the transaction ends. Reserve all rows of a
-        /// bulk write at once, after its other writes where possible.
+        /// call write-locks it until the transaction ends. Reserve the rows of a
+        /// bulk write together. Moving the first call later is a trade: other
+        /// namespaces wait less, but a write that one of them commits before it
+        /// restarts this transaction.
         async fn reserve_config_change_sequences_in_session(
             &self,
             session: &mut ClientSession,
@@ -8741,6 +8743,11 @@ mod inner {
                     index + 1,
                 )?;
             }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.consumer_changes, "consumer", "upsert"),
+            )
+            .await?;
 
             Self::check_atomic_batch_fault_in_session(plan.fault, AtomicBatchPhase::Upstreams, 0)?;
             for (index, chunk) in plan.upstream_docs.chunks(plan.chunk_size).enumerate() {
@@ -8755,6 +8762,11 @@ mod inner {
                     index + 1,
                 )?;
             }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.upstream_changes, "upstream", "upsert"),
+            )
+            .await?;
 
             Self::check_atomic_batch_fault_in_session(plan.fault, AtomicBatchPhase::Proxies, 0)?;
             self.ensure_batch_proxy_admission_guards_in_session(
@@ -8774,6 +8786,11 @@ mod inner {
                     index + 1,
                 )?;
             }
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.proxy_changes, "proxy", "upsert"),
+            )
+            .await?;
 
             Self::check_atomic_batch_fault_in_session(
                 plan.fault,
@@ -8792,20 +8809,11 @@ mod inner {
                     index + 1,
                 )?;
             }
-            // One counter update for all four kinds, after every insert.
-            let changes: Vec<ConfigChangeWrite<'_>> = [
-                ("consumer", &plan.consumer_changes),
-                ("upstream", &plan.upstream_changes),
-                ("proxy", &plan.proxy_changes),
-                ("plugin_config", &plan.plugin_config_changes),
-            ]
-            .into_iter()
-            .flat_map(|(resource_type, written)| {
-                config_change_writes(written, resource_type, "upsert")
-            })
-            .collect();
-            self.record_config_changes_batch_in_session(&mut *session, &changes)
-                .await?;
+            self.record_config_changes_batch_in_session(
+                &mut *session,
+                &config_change_writes(&plan.plugin_config_changes, "plugin_config", "upsert"),
+            )
+            .await?;
 
             // MongoDB embeds plugin associations in the proxy document, so a
             // proxy's own `plugins` list was written with the proxy above. A
