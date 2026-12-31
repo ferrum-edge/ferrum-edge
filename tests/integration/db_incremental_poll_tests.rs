@@ -5,7 +5,9 @@
 //! SQLite SQL path because the same `DatabaseStore` implementation is shared by
 //! all SQL backends behind dialect-specific SQL rendering.
 
-use ferrum_edge::config::db_backend::is_incremental_full_reload_required;
+use ferrum_edge::config::db_backend::{
+    is_change_log_cursor_unusable, is_incremental_full_reload_required,
+};
 use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
 use ferrum_edge::config::types::{
     AuthMode, BackendScheme, DispatchKind, LoadBalancerAlgorithm, PluginAssociation, PluginConfig,
@@ -680,7 +682,7 @@ async fn retention_gap_reports_cursor_behind_retained_sequence() {
     };
     let message = err.to_string();
     assert!(
-        message.contains("behind retained sequence"),
+        is_change_log_cursor_unusable(&err) && message.contains("behind retained sequence"),
         "retention gap error should explain the cursor problem, got: {message}"
     );
 }
@@ -790,7 +792,9 @@ async fn saturated_change_log_batch_forces_full_reload_fallback() {
     };
     let message = err.to_string();
     assert!(
-        message.contains("reached limit") && message.contains("forcing full reload"),
+        is_change_log_cursor_unusable(&err)
+            && message.contains("reached limit")
+            && message.contains("forcing full reload"),
         "saturated batch error should explain the full-reload fallback, got: {message}"
     );
 }
@@ -1338,8 +1342,8 @@ async fn saturated_change_log_fallback_converges_within_two_poll_cycles() {
     use std::sync::Arc;
 
     let (store, _temp_dir) = sqlite_store().await;
-    // The fixture's 10,400 rows saturate a 10,000-row cap, as a scale wave
-    // would saturate the production cap (issue #6058 raised it to 100,000).
+    // The fixture's 10,400 rows saturate a cap lowered to 10,000 rows, as more
+    // than 100,000 rows would saturate the production cap (issue #6058).
     let _cap = ChangeLogCap::set("ferrum", 10_000);
     let db: Arc<dyn DatabaseBackend> = Arc::new(store);
     let proxy_state = scale_proxy_state();

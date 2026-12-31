@@ -12,8 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Large configuration writes send fewer statements to a SQL database.** `POST /batch`, a restore, a namespace rename
   and clearing a namespace now record their changes for the gateways in groups of up to 180 rows. Before, most resources
   cost two or more extra statements: clearing a namespace of 30,000 resources sent about 60,000 of them and now sends
-  about 170. A proxy that gets several plugins in one batch is recorded once for each group of up to 1,000 plugins,
-  instead of once per plugin. What the gateways load does not change. PostgreSQL, MySQL and SQLite only.
+  about 170. When several plugins of one batch name the same proxy in `proxy_id`, the proxy is recorded once for each
+  group of up to 1,000 plugins, instead of once per plugin. What the gateways load does not change. PostgreSQL, MySQL
+  and SQLite only.
+
+### Fixed
+
+- **A control plane that serves several namespaces no longer keeps one of them on its old configuration.** When a
+  namespace had 100,000 or more unread changes, or its position in the change log was already removed, the control
+  plane must load the full configuration. It did not when another namespace could still be read: it tried the same read
+  again at each poll, so data planes of that namespace got no changes until some other event forced a full load. This
+  applies to SQL databases and to MongoDB.
 
 ## [1.7.0] - 2026-12-31
 

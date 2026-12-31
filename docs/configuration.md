@@ -320,7 +320,7 @@ replica-set pollers read ordered `config_changes` rows/documents after the
 accepted cursor, collapse each resource to the final operation in the batch, and
 point-load only those changed IDs. Delete records carry removals, so normal
 incremental polling does not scan every runtime collection or table ID.
-Retained-history gaps and saturated change batches (10,000 or more unread
+Retained-history gaps and saturated change batches (100,000 or more unread
 `config_changes` rows for the namespace) force the same authoritative
 full-reload path. Consumer creates, updates, and deletes ride the incremental
 delta unless load-time quarantine could change their outcome: they escalate to

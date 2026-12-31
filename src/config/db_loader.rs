@@ -8236,12 +8236,12 @@ impl DatabaseStore {
             let retained_sequence: i64 = row.try_get("retained_sequence")?;
             let retained_sequence = retained_sequence.max(0) as u64;
             if after_sequence < retained_sequence {
-                anyhow::bail!(
-                    "config change cursor {} for namespace {:?} is behind retained sequence {}",
-                    after_sequence,
-                    namespace,
-                    retained_sequence
-                );
+                return Err(crate::config::db_backend::ChangeLogCursorUnusable::error(
+                    format!(
+                        "config change cursor {after_sequence} for namespace {namespace:?} is behind \
+                     retained sequence {retained_sequence}"
+                    ),
+                ));
             }
         }
         Ok(())
@@ -8289,11 +8289,12 @@ impl DatabaseStore {
                 });
             }
             if changes.len() >= max_rows {
-                anyhow::bail!(
-                    "config change batch for namespace {:?} reached limit {}; forcing full reload",
-                    namespace,
-                    max_rows
-                );
+                return Err(crate::config::db_backend::ChangeLogCursorUnusable::error(
+                    format!(
+                        "config change batch for namespace {namespace:?} reached limit {max_rows}; \
+                     forcing full reload"
+                    ),
+                ));
             }
             if page_len < page_rows {
                 break;

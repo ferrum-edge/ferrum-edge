@@ -809,8 +809,10 @@ async fn load_incremental_config_multi<B: CpIncrementalLoadSource + ?Sized>(
                 // standalone MongoDB refuses incremental loads for every
                 // namespace by design, so it takes the same full-reload
                 // path instead of an ERROR per namespace (#7682). A refused
-                // batched read would be refused again on every poll.
+                // batched read would be refused again on every poll, and a
+                // cursor the change log cannot serve stays unusable.
                 if db_backend::is_incremental_full_reload_required(&error)
+                    || db_backend::is_change_log_cursor_unusable(&error)
                     || db_backend::is_standalone_mongo_incremental_refusal(&error)
                     || db_backend::is_incremental_batch_read_rejected(&error)
                 {
@@ -5378,7 +5380,8 @@ mod tests {
     /// Scripted incremental source for the escalation cases. Inline because
     /// `IncrementalFullReloadRequired`'s constructors are crate-private.
     /// `hard-*` fails with a connectivity error, `esc-*` yields once and then
-    /// escalates, and anything else yields a few times before succeeding.
+    /// escalates, `gap-*` has a cursor its change log cannot serve, and anything
+    /// else yields a few times before succeeding.
     #[derive(Default)]
     struct EscalatingIncrementalSource {
         events: std::sync::Mutex<Vec<String>>,
@@ -5404,6 +5407,14 @@ mod tests {
             self.record(format!("start:{namespace}"));
             if namespace.starts_with("hard-") {
                 return Err(anyhow::anyhow!("scripted connectivity failure"));
+            }
+            if namespace.starts_with("gap-") {
+                return Err(crate::config::db_backend::ChangeLogCursorUnusable::error(
+                    format!(
+                        "config change cursor {after_sequence} for namespace {namespace:?} is \
+                         behind retained sequence 9"
+                    ),
+                ));
             }
             if namespace.starts_with("esc-") {
                 tokio::task::yield_now().await;
@@ -5450,6 +5461,26 @@ mod tests {
             crate::config::db_backend::is_incremental_full_reload_required(&error),
             "the escalation must be the poll's error: {error}"
         );
+    }
+
+    /// The cursor stays where it is until a full reload, so namespaces that
+    /// still load must not hide it: this one would keep its old configuration.
+    #[tokio::test]
+    async fn an_unusable_change_log_cursor_fails_the_whole_multi_ns_poll() {
+        let namespaces = namespace_list(&["ok-a", "gap-b", "ok-c"]);
+        for concurrency in [1, CP_NAMESPACE_LOAD_CONCURRENCY_MAX] {
+            let source = EscalatingIncrementalSource::default();
+            let result =
+                load_incremental_config_multi(&source, &namespaces, &HashMap::new(), concurrency)
+                    .await;
+            let Err(error) = result else {
+                panic!("the poll must fall back to a full reload");
+            };
+            assert_eq!(
+                crate::config::db_backend::incremental_fallback_reason(&error),
+                "cursor behind the retained change log"
+            );
+        }
     }
 
     #[tokio::test]
