@@ -21569,7 +21569,7 @@ pub mod _test_support {
         accepted.sort();
         let mut rejected: Vec<String> = outcome.rejected.iter().map(|(ns, _)| ns.clone()).collect();
         rejected.sort();
-        (outcome.config, accepted, rejected)
+        ((*outcome.config).clone(), accepted, rejected)
     }
 
     /// Returns `(published_config, accepted_namespaces, rejected_namespaces)`.
@@ -21598,7 +21598,7 @@ pub mod _test_support {
         // When nothing was accepted the ArcSwap is unchanged; return the
         // compose view so callers can still inspect last-known-good state.
         let config = if accepted.is_empty() {
-            outcome.config
+            (*outcome.config).clone()
         } else {
             published
         };

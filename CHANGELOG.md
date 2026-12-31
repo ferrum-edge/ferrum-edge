@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A control plane copies its configuration once less for each update.** When a poll found changes, the control plane
+  made two full copies of the configuration of all namespaces before it published it. It now makes one, so an update
+  needs less CPU time and less memory at its peak. What data planes receive does not change.
+
 ## [1.7.0] - 2026-12-31
 
 1.7.0 is a minor release of Ferrum Edge on the 1.x line. It changes only AI plugins:
