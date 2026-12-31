@@ -7120,8 +7120,26 @@ async fn assert_mongo_rollback_replays_the_raw_snapshot(db: &dyn DatabaseBackend
     db.batch_create_config_graph_atomically(&graph(&namespace, &proxies), &replay)
         .await
         .expect("the replay restores the snapshot as it was");
-    let stored = db.load_namespace_snapshot(&namespace).await.unwrap();
-    assert_eq!(stored.proxies.len(), 2);
+    let mut stored = db
+        .load_namespace_snapshot(&namespace)
+        .await
+        .unwrap()
+        .proxies;
+    stored.sort_by(|a, b| a.id.cmp(&b.id));
+    // `proxies` is in id order as well.
+    let route = |proxy: &Proxy| {
+        (
+            proxy.id.clone(),
+            proxy.hosts.clone(),
+            proxy.listen_path.clone(),
+            proxy.upstream_id.clone(),
+        )
+    };
+    assert_eq!(
+        stored.iter().map(route).collect::<Vec<_>>(),
+        proxies.iter().map(route).collect::<Vec<_>>(),
+        "the replay stores every route and reference unchanged"
+    );
     db.release_mtls_dns_admission_guard(&namespace, &guard_owner)
         .await
         .unwrap();
