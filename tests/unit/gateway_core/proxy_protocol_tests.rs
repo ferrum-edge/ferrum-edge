@@ -195,8 +195,14 @@ async fn v1_forms_that_other_proxies_send_or_read_stay_accepted() {
             "{line:?} gave {result:?}"
         );
     }
-    let glued = parse_bytes(b"PROXY UNKNOWNS\r\n").await;
-    assert!(matches!(glued, Err(ProxyProtocolError::Malformed(_))));
+    // Before the keyword it is exactly one space, as for the other protocols.
+    for line in ["PROXY  UNKNOWN", "PROXY UNKNOWNS"] {
+        let result = parse_bytes(format!("{line}\r\n").as_bytes()).await;
+        assert!(
+            matches!(result, Err(ProxyProtocolError::Malformed(_))),
+            "{line:?} gave {result:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -393,6 +399,12 @@ async fn v2_reserved_transport_rejected_for_every_family() {
                     "command byte {command:#04x}, family {family:#x}, transport {transport:#x}: \
                      {result:?}"
                 );
+                if command == 0x20 {
+                    assert!(
+                        matches!(result, Ok(ProxyProtocolResult::NoAddress)),
+                        "a LOCAL header never names a client: {result:?}"
+                    );
+                }
                 assert!(refused || result.is_ok(), "{result:?}");
             }
         }

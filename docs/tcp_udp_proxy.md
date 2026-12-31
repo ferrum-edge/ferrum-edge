@@ -1324,7 +1324,7 @@ When `stream_proxy_protocol: true` is set:
 
 If the client does not send a PROXY header within 5 seconds, the connection is also closed.
 
-A header must follow the [PROXY protocol specification](https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt). A v1 `TCP4` / `TCP6` line has exactly one space between its fields and nothing after the destination port. The rest of an `UNKNOWN` line is ignored. A v2 `PROXY` header with a reserved address family (`0x4` to `0xF`) or transport (`0x3` to `0xF`) is refused. The [HTTP and HTTPS listeners](client_ip_resolution.md) use the same parser.
+A header must follow the [PROXY protocol specification](https://www.haproxy.org/download/1.8/doc/proxy-protocol.txt). A v1 `TCP4` / `TCP6` line has exactly one space between its fields and nothing after the destination port. An `UNKNOWN` line also has exactly one space after `PROXY`; what follows `UNKNOWN` is ignored. A v2 `PROXY` header with a reserved address family (`0x4` to `0xF`) or transport (`0x3` to `0xF`) is refused. The [HTTP and HTTPS listeners](client_ip_resolution.md) use the same parser.
 
 ### Client IP Resolution
 

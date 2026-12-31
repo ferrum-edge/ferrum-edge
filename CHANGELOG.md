@@ -15,8 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   header with a reserved transport (`0x3` to `0xF`), which was accepted with the load balancer's address as the client
   address. This applies to stream proxies with `stream_proxy_protocol: true` and to
   `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP` / `_HTTPS`. Headers from HAProxy and nginx are not affected. If you build the
-  header yourself, compare it with [the accepted form](docs/tcp_udp_proxy.md#fail-closed-behavior). `UNKNOWN` lines, v2
-  `LOCAL` headers and datagram envelopes are handled as before.
+  header yourself, compare it with [the accepted form](docs/tcp_udp_proxy.md#fail-closed-behavior). `UNKNOWN` lines now
+  need exactly one space after `PROXY` too; what follows `UNKNOWN` is still ignored. v2 `LOCAL` headers and datagram
+  envelopes are handled as before.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
 
