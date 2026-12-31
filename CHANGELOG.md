@@ -11,9 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **A Prometheus scrape no longer runs on a thread that serves requests.** `GET /metrics` built its answer on such a
   thread, so a gateway with many metric series could delay requests during a scrape, and scrapes at the same time
-  blocked more of these threads. It now builds the answer on a separate thread, as `GET /charges` does, for at most four
-  scrapes at once; more of them wait. If the task is cancelled, the answer is `500` with
-  `{"error":"metrics render failed"}`. The metrics do not change.
+  blocked more of these threads. It now builds the answer on a separate thread, as `GET /charges` does. At most four
+  scrapes are built at once, and more of them wait. The metrics do not change.
 
 ## [1.7.0] - 2026-12-31
 

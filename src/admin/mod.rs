@@ -3108,15 +3108,15 @@ async fn render_charges_off_worker(
 pub(crate) async fn render_metrics_off_worker(
     registry: Arc<plugins::prometheus_metrics::MetricsRegistry>,
     proxy_state: Option<ProxyState>,
-    mesh_stream_status: Option<
-        crate::modes::mesh::config_consumer::stream_lifecycle::MeshConfigStreamStatus,
-    >,
+    mesh_runtime_state: Option<crate::modes::mesh::runtime::MeshRuntimeState>,
 ) -> Result<String, tokio::task::JoinError> {
     static RENDER_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     // Never closed, so this always holds a permit.
     let slot = RENDER_SLOTS.acquire().await.ok();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
+        // Read here and not before the wait, so it is the state at scrape time.
+        let mesh_stream_status = mesh_runtime_state.and_then(|rt| rt.config_stream_status());
         render_metrics_document(&registry, proxy_state.as_ref(), mesh_stream_status)
     })
     .await
@@ -5285,14 +5285,10 @@ async fn handle_admin_request_inner(
                 registry.set_tls_inventory_freshness(None);
             }
         }
-        let mesh_stream_status = state
-            .mesh_runtime_state
-            .as_ref()
-            .and_then(|rt| rt.config_stream_status());
         let metrics_output = match render_metrics_off_worker(
             registry,
             state.proxy_state.clone(),
-            mesh_stream_status,
+            state.mesh_runtime_state.clone(),
         )
         .await
         {
