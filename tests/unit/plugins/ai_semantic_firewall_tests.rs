@@ -13959,6 +13959,15 @@ async fn a_source_that_repeats_an_unread_gemini_answer_is_evaluated() {
     });
     let server = nonmatching_embedding_server().await;
     let mut config = windowed_config(&server, "reject");
+    let assert_leakage = |result: PluginResult, ctx: &RequestContext| {
+        assert!(matches!(result, PluginResult::Reject { .. }), "{result:?}");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_semantic_firewall.rule_ids")
+                .map(String::as_str),
+            Some("response_leakage")
+        );
+    };
 
     // The fragments of this event are those of a chat completion.
     let mixed = json!({
@@ -13974,7 +13983,7 @@ async fn a_source_that_repeats_an_unread_gemini_answer_is_evaluated() {
     let result = plugin(&config)
         .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
         .await;
-    assert!(matches!(result, PluginResult::Reject { .. }), "{result:?}");
+    assert_leakage(result, &ctx);
 
     config["extraction"] = json!({"response_json_paths": ["$.candidates[*].groundingMetadata"]});
     let mut ctx = create_test_context();
@@ -13982,7 +13991,7 @@ async fn a_source_that_repeats_an_unread_gemini_answer_is_evaluated() {
     let result = plugin(&config)
         .on_response_body(&mut ctx, 200, &mut response_headers(), body.as_bytes())
         .await;
-    assert!(matches!(result, PluginResult::Reject { .. }), "{result:?}");
+    assert_leakage(result, &ctx);
 }
 
 /// Each event of a Gemini stream may name the sources again. One is evaluated
@@ -14002,17 +14011,32 @@ async fn a_source_that_events_repeat_is_evaluated_once() {
             }
         }]})
     };
-    let events = ["A harmless ", "governed ", "answer."].map(event);
+    // Each event ends a window, whose sentence ends before the event does.
+    let events = [
+        "A harmless governed answer. ",
+        "A harmless governed addition. ",
+        "A harmless governed end. ",
+    ]
+    .map(event);
     let expected = [page, query];
+    let is_answer = |text: &String| text.starts_with("A harmless");
     let sources = |evaluated: Vec<String>| -> Vec<String> {
-        let answer = |text: &String| text.starts_with("A harmless");
-        assert!(evaluated.iter().any(answer), "{evaluated:?}");
-        evaluated.into_iter().filter(|text| !answer(text)).collect()
+        assert!(evaluated.iter().any(is_answer), "{evaluated:?}");
+        evaluated
+            .into_iter()
+            .filter(|text| !is_answer(text))
+            .collect()
     };
 
     let server = nonmatching_embedding_server().await;
-    assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
-    assert_eq!(sources(evaluated_texts(&server).await), expected);
+    let mut config = windowed_config(&server, "reject");
+    // One inspection for each event: none is spent on a text that was read.
+    config["streaming"]["max_inspections"] = json!(events.len());
+    assert!(!windowed_stream_is_cut(&config, &events).await);
+    let evaluated = evaluated_texts(&server).await;
+    let answers = evaluated.iter().filter(|text| is_answer(text)).count();
+    assert_eq!(answers, events.len(), "{evaluated:?}");
+    assert_eq!(sources(evaluated), expected);
 
     assert_eq!(sources(evaluated_texts_of(&json!(events)).await), expected);
 

@@ -27,7 +27,6 @@ use std::collections::BTreeMap;
 use super::ai_message_shapes::{TextPath, one_or_many};
 use super::ai_request_schemas::Position;
 use super::sse::is_gemini_stream_frame;
-use crate::plugins::request_termination::xml_escape;
 use crate::plugins::waf::html_entity_decode;
 
 /// Media types whose body is a sequence of JSON documents: newline-delimited
@@ -751,7 +750,8 @@ fn visit_source_member<'a>(name: &str, member: &'a Value, visit: &mut dyn FnMut(
 }
 
 /// Rewriting twin of [`visit_candidate_sources`]: every value it hands over is a
-/// string.
+/// string. HTML is not put together again: if a text that it shows is rewritten,
+/// all of it goes.
 pub fn visit_candidate_sources_mut(candidate: &mut Value, visit: &mut impl FnMut(&mut Value)) {
     for holder in CANDIDATE_SOURCE_MEMBERS {
         if let Some(sources) = candidate.get_mut(holder).filter(|value| value.is_object()) {
@@ -772,7 +772,9 @@ fn visit_source_strings_mut(value: &mut Value, visit: &mut dyn FnMut(&mut Value)
             for (name, member) in members.iter_mut() {
                 match member {
                     Value::String(markup) if RENDERED_CONTENT_KEYS.contains(&name.as_str()) => {
-                        rewrite_markup(markup, visit);
+                        if rewrites_shown_text(markup, visit) {
+                            markup.clear();
+                        }
                     }
                     _ if is_source_plumbing(name) => {}
                     _ => visit_source_strings_mut(member, visit),
@@ -808,8 +810,9 @@ fn repeated_answer<'a>(candidate: &Value, support: &'a Value) -> Option<&'a str>
 
 /// Split HTML into what a page shows (`true`) and everything else: tags, whose
 /// attributes are links and drawings, comments, the content of a `style` element,
-/// and white space. A `<` that opens no tag, and an unfinished tag, comment, or
-/// style, is read as text, so that nothing can hide behind it.
+/// and white space. A `<` that opens no tag is text like the characters around it.
+/// An unfinished tag, comment, or style is read as text too, so that nothing can
+/// hide behind it. Every byte is read a fixed number of times.
 fn markup_pieces(markup: &str) -> impl Iterator<Item = (bool, &str)> {
     let mut rest = markup;
     std::iter::from_fn(move || {
@@ -818,7 +821,7 @@ fn markup_pieces(markup: &str) -> impl Iterator<Item = (bool, &str)> {
         }
         let (is_markup, len) = if !opens_tag(rest) {
             let mut opens = rest.match_indices('<').map(|(index, _)| index);
-            let next = opens.find(|&index| index > 0);
+            let next = opens.find(|&index| opens_tag(&rest[index..]));
             (false, next.unwrap_or(rest.len()))
         } else if let Some(len) = hidden_markup_len(rest) {
             (true, len)
@@ -843,10 +846,13 @@ fn opens_tag(markup: &str) -> bool {
 /// of a `style` element. `None` if it has no end.
 fn hidden_markup_len(markup: &str) -> Option<usize> {
     if markup.starts_with("<!--") {
-        // `<!-->` is a whole comment, and `--!>` ends one too.
-        let rest = &markup["<!".len()..];
-        let ends = ["-->", "--!>"].map(|end| rest.find(end).map(|index| index + end.len()));
-        return Some("<!".len() + ends.into_iter().flatten().min()?);
+        // `<!-->` and `<!--->` are whole comments, and `--!>` ends one too.
+        let mut ends = markup.match_indices('>').map(|(index, _)| index);
+        let end = ends.find(|&index| {
+            let before = &markup["<!".len()..index];
+            before.ends_with("--") || (before.len() > "--!-".len() && before.ends_with("--!"))
+        })?;
+        return Some(end + 1);
     }
     let tag = tag_len(markup)?;
     // In a drawing, `<style/>` has no content.
@@ -909,26 +915,18 @@ fn is_tag_name(tag: &str, name: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(name))
 }
 
-/// Hand every text that `markup` shows to `visit`, and put back what it leaves.
-fn rewrite_markup(markup: &mut String, visit: &mut dyn FnMut(&mut Value)) {
-    let mut rewritten = String::with_capacity(markup.len());
+/// Hand every text that `markup` shows to `visit`. Returns whether it rewrote one.
+fn rewrites_shown_text(markup: &str, visit: &mut dyn FnMut(&mut Value)) -> bool {
+    let mut is_rewritten = false;
     for (is_text, piece) in markup_pieces(markup) {
-        if !is_text {
-            rewritten.push_str(piece);
-            continue;
-        }
-        let shown = html_entity_decode(piece);
-        let mut text = Value::String(shown.to_string());
-        visit(&mut text);
-        match text.as_str() {
-            Some(text) if text == shown => rewritten.push_str(piece),
-            Some(text) => rewritten.push_str(&xml_escape(text)),
-            None => {}
+        if is_text {
+            let shown = html_entity_decode(piece);
+            let mut text = Value::String(shown.to_string());
+            visit(&mut text);
+            is_rewritten |= text.as_str() != Some(shown.as_ref());
         }
     }
-    if rewritten != *markup {
-        *markup = rewritten;
-    }
+    is_rewritten
 }
 
 /// Whether a JSON document is a Responses API response, rather than an error

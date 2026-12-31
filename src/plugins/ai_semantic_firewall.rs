@@ -5820,19 +5820,20 @@ impl StreamWindowEngine {
             return Vec::new();
         };
         self.cleared_len = clears_to;
+        // The window held what every event handed over finished, also one that
+        // stays because its prose goes on. A later event may repeat it.
+        let known = self.reassembler.known_texts_mut();
+        for frame in self.held.iter().flat_map(|event| &event.frames) {
+            visit_finished_texts(frame, &mut |finished| {
+                if !known.contains(finished.kind, &finished.text) {
+                    known.insert(finished.kind, &finished.text);
+                }
+            });
+        }
         let mut out = Vec::new();
         for ev in self.held.drain_oldest(release_count) {
             if !ev.raw.is_empty() {
                 out.extend_from_slice(&ev.raw);
-            }
-            // A later event may repeat what this one handed over finished.
-            let known = self.reassembler.known_texts_mut();
-            for frame in &ev.frames {
-                visit_finished_texts(frame, &mut |finished| {
-                    if !known.contains(finished.kind, &finished.text) {
-                        known.insert(finished.kind, &finished.text);
-                    }
-                });
             }
         }
 

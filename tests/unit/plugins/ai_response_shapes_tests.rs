@@ -566,110 +566,107 @@ fn a_gemini_candidate_names_its_sources() {
 /// The search suggestions are HTML. Only what a page shows is text, and no broken
 /// markup hides any.
 #[test]
-fn the_text_of_search_suggestions_is_read_and_rewritten_in_place() {
-    for (markup, texts, rewritten) in [
-        ("plain", &["plain"][..], "[seen]"),
+fn the_text_of_search_suggestions_is_what_a_page_shows() {
+    for (markup, texts) in [
+        ("plain", &["plain"][..]),
         (
             "<style>\n.a > b { color: #123456 }\n</style>\n<a href=\"x\">one</a> <b>two</b>",
             &["one", "two"],
-            "<style>\n.a > b { color: #123456 }\n</style>\n<a href=\"x\">[seen]</a> <b>[seen]</b>",
         ),
-        (
-            "<STYLE media=\"all\">x</STYLE>a",
-            &["a"],
-            "<STYLE media=\"all\">x</STYLE>[seen]",
-        ),
-        ("<styled>a</styled>", &["a"], "<styled>[seen]</styled>"),
-        ("a <b", &["a ", "<b"], "[seen][seen]"),
-        ("<style>a", &["<style>a"], "[seen]"),
-        ("1 < 2 > 0", &["1 ", "< 2 > 0"], "[seen][seen]"),
-        ("<<b>é</b><", &["<", "é", "<"], "[seen]<b>[seen]</b>[seen]"),
-        ("<!-- a -->é", &["é"], "<!-- a -->[seen]"),
-        ("é<br>ü", &["é", "ü"], "[seen]<br>[seen]"),
+        ("<STYLE media=\"all\">x</STYLE>a", &["a"]),
+        ("<styled>a</styled>", &["a"]),
+        ("a <b", &["a ", "<b"]),
+        ("<style>a", &["<style>a"]),
+        ("1 < 2 > 0", &["1 < 2 > 0"]),
+        ("<<b>é</b>< <<i>", &["<", "é", "< <"]),
+        ("<!-- a -->é", &["é"]),
+        ("é<br>ü", &["é", "ü"]),
+        ("<svg><path d=\"M 1 2\"/></svg>\n", &[]),
+        ("", &[]),
         // The name of a tag is all of it, and a drawing closes its `style` at once.
-        (
-            "<style-chip>a</style-chip>",
-            &["a"],
-            "<style-chip>[seen]</style-chip>",
-        ),
-        (
-            "<svg><style/><text>a</text></svg>",
-            &["a"],
-            "<svg><style/><text>[seen]</text></svg>",
-        ),
-        (
-            "<style>x</styled>x</b>x</Style >a",
-            &["a"],
-            "<style>x</styled>x</b>x</Style >[seen]",
-        ),
+        ("<style-chip>a</style-chip>", &["a"]),
+        ("<svg><style/><text>a</text></svg>", &["a"]),
+        ("<style>x</styled>x</b>x</Style >a", &["a"]),
         // Only a quoted value can hold the end of a tag.
-        (
-            "<a title=\"1 > 0\" href = '>'>a</a>",
-            &["a"],
-            "<a title=\"1 > 0\" href = '>'>[seen]</a>",
-        ),
-        ("<a b\"=x>a\"</a>", &["a\""], "<a b\"=x>[seen]</a>"),
-        ("<a b=c\">a\"</a>", &["a\""], "<a b=c\">[seen]</a>"),
-        ("<a \"b>a\"</a>", &["a\""], "<a \"b>[seen]</a>"),
-        ("<a b='>a", &["<a b='>a"], "[seen]"),
-        ("<br/>a", &["a"], "<br/>[seen]"),
-        ("<!doctype html>a", &["a"], "<!doctype html>[seen]"),
-        ("<!-- x > x -->a", &["a"], "<!-- x > x -->[seen]"),
-        ("<!-->a<!--->b", &["a", "b"], "<!-->[seen]<!--->[seen]"),
-        (
-            "<!-- x --!>a<!-- x -->",
-            &["a"],
-            "<!-- x --!>[seen]<!-- x -->",
-        ),
-        ("<!-- a", &["<!-- a"], "[seen]"),
-        ("a &amp; b&#33;", &["a & b!"], "[seen]"),
-        (
-            "<svg><path d=\"M 1 2\"/></svg>\n",
-            &[],
-            "<svg><path d=\"M 1 2\"/></svg>\n",
-        ),
-        ("", &[], ""),
+        ("<a title=\"1 > 0\" href = '>'>a</a>", &["a"]),
+        ("<a b\"=x>a\"</a>", &["a\""]),
+        ("<a b=c\">a\"</a>", &["a\""]),
+        ("<a \"b>a\"</a>", &["a\""]),
+        ("<a b='>a", &["<a b='>a"]),
+        ("<br/>a", &["a"]),
+        ("<!doctype html>a", &["a"]),
+        // The ends of a comment.
+        ("<!-- x > x -->a", &["a"]),
+        ("<!-->a<!--->b<!---->c", &["a", "b", "c"]),
+        ("<!-- x --!>a<!-- x -->", &["a"]),
+        ("<!----!>a<!--!>x-->b", &["a", "b"]),
+        ("<!-- a", &["<!-- a"]),
+        ("a &amp; b&#33;", &["a & b!"]),
     ] {
-        let mut candidate =
+        let candidate =
             json!({"groundingMetadata": {"searchEntryPoint": {"renderedContent": markup}}});
         let read: Vec<String> = source_texts(&candidate)
             .into_iter()
             .map(|(_, _, text)| text)
             .collect();
         assert_eq!(read, texts, "{markup}");
-        visit_candidate_sources_mut(&mut candidate, &mut |text| *text = json!("[seen]"));
-        assert_eq!(
-            candidate["groundingMetadata"]["searchEntryPoint"]["renderedContent"],
-            json!(rewritten),
-            "{markup}"
-        );
     }
 }
 
-/// What a page shows is written as HTML again, and only where it was rewritten.
+/// HTML is delivered as it came, or not at all: no part of it is written anew.
 #[test]
-fn a_rewritten_search_suggestion_stays_markup() {
-    let markup = "<b>a &amp; b&nbsp;</b><i>c &lt; d</i>";
-    let mut candidate = json!({"groundingMetadata": {"renderedContent": markup}});
-    let rendered = |candidate: &Value| candidate["groundingMetadata"]["renderedContent"].clone();
+fn search_suggestions_go_if_a_text_in_them_is_rewritten() {
+    let markup = "<b>a &amp; b&nbsp;</b><i>c &mdash; d</i>";
+    // The member is read alike wherever it is.
+    for holder in [None, Some("searchEntryPoint"), Some("added")] {
+        let rendered = json!({"renderedContent": markup, "note": "e"});
+        let metadata = match holder {
+            None => rendered,
+            Some(holder) => json!({holder: rendered}),
+        };
+        let mut candidate = json!({"groundingMetadata": metadata});
 
-    visit_candidate_sources_mut(&mut candidate, &mut |_| {});
-    assert_eq!(rendered(&candidate), json!(markup));
+        let before = candidate.clone();
+        visit_candidate_sources_mut(&mut candidate, &mut |text| {
+            if text == "e" {
+                *text = json!("[seen]");
+            }
+        });
+        let rewritten = before.to_string().replace("\"e\"", "\"[seen]\"");
+        assert_eq!(candidate.to_string(), rewritten);
 
-    visit_candidate_sources_mut(&mut candidate, &mut |text| {
-        if text == "c < d" {
-            *text = json!("<seen> & d");
-        }
-    });
-    assert_eq!(
-        rendered(&candidate),
-        json!("<b>a &amp; b&nbsp;</b><i>&lt;seen&gt; &amp; d</i>")
-    );
-    let texts: Vec<String> = source_texts(&candidate)
-        .into_iter()
-        .map(|(_, _, text)| text)
-        .collect();
-    assert_eq!(texts[1], "<seen> & d");
+        visit_candidate_sources_mut(&mut candidate, &mut |text| {
+            if text.as_str().is_some_and(|text| text.starts_with("c ")) {
+                *text = json!("[seen]");
+            }
+        });
+        let markup = json!(markup).to_string();
+        assert_eq!(candidate.to_string(), rewritten.replace(&markup, "\"\""));
+    }
+}
+
+/// Every byte of the markup is read a fixed number of times. With work that grows
+/// with the square of the length, this test takes minutes.
+#[test]
+fn long_search_suggestions_are_read_in_one_pass() {
+    for (piece, shows_text) in [
+        ("<!-->", false),
+        ("<!-- a -->", false),
+        ("<!----!>", false),
+        ("<!--", true),
+        ("<", true),
+        ("</", true),
+        ("<b>", false),
+        ("<a b='>", false),
+        ("<style>", true),
+        ("<style></b></style>", false),
+        ("&amp;<b>", true),
+        ("&", true),
+    ] {
+        let markup = piece.repeat(200_000);
+        let candidate = json!({"groundingMetadata": {"renderedContent": markup}});
+        assert_eq!(!source_texts(&candidate).is_empty(), shows_text, "{piece}");
+    }
 }
 
 /// Only a Responses API document has a message in place of an answer. An error

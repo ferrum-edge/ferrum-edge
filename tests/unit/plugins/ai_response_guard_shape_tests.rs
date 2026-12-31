@@ -1084,9 +1084,30 @@ fn gemini_answers_from(sources: &Value) -> [(&'static str, String); 3] {
 
 #[tokio::test]
 async fn the_sources_of_a_gemini_answer_are_redacted() {
-    let sources = gemini_sources(&format!("ssn {SSN}"), "https://example.com");
+    let mut sources = gemini_sources(&format!("ssn {SSN}"), "https://example.com");
+    let entry_point = sources["groundingMetadata"]["searchEntryPoint"].take();
     for (content_type, body) in gemini_answers_from(&sources) {
         assert_every_occurrence_is_governed("gemini sources", content_type, &body).await;
+    }
+
+    // HTML is not rewritten. A match in what it shows empties it.
+    let answers = |entry_point: &Value| {
+        gemini_answers_from(&json!({"groundingMetadata": {"searchEntryPoint": entry_point}}))
+    };
+    let mut emptied = entry_point.clone();
+    emptied["renderedContent"] = json!("");
+    for ((content_type, body), (_, expected)) in answers(&entry_point).iter().zip(answers(&emptied))
+    {
+        assert_eq!(
+            deliver(guard("reject"), content_type, body).await,
+            Err("pii:ssn".to_string()),
+            "{content_type}"
+        );
+        assert_eq!(
+            deliver(guard("redact"), content_type, body).await,
+            Ok(expected),
+            "{content_type}"
+        );
     }
 }
 

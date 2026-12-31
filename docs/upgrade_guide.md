@@ -83,8 +83,10 @@ refuse it.
 | Bedrock Converse | the cited parts of the answer in `citationsContent.content[]`, and the `title`, `source` and `sourceContent[].text` of each entry in `citationsContent.citations[]` | buffered answers; a Converse stream is still uninspectable |
 | Gemini, Vertex | in `groundingMetadata` and `citationMetadata` of each candidate: titles and passages of the sources, the searches that the model ran, and the text of the search suggestions. Links and identifiers are left out | buffered and streamed answers |
 
-A match there has the same effect as one in other text. In `ai_response_guard`,
-`max_completion_length` now counts the cited parts of a Bedrock answer. It counts no source.
+A match there has the same effect as one in other text, but `ai_response_guard` does not rewrite the
+HTML of the search suggestions: with `action: redact`, a match in it empties `renderedContent`. The
+`max_completion_length` of this plugin now counts the cited parts of a Bedrock answer. It counts no
+source.
 
 **You are affected if** your routes use citations of Bedrock, or Gemini with Google Search, Google
 Maps, file search or a Vertex data store, and a rule matches a text of these sources. For example, a
