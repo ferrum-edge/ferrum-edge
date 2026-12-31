@@ -453,7 +453,8 @@ unrecognized path are hashed byte-for-byte so CR bytes in `.der` / `.bin` (and
 similar) cannot change unnoticed. Incidental crate-local `Cargo.lock` files
 created by documented standalone vendor tests are ignored by default; intentionally
 committed lockfiles that pin a standalone regression graph (currently
-`vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock`) are allowlisted in
+`vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock` and
+`vendor/h2-0.4.20-ferrum-patched/Cargo.lock`) are allowlisted in
 `GOVERNED_VENDOR_LOCKFILES` and must appear in the manifest. The guard runs in
 the normal integration suite (the `mesh-protocols` Integration Tests shard in
 `ci.yml`), so a PR that changes any governed vendored byte without regenerating
