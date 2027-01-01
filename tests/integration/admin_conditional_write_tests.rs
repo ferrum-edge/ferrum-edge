@@ -2917,6 +2917,10 @@ async fn conditional_restore_keeps_a_failed_query_an_outage() {
     let dir = TempDir::new().unwrap();
     let db = make_store(&dir).await;
     let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    // One connection for every rename: SQLite checks the new name against the
+    // schema that the connection last read, so another pooled connection could
+    // still know `moved_away` and refuse the next rename.
+    let mut renames = db.pool().acquire().await.unwrap();
     seed_every_snapshot_resource(db.as_ref(), &base, "ferrum").await;
     let opened = get(&base, "/backup?conditional=true").await;
     assert_eq!(opened.status, 200, "{}", opened.body);
@@ -2926,7 +2930,7 @@ async fn conditional_restore_keeps_a_failed_query_an_outage() {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE {from} RENAME TO {to}"
             )))
-            .execute(&db.pool())
+            .execute(&mut *renames)
             .await
             .unwrap();
             let backup = get(&base, "/backup?conditional=true").await;
