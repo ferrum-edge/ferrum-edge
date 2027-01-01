@@ -2051,6 +2051,11 @@ async fn run_tcp(args: &BenchArgs) -> anyhow::Result<()> {
 #[allow(unused_assignments)] // next_timeout assignments are defensive — drain loop may not always produce Timeout
 async fn run_udp(args: &BenchArgs) -> anyhow::Result<()> {
     let addr: SocketAddr = args.target.parse().context("invalid UDP target address")?;
+    // Bench branch only (#8521): every second client uses the second listener.
+    let second: Option<SocketAddr> = match std::env::var("BENCH_UDP_TARGET2") {
+        Ok(target) => Some(target.parse().context("invalid BENCH_UDP_TARGET2")?),
+        Err(_) => None,
+    };
     let mut phases =
         Phases::new(Duration::from_secs(args.duration)).with_payload(args.payload_size);
     let connections = phases.connections();
@@ -2068,7 +2073,8 @@ async fn run_udp(args: &BenchArgs) -> anyhow::Result<()> {
         None
     };
 
-    for _ in 0..args.concurrency {
+    for client in 0..args.concurrency {
+        let addr = if client % 2 == 1 { second.unwrap_or(addr) } else { addr };
         let payload = payload.clone();
         let shared_cert = shared_cert.clone();
         let mut metrics = phases.worker();

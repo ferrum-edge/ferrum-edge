@@ -1868,6 +1868,8 @@ PYEOF
                 fi
                 start_backend
                 h1_trace_start || { stop_gateway; continue; }
+                unset BENCH_UDP_TARGET2
+                [ "$gw" != ferrum-exp-two ] || export BENCH_UDP_TARGET2=127.0.0.1:5013
                 case "$gw" in
                     direct) ;;
                     ferrum|ferrum-exp-*)

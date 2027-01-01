@@ -12,6 +12,17 @@ proxies:
     auth_mode: single
     plugins: []
 
+  # Bench branch only (#8521): a second listener for the arm ferrum-exp-two.
+  - id: "udp-echo-two"
+    name: "UDP Echo Proxy 2"
+    listen_port: 5013
+    backend_scheme: udp
+    backend_host: "127.0.0.1"
+    backend_port: 3005
+    udp_idle_timeout_seconds: 30
+    auth_mode: single
+    plugins: []
+
   - id: "udp-health"
     name: "Health Check"
     listen_path: "/health"
