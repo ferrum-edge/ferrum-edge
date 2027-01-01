@@ -13361,6 +13361,16 @@ pub(crate) fn conditional_backup_data_integrity_body_for_test(
     conditional_snapshots::backup_data_integrity_body(integrity_error)
 }
 
+/// Test-support access to the `500` body of a deployment snapshot or a
+/// conditional deployment mutation (see `crate::_test_support`).
+#[doc(hidden)]
+pub(crate) fn deployment_data_integrity_body_for_test(
+    integrity_error: &SnapshotDataIntegrityError,
+    durable: &str,
+) -> serde_json::Value {
+    deployment_mutations::undecodable_body(integrity_error, durable)
+}
+
 /// Why an unconditional restore is refused on a store that cannot commit it
 /// atomically, unless the caller opts in with `confirm_non_atomic=true`.
 pub(crate) const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str = "Restore refused: this database cannot commit an unconditional restore atomically \
@@ -14415,6 +14425,21 @@ async fn plan_restore_namespace_registry(
     };
     let existing = match db.get_namespace(namespace).await {
         Ok(existing) => existing,
+        Err(error)
+            if crate::config::namespace_registry::is_namespace_registry_corrupt(&error)
+                .is_some() =>
+        {
+            error!(
+                namespace = %namespace,
+                "Restore: aborting — the namespace registry record cannot be decoded; existing config NOT deleted"
+            );
+            return Err(json_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &restore_data_integrity_body(&SnapshotDataIntegrityError::namespace_record(
+                    namespace, error,
+                )),
+            ));
+        }
         Err(_error) => {
             warn_persistence_failure_redacted("restore_namespace_registry_read");
             return Err(json_response(

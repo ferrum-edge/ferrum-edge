@@ -1597,6 +1597,9 @@ It uses an authoritative database read without cached fallback and admits a
 security audit record before returning the body with `Cache-Control: no-store`.
 Basic credentials contain stored password hashes, never plaintext passwords.
 Ordinary consumer GETs retain their credential projection.
+A stored consumer that cannot be decoded returns `500` with
+`failure_class: "data_integrity"` and is named in `verification_error_details`;
+a retry does not help until it is repaired. An unavailable database returns `503`.
 
 For namespace-wide planning, `/backup?conditional=true` supplies complete rows,
 per-row ETags and a namespace ETag from one primary snapshot. Send that namespace
@@ -1931,8 +1934,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "If-Match: $ETAG" \
   authoritative state or admission lease returns `503`. A stored resource that
   cannot be decoded returns `500` with `failure_class: "data_integrity"` and is
   named, on the backup and on the restore; it is not compared, so this precedes
-  `412`. Namespace metadata that the store rejects, such as a corrupt registry
-  record, is not named and returns `503` even while the database is reachable. See
+  `412`. The namespace registry record counts as a resource of type `namespace`
+  here. See
   [Conditional snapshots and restore](admin_backup_restore.md#conditional-snapshots-and-restore).
 - **After a `412`,** re-read the resource, or take another conditional namespace
   backup for restore, and reapply the intended edits to the current state.
@@ -1976,7 +1979,9 @@ deployment token to
 `PUT /api-specs/{id}?conditional=true`. These opt-in operations compare and
 partially mutate inside one owner-fenced transaction on all four supported
 stores (MongoDB requires a replica set). Stale evidence is `412`; invalid modes
-or headers refuse without fallback. Ordinary row deletion, spec replacement,
+or headers refuse without fallback. A stored resource of the namespace that
+cannot be decoded is a `500` that names it in `deployment_error_details`, on the
+snapshot and on both mutations; nothing is applied. Ordinary row deletion, spec replacement,
 backup and restore profiles retain their supported behavior.
 
 Only an acknowledgement with `durable: "committed"`, `live: "applied"` and

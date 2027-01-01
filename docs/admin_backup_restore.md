@@ -283,12 +283,10 @@ no tag and names the resource in `backup_error_details`:
 }
 ```
 
-Namespace metadata is not a resource, so it is never named. When the store
-rejects it, for example a namespace registry record with an invalid `created_at`,
-both steps answer `503`, although the database is reachable and a retry does not
-help. The restore can even report `failure_class: "connectivity"`. If a `503`
-persists while the database is reachable, call `GET /namespaces/{name}`: it
-answers `500` when the registry record is corrupt.
+The namespace registry record counts as a resource here. When the store rejects
+it, for example for an invalid `created_at`, both steps name it with the type
+`namespace` and the namespace as its id. Repair the record in the database: the
+admin API refuses a corrupt one.
 
 `conditional` body metadata is accepted and ignored by restore and batch. It
 does not establish a precondition by itself. Omitting `If-Match` retains the
@@ -727,13 +725,16 @@ outage carries the same class:
 }
 ```
 
-This is the answer with and without `If-Match`.
+This is the answer with and without `If-Match`. A restore whose body has
+`namespace_registry` also reads the namespace registry record; a corrupt one gives
+this answer with the type `namespace`. Without `If-Match` and that section, the
+record is not read.
 `restore_error_details` names the stored resource as fields, so a client does not
 have to parse the text in `restore_errors`. It has one entry and appears only on
 this answer. `resource_id` is the id without the namespace, and is absent when
 the id is unknown. The decode error itself is never returned. To find the
 document in MongoDB, use the `_id` `<namespace>:<id>`, or the namespace for a
-gateway trust bundle. A proxy, consumer, plugin config or upstream document
+gateway trust bundle or a registry record. A proxy, consumer, plugin config or upstream document
 whose `_id` is not `<namespace>:<id>` is reported with its whole `_id`.
 
 ## Restore vs. Batch

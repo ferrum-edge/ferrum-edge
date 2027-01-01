@@ -23286,6 +23286,122 @@ fn conditional_backup_500_data_integrity_body_names_the_resource_as_fields() {
     }
 }
 
+/// Compile one schema of the published spec, with its components.
+fn published_schema(spec: &serde_json::Value, pointer: &str) -> jsonschema::Validator {
+    let mut schema = spec
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or_else(|| panic!("{pointer} is an object"))
+        .clone();
+    schema.insert(
+        "$schema".to_string(),
+        json!("https://json-schema.org/draft/2020-12/schema"),
+    );
+    schema.insert("components".to_string(), spec["components"].clone());
+    jsonschema::draft202012::options()
+        .build(&serde_json::Value::Object(schema))
+        .unwrap_or_else(|error| panic!("{pointer} compiles: {error}"))
+}
+
+/// The deployment snapshot and both conditional mutations name a stored resource
+/// that cannot be decoded beside their acknowledgement members. The published
+/// schemas accept that body, and so does the acknowledgement schema, which a
+/// consumer of the contract may check every answer against.
+#[test]
+fn deployment_500_data_integrity_body_names_the_resource_as_fields() {
+    use ferrum_edge::_test_support::deployment_data_integrity_body_for_test;
+    use ferrum_edge::config::db_backend::SnapshotDataIntegrityError;
+
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    for route in [
+        "/paths/~1proxies~1{id}/delete",
+        "/paths/~1api-specs~1{id}/put",
+    ] {
+        assert_eq!(
+            spec.pointer(&format!("{route}/responses/500/$ref")),
+            Some(&json!(
+                "#/components/responses/DeploymentMutationServerError"
+            )),
+            "{route}"
+        );
+    }
+    let published = [
+        "/paths/~1deployment-snapshot/get/responses/500/content/application~1json/schema",
+        "/components/responses/DeploymentMutationServerError/content/application~1json/schema",
+        "/components/schemas/DeploymentDataIntegrityError",
+        "/components/schemas/DeploymentMutationAcknowledgement",
+    ]
+    .map(|pointer| (pointer, published_schema(&spec, pointer)));
+
+    for durable in ["not_started", "not_committed"] {
+        for (resource_id, detail) in [
+            (
+                Some("proxy-123"),
+                json!({"resource_type": "proxy", "resource_id": "proxy-123"}),
+            ),
+            (None, json!({"resource_type": "proxy"})),
+        ] {
+            let integrity_error = SnapshotDataIntegrityError::new(
+                "proxy",
+                resource_id.map(str::to_string),
+                anyhow::anyhow!("invalid hosts column: stored-secret-value"),
+            );
+            let body = deployment_data_integrity_body_for_test(&integrity_error, durable);
+            assert_eq!(
+                body,
+                json!({
+                    "error": "Deployment authority refused: the stored configuration contains a data-integrity error. Repair the identified stored resource.",
+                    "deployment_error_details": [detail],
+                    "failure_class": "data_integrity",
+                    "durable": durable,
+                    "live": "unconfirmed",
+                    "recovery_cleanup_authorized": false,
+                })
+            );
+            for (pointer, schema) in &published {
+                assert!(schema.is_valid(&body), "{pointer} must accept {body}");
+            }
+        }
+    }
+    let (pointer, named) = &published[2];
+    for details in [
+        json!([]),
+        json!([{"resource_id": "proxy-123"}]),
+        json!([{"resource_type": "proxy", "reason": "invalid hosts column"}]),
+    ] {
+        let body = json!({
+            "error": "refused", "failure_class": "data_integrity",
+            "durable": "not_started", "live": "unconfirmed",
+            "recovery_cleanup_authorized": false, "deployment_error_details": details,
+        });
+        assert!(!named.is_valid(&body), "{pointer} must refuse {body}");
+    }
+}
+
+/// The published schema of a verification whose consumer cannot be decoded. The
+/// integration suite pins the body itself on every store.
+#[test]
+fn consumer_verification_500_schema_requires_the_named_consumer() {
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    let schema = published_schema(
+        &spec,
+        "/paths/~1consumers~1{id}~1verification/get/responses/500/content/application~1json/schema",
+    );
+    let named = json!({
+        "error": "Consumer verification aborted: the stored consumer contains a data-integrity error. Repair it before retrying.",
+        "verification_error_details": [{"resource_type": "consumer", "resource_id": "consumer-1"}],
+        "failure_class": "data_integrity",
+    });
+    assert!(schema.is_valid(&named));
+    for missing in ["verification_error_details", "failure_class"] {
+        let mut body = named.clone();
+        body.as_object_mut().unwrap().remove(missing);
+        assert!(!schema.is_valid(&body), "{missing} is required");
+    }
+}
+
 /// The `500` a restore answers when a stored resource cannot be decoded names
 /// the resource as fields beside the text, and nothing else of the failure. The
 /// published schema accepts exactly that shape.

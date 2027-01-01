@@ -2471,6 +2471,16 @@ enum StoredValue {
     Mongo(Option<mongodb::bson::Bson>),
 }
 
+/// The columns that hold the namespace and the id of a stored resource. A
+/// registry record is its own namespace.
+fn stored_key(table: &str) -> (&'static str, &'static str) {
+    if table == "namespaces" {
+        ("name", "name")
+    } else {
+        ("namespace", "id")
+    }
+}
+
 impl RawStore {
     fn text(&self, value: &str) -> StoredValue {
         match self {
@@ -2482,12 +2492,13 @@ impl RawStore {
     async fn read(&self, table: &str, field: &str, namespace: &str, id: &str) -> StoredValue {
         use sqlx::Row;
 
+        let (namespace_key, id_key) = stored_key(table);
         match self {
             Self::Sql(store) => {
                 let filter = if store.db_type_str() == "postgres" {
-                    "namespace = $1 AND id = $2"
+                    format!("{namespace_key} = $1 AND {id_key} = $2")
                 } else {
-                    "namespace = ? AND id = ?"
+                    format!("{namespace_key} = ? AND {id_key} = ?")
                 };
                 let row = sqlx::query(sqlx::AssertSqlSafe(format!(
                     "SELECT {field} FROM {table} WHERE {filter}"
@@ -2506,7 +2517,7 @@ impl RawStore {
             Self::Mongo(raw) => {
                 let document = raw
                     .collection::<mongodb::bson::Document>(table)
-                    .find_one(mongodb::bson::doc! { "namespace": namespace, "id": id })
+                    .find_one(mongodb::bson::doc! { namespace_key: namespace, id_key: id })
                     .await
                     .unwrap()
                     .unwrap();
@@ -2525,12 +2536,13 @@ impl RawStore {
     ) {
         use mongodb::bson::{Document, doc};
 
+        let (namespace_key, id_key) = stored_key(table);
         let written = match (self, value) {
             (Self::Sql(store), StoredValue::Sql(value)) => {
                 let assignment = if store.db_type_str() == "postgres" {
-                    format!("{field} = $1 WHERE namespace = $2 AND id = $3")
+                    format!("{field} = $1 WHERE {namespace_key} = $2 AND {id_key} = $3")
                 } else {
-                    format!("{field} = ? WHERE namespace = ? AND id = ?")
+                    format!("{field} = ? WHERE {namespace_key} = ? AND {id_key} = ?")
                 };
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE {table} SET {assignment}"
@@ -2549,7 +2561,7 @@ impl RawStore {
                     None => doc! { "$unset": { field: "" } },
                 };
                 raw.collection::<Document>(table)
-                    .update_one(doc! { "namespace": namespace, "id": id }, update)
+                    .update_one(doc! { namespace_key: namespace, id_key: id }, update)
                     .await
                     .unwrap()
                     .matched_count
@@ -2587,6 +2599,45 @@ fn backup_data_integrity_body(resource_type: &str, resource_id: Option<&str>) ->
     })
 }
 
+/// The whole `500` body of deployment authority that such a resource stops.
+fn deployment_data_integrity_body(
+    resource_type: &str,
+    resource_id: Option<&str>,
+    durable: &str,
+) -> Value {
+    json!({
+        "error": "Deployment authority refused: the stored configuration contains a data-integrity error. Repair the identified stored resource.",
+        "deployment_error_details": [data_integrity_detail(resource_type, resource_id)],
+        "failure_class": "data_integrity",
+        "durable": durable,
+        "live": "unconfirmed",
+        "recovery_cleanup_authorized": false,
+    })
+}
+
+/// The whole `500` body of a verification whose consumer cannot be decoded.
+fn verification_data_integrity_body(consumer_id: &str) -> Value {
+    json!({
+        "error": "Consumer verification aborted: the stored consumer contains a data-integrity error. Repair it before retrying.",
+        "verification_error_details": [data_integrity_detail("consumer", Some(consumer_id))],
+        "failure_class": "data_integrity",
+    })
+}
+
+/// Remove `stored-proxy` under an original deployment token.
+async fn remove_stored_deployment(base: &str, namespace: &str, token: Option<&str>) -> Reply {
+    send_ns(
+        Method::DELETE,
+        base,
+        "/proxies/stored-proxy?conditional=true&cleanup_orphaned_upstream=false",
+        &admin_token(),
+        token,
+        None,
+        namespace,
+    )
+    .await
+}
+
 fn data_integrity_detail(resource_type: &str, resource_id: Option<&str>) -> Value {
     match resource_id {
         Some(id) => json!({"resource_type": resource_type, "resource_id": id}),
@@ -2605,6 +2656,20 @@ async fn restore_ns(base: &str, namespace: &str, if_match: Option<&str>, body: &
         namespace,
     )
     .await
+}
+
+/// Write the registry record of `namespace`.
+async fn register_namespace(base: &str, namespace: &str) {
+    let registered = send(
+        Method::POST,
+        base,
+        "/namespaces",
+        &admin_token(),
+        None,
+        Some(&json!({"name": namespace})),
+    )
+    .await;
+    assert_eq!(registered.status, 201, "{}", registered.body);
 }
 
 /// Seed one resource of every type a conditional snapshot reads.
@@ -2666,19 +2731,21 @@ async fn seed_every_snapshot_resource(
 
 /// A stored resource that cannot be decoded stops a conditional restore with the
 /// `500` an unconditional restore gives, and the conditional backup before it
-/// names the same resource. Nothing is deleted, no stored value is sent, and
-/// the namespace guard is free again: every further restore here needs it.
-async fn assert_conditional_restore_names_undecodable_resources(
-    db: Arc<dyn DatabaseBackend>,
-    raw: RawStore,
-) {
+/// names the same resource. So do the deployment snapshot and a conditional
+/// deployment mutation, and the verification of a consumer. Nothing is deleted,
+/// no stored value is sent, and the namespace guard is free again: every further
+/// restore here needs it.
+async fn assert_undecodable_resources_are_named(db: Arc<dyn DatabaseBackend>, raw: RawStore) {
     use ferrum_edge::config::db_backend::{
         AtomicBatchGraph, ConditionalNamespaceRestore, NamespaceConfigAdmissionLeaseRef,
-        SnapshotDataIntegrityError,
+        SnapshotDataIntegrityError, SnapshotDigest,
     };
+    use ferrum_edge::config::deployment_mutation::DeploymentPrecondition;
 
+    let validation_http_client = ferrum_edge::plugins::PluginHttpClient::default();
     let namespace = format!("undecodable-{}", uuid::Uuid::new_v4());
     let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    register_namespace(&base, &namespace).await;
     let spec_id = seed_every_snapshot_resource(db.as_ref(), &base, &namespace).await;
     let opened = get_ns(&base, "/backup?conditional=true", &namespace).await;
     assert_eq!(opened.status, 200, "{}", opened.body);
@@ -2689,6 +2756,11 @@ async fn assert_conditional_restore_names_undecodable_resources(
         .unwrap()
         .digest()
         .unwrap();
+    let authority = get_ns(&base, "/deployment-snapshot", &namespace).await;
+    assert_eq!(authority.status, 200, "{}", authority.body);
+    let token = authority.etag.as_deref();
+    let deployment_expected =
+        SnapshotDigest::of_representation(&authority.body["evidence"]).unwrap();
 
     let unpaired_digest = "a".repeat(64);
     let cases = [
@@ -2737,7 +2809,16 @@ async fn assert_conditional_restore_names_undecodable_resources(
             "api_spec",
             spec_id.as_str(),
         ),
+        // The registry record: the backup's `namespace_registry` section.
+        (
+            "namespaces",
+            "created_at",
+            STORED_SECRET,
+            "namespace",
+            namespace.as_str(),
+        ),
     ];
+    let refused_backups = cases.len();
     for (table, field, damage, resource_type, id) in cases {
         let case = format!("{table}.{field}");
         let intact = raw.read(table, field, &namespace, id).await;
@@ -2764,8 +2845,29 @@ async fn assert_conditional_restore_names_undecodable_resources(
         );
         assert_eq!(backup.etag, None, "{case}: no tag without a snapshot");
 
-        // The replacement transaction reads the namespace again, before its
-        // first delete. A row can be damaged after the handler's own read.
+        let refused_authority =
+            deployment_data_integrity_body(resource_type, Some(id), "not_started");
+        let snapshot = get_ns(&base, "/deployment-snapshot", &namespace).await;
+        assert_eq!(snapshot.status, 500, "{case}: {}", snapshot.body);
+        assert_eq!(snapshot.body, refused_authority, "{case}");
+        assert_eq!(snapshot.etag, None, "{case}: no token without a snapshot");
+        let removal = remove_stored_deployment(&base, &namespace, token).await;
+        assert_eq!(removal.status, 500, "{case}: {}", removal.body);
+        assert_eq!(removal.body, refused_authority, "{case}");
+
+        let path = "/consumers/stored-consumer/verification";
+        let verification = get_ns(&base, path, &namespace).await;
+        if table == "consumers" {
+            assert_eq!(verification.status, 500, "{case}: {}", verification.body);
+            assert_eq!(verification.body, verification_data_integrity_body(id));
+            assert_eq!(verification.etag, None, "{case}: no tag for it either");
+        } else {
+            assert_eq!(verification.status, 200, "{case}: {}", verification.body);
+        }
+
+        // The replacement transaction and the deployment mutation read the
+        // namespace again, before their first delete. A row can be damaged after
+        // the handler's own read.
         let owner = uuid::Uuid::new_v4().to_string();
         let generation =
             acquire_namespace_config_admission_lease_after_handler(db.as_ref(), &namespace, &owner)
@@ -2787,16 +2889,33 @@ async fn assert_conditional_restore_names_undecodable_resources(
             gateway_trust_bundles: Some(&[]),
             namespace_registry: None,
         };
-        let error = db
+        let restore_error = db
             .restore_namespace_conditionally(&restore, &BatchConfigWriteMode::Admission)
             .await
             .unwrap_err();
-        let named = error
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<SnapshotDataIntegrityError>())
-            .unwrap_or_else(|| panic!("{case}: the transaction lost the identity: {error}"));
-        assert_eq!(named.resource_type(), resource_type, "{case}");
-        assert_eq!(named.resource_id(), Some(id), "{case}");
+        let precondition = DeploymentPrecondition {
+            namespace: &namespace,
+            expected: deployment_expected,
+            lease: NamespaceConfigAdmissionLeaseRef {
+                owner: &owner,
+                generation,
+            },
+            validation_http_client: &validation_http_client,
+        };
+        let removal_error = db
+            .remove_deployment_conditionally("stored-proxy", &precondition)
+            .await
+            .unwrap_err();
+        for (operation, error) in [("restore", restore_error), ("removal", removal_error)] {
+            let named = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<SnapshotDataIntegrityError>())
+                .unwrap_or_else(|| {
+                    panic!("{case}: the {operation} transaction lost the identity: {error}")
+                });
+            assert_eq!(named.resource_type(), resource_type, "{case} {operation}");
+            assert_eq!(named.resource_id(), Some(id), "{case} {operation}");
+        }
         assert!(
             db.release_namespace_config_admission_lease(&namespace, &owner)
                 .await
@@ -2816,6 +2935,8 @@ async fn assert_conditional_restore_names_undecodable_resources(
             repaired.etag, opened.etag,
             "{case}: nothing else may have changed"
         );
+        let repaired = get_ns(&base, "/deployment-snapshot", &namespace).await;
+        assert_eq!(repaired.etag, authority.etag, "{case}: the token is back");
     }
 
     let failures: Vec<_> = db
@@ -2833,7 +2954,11 @@ async fn assert_conditional_restore_names_undecodable_resources(
         .into_iter()
         .filter(|event| event.outcome != "success")
         .collect();
-    assert_eq!(failures.len(), 7, "every refused backup is audited");
+    assert_eq!(
+        failures.len(),
+        refused_backups,
+        "every refused backup is audited"
+    );
     for event in failures {
         assert_eq!(event.outcome, "failure");
         assert_eq!(event.diff["failure_category"], "unavailable");
@@ -2910,8 +3035,137 @@ async fn conditional_restore_leaves_out_an_id_it_cannot_read() {
     }
 }
 
+/// SQLite stores text that is not valid UTF-8, and the driver then fails the
+/// whole query before any row is there. That is still corrupt data, not an
+/// outage, in every table of a snapshot. Only the registry record and a verified
+/// consumer have an id then, because the request gives it.
+#[tokio::test]
+async fn a_stored_value_that_the_driver_cannot_decode_is_not_an_outage() {
+    let dir = TempDir::new().unwrap();
+    let db = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    register_namespace(&base, "registered").await;
+    seed_every_snapshot_resource(db.as_ref(), &base, "registered").await;
+    // One connection without foreign keys: the association columns have them.
+    let mut raw = db.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *raw)
+        .await
+        .unwrap();
+    let attached = json!({"id": "attached-plugin", "plugin_name": "cors", "scope": "proxy",
+        "proxy_id": "stored-proxy", "config": {"allowed_origins": ["https://example.com"]}});
+    let attached = send_ns(
+        Method::POST,
+        &base,
+        "/plugins/config",
+        &admin_token(),
+        None,
+        Some(&attached),
+        "registered",
+    )
+    .await;
+    assert_eq!(attached.status, 201, "{}", attached.body);
+    let opened = get_ns(&base, "/backup?conditional=true", "registered").await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let authority = get_ns(&base, "/deployment-snapshot", "registered").await;
+    assert_eq!(authority.status, 200, "{}", authority.body);
+
+    for (table, column, resource_type, resource_id) in [
+        ("proxy_plugins", "plugin_config_id", "proxy_plugin", None),
+        ("proxies", "backend_host", "proxy", None),
+        ("consumers", "username", "consumer", None),
+        ("plugin_configs", "plugin_name", "plugin_config", None),
+        ("upstreams", "targets", "upstream", None),
+        (
+            "gateway_trust_bundles",
+            "trust_domain",
+            "gateway_trust_bundle",
+            None,
+        ),
+        ("api_specs", "content_hash", "api_spec", None),
+        ("namespaces", "created_at", "namespace", Some("registered")),
+    ] {
+        let scope = if table == "namespaces" {
+            "name"
+        } else {
+            "namespace"
+        };
+        // Blobs, so that the damaged text itself can be put back unread.
+        let change = |to: &str| {
+            sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET {column} = {to} WHERE {scope} = 'registered'"
+            ))
+        };
+        let damaged = sqlx::query(change(&format!(
+            "CAST(CAST({column} AS BLOB) || x'ff' AS TEXT)"
+        )))
+        .execute(&mut *raw)
+        .await
+        .unwrap();
+        assert!(damaged.rows_affected() > 0, "{table}");
+
+        let etag = opened.etag.as_deref();
+        for (case, if_match) in [("conditional", etag), ("unconditional", None)] {
+            let refused = restore_ns(&base, "registered", if_match, &opened.body).await;
+            assert_eq!(refused.status, 500, "{table} {case}: {}", refused.body);
+            assert_eq!(
+                refused.body,
+                restore_data_integrity_body(resource_type, resource_id),
+                "{table} {case}"
+            );
+        }
+        let backup = get_ns(&base, "/backup?conditional=true", "registered").await;
+        assert_eq!(backup.status, 500, "{table}: {}", backup.body);
+        assert_eq!(
+            backup.body,
+            backup_data_integrity_body(resource_type, resource_id),
+            "{table}"
+        );
+        let refused = deployment_data_integrity_body(resource_type, resource_id, "not_started");
+        let snapshot = get_ns(&base, "/deployment-snapshot", "registered").await;
+        assert_eq!(snapshot.status, 500, "{table}: {}", snapshot.body);
+        assert_eq!(snapshot.body, refused, "{table}");
+        let removal =
+            remove_stored_deployment(&base, "registered", authority.etag.as_deref()).await;
+        assert_eq!(removal.status, 500, "{table}: {}", removal.body);
+        assert_eq!(removal.body, refused, "{table}");
+        if table == "consumers" {
+            let path = "/consumers/stored-consumer/verification";
+            let verification = get_ns(&base, path, "registered").await;
+            assert_eq!(verification.status, 500, "{}", verification.body);
+            assert_eq!(
+                verification.body,
+                verification_data_integrity_body("stored-consumer")
+            );
+        }
+        if table == "namespaces" {
+            for path in ["/namespaces/registered", "/namespaces"] {
+                let read = get_ns(&base, path, "registered").await;
+                assert_eq!(read.status, 500, "{path}: {}", read.body);
+                assert_eq!(
+                    read.body["error"],
+                    "durable namespace registry record is corrupt and cannot be served",
+                    "{path}"
+                );
+            }
+        }
+
+        let repaired = sqlx::query(change(&format!(
+            "CAST(substr(CAST({column} AS BLOB), 1, length(CAST({column} AS BLOB)) - 1) AS TEXT)"
+        )))
+        .execute(&mut *raw)
+        .await
+        .unwrap();
+        assert_eq!(repaired.rows_affected(), damaged.rows_affected(), "{table}");
+        let readable = get_ns(&base, "/backup?conditional=true", "registered").await;
+        assert_eq!(readable.status, 200, "{table}: {}", readable.body);
+        assert_eq!(readable.etag, opened.etag, "nothing was deleted: {table}");
+    }
+}
+
 /// A query that fails says nothing about the stored data, so it stays the
-/// retryable `503` that names no resource.
+/// retryable `503` that names no resource, on the deployment and verification
+/// reads too.
 #[tokio::test]
 async fn conditional_restore_keeps_a_failed_query_an_outage() {
     let dir = TempDir::new().unwrap();
@@ -2924,8 +3178,25 @@ async fn conditional_restore_keeps_a_failed_query_an_outage() {
     seed_every_snapshot_resource(db.as_ref(), &base, "ferrum").await;
     let opened = get(&base, "/backup?conditional=true").await;
     assert_eq!(opened.status, 200, "{}", opened.body);
+    let authority = get(&base, "/deployment-snapshot").await;
+    assert_eq!(authority.status, 200, "{}", authority.body);
     let outage = json!({"error": "Authoritative conditional snapshot unavailable"});
-    for table in ["gateway_trust_bundles", "api_specs"] {
+    let registry_outage = json!({
+        "error": "Restore aborted: the namespace registry row could not be read. Existing config was NOT deleted.",
+        "failure_class": "connectivity",
+    });
+    let deployment_outage = json!({
+        "error": "Deployment mutation acknowledgement unavailable",
+        "durable": "not_started",
+        "live": "unconfirmed",
+        "recovery_cleanup_authorized": false,
+    });
+    for table in [
+        "gateway_trust_bundles",
+        "api_specs",
+        "namespaces",
+        "consumers",
+    ] {
         for (from, to) in [(table, "moved_away"), ("moved_away", table)] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "ALTER TABLE {from} RENAME TO {to}"
@@ -2934,89 +3205,142 @@ async fn conditional_restore_keeps_a_failed_query_an_outage() {
             .await
             .unwrap();
             let backup = get(&base, "/backup?conditional=true").await;
+            let verification = get(&base, "/consumers/stored-consumer/verification").await;
             if to == table {
                 assert_eq!(backup.status, 200, "{table}: {}", backup.body);
                 assert_eq!(backup.etag, opened.etag, "{table}");
+                assert_eq!(verification.status, 200, "{table}: {}", verification.body);
                 continue;
             }
             assert_eq!(backup.status, 503, "{table}: {}", backup.body);
             assert_eq!(backup.body, outage, "{table}");
+            if table == "consumers" {
+                assert_eq!(verification.status, 503, "{}", verification.body);
+                assert_eq!(verification.body, outage);
+            }
+            let snapshot = get(&base, "/deployment-snapshot").await;
+            assert_eq!(snapshot.status, 503, "{table}: {}", snapshot.body);
+            assert_eq!(snapshot.body, deployment_outage, "{table}");
+            let token = authority.etag.as_deref();
+            let removal = remove_stored_deployment(&base, "ferrum", token).await;
+            assert_eq!(removal.status, 503, "{table}: {}", removal.body);
+            assert_eq!(removal.body, deployment_outage, "{table}");
             let refused = restore_ns(&base, "ferrum", opened.etag.as_deref(), &opened.body).await;
             assert_eq!(refused.status, 503, "{table}: {}", refused.body);
-            assert_eq!(refused.body, outage, "{table}");
+            if table == "namespaces" {
+                // The body has `namespace_registry`, so the restore reads the
+                // record before the snapshot.
+                assert_eq!(refused.body, registry_outage);
+            } else {
+                assert_eq!(refused.body, outage, "{table}");
+            }
         }
     }
     let restored = restore_ns(&base, "ferrum", opened.etag.as_deref(), &opened.body).await;
     assert_eq!(restored.status, 200, "{}", restored.body);
 }
 
-/// Namespace metadata is not a resource: a corrupt registry record or change
-/// sequence names nothing and stays the `503`, while the database is reachable.
-/// Only `GET /namespaces/{name}` tells the corrupt record apart.
+/// A restore that writes the registry record reads it before the snapshot, with
+/// or without `If-Match`. A record that cannot be decoded is the same `500` there,
+/// and nothing is deleted. Without the section, only a conditional restore reads
+/// the record.
 #[tokio::test]
-async fn conditional_restore_does_not_name_corrupt_namespace_metadata() {
+async fn a_restore_names_a_corrupt_registry_record_it_has_to_read() {
     let dir = TempDir::new().unwrap();
     let db = make_store(&dir).await;
     let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
-    let created = send(
-        Method::POST,
-        &base,
-        "/namespaces",
-        &admin_token(),
-        None,
-        Some(&json!({"name": "registered"})),
-    )
-    .await;
-    assert_eq!(created.status, 201, "{}", created.body);
+    register_namespace(&base, "registered").await;
     seed_every_snapshot_resource(db.as_ref(), &base, "registered").await;
     let opened = get_ns(&base, "/backup?conditional=true", "registered").await;
     assert_eq!(opened.status, 200, "{}", opened.body);
-    let mut without_registry = opened.body.clone();
-    let section = without_registry
+    let etag = opened.etag.as_deref();
+    let mut without_section = opened.body.clone();
+    let section = without_section
         .as_object_mut()
         .unwrap()
         .remove("namespace_registry");
     assert!(section.is_some(), "{}", opened.body);
-    let unavailable = json!({"error": "Authoritative conditional snapshot unavailable"});
-    for (damage, repair, registry_status) in [
-        (
-            "UPDATE namespaces SET created_at = 'x' || created_at WHERE name = 'registered'",
-            "UPDATE namespaces SET created_at = substr(created_at, 2) WHERE name = 'registered'",
-            500,
-        ),
-        (
-            "INSERT INTO config_change_retention (namespace, retained_sequence, updated_at) \
-             VALUES ('registered', -1, '')",
-            "DELETE FROM config_change_retention WHERE namespace = 'registered'",
-            200,
-        ),
+
+    sqlx::query("UPDATE namespaces SET created_at = 'x' || created_at WHERE name = 'registered'")
+        .execute(&db.pool())
+        .await
+        .unwrap();
+    for (case, if_match, body) in [
+        ("conditional", etag, &opened.body),
+        ("conditional, no section", etag, &without_section),
+        ("unconditional", None, &opened.body),
     ] {
-        sqlx::query(damage).execute(&db.pool()).await.unwrap();
-        let backup = get_ns(&base, "/backup?conditional=true", "registered").await;
-        assert_eq!(backup.status, 503, "{damage}: {}", backup.body);
-        assert_eq!(backup.body, unavailable, "{damage}");
-        // A body with the registry section reads the record before the snapshot.
-        let etag = opened.etag.as_deref();
-        let refused = restore_ns(&base, "registered", etag, &opened.body).await;
-        assert_eq!(refused.status, 503, "{damage}: {}", refused.body);
-        assert!(refused.body.get("restore_error_details").is_none());
-        let refused = restore_ns(&base, "registered", etag, &without_registry).await;
-        assert_eq!(refused.status, 503, "{damage}: {}", refused.body);
-        assert_eq!(refused.body, unavailable, "{damage}");
-        let registry = get(&base, "/namespaces/registered").await;
-        assert_eq!(registry.status, registry_status, "{damage}");
-        sqlx::query(repair).execute(&db.pool()).await.unwrap();
-        let repaired = get_ns(&base, "/backup?conditional=true", "registered").await;
-        assert_eq!(repaired.etag, opened.etag, "{damage}: nothing else changed");
+        let refused = restore_ns(&base, "registered", if_match, body).await;
+        assert_eq!(refused.status, 500, "{case}: {}", refused.body);
+        assert_eq!(
+            refused.body,
+            restore_data_integrity_body("namespace", Some("registered")),
+            "{case}"
+        );
     }
+    let kept = get_ns(&base, "/consumers/stored-consumer", "registered").await;
+    assert_eq!(kept.status, 200, "nothing was deleted: {}", kept.body);
+    let overwrite = send(
+        Method::PUT,
+        &base,
+        "/namespaces/registered",
+        &admin_token(),
+        None,
+        Some(&json!({"name": "registered", "description": "repaired"})),
+    )
+    .await;
+    assert_eq!(overwrite.status, 500, "{}", overwrite.body);
+
+    // A failed read of the record is still an outage.
+    sqlx::query("ALTER TABLE namespaces RENAME TO moved_away")
+        .execute(&db.pool())
+        .await
+        .unwrap();
+    let outage = restore_ns(&base, "registered", None, &opened.body).await;
+    sqlx::query("ALTER TABLE moved_away RENAME TO namespaces")
+        .execute(&db.pool())
+        .await
+        .unwrap();
+    assert_eq!(outage.status, 503, "{}", outage.body);
+    assert!(outage.body.get("restore_error_details").is_none());
+
+    let restored = restore_ns(&base, "registered", None, &without_section).await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+}
+
+/// The change watermark belongs to no resource: a value the store rejects names
+/// nothing and stays the `503`, while the database is reachable.
+#[tokio::test]
+async fn a_corrupt_change_watermark_names_no_resource() {
+    let dir = TempDir::new().unwrap();
+    let db = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    seed_every_snapshot_resource(db.as_ref(), &base, "ferrum").await;
+    let opened = get(&base, "/backup?conditional=true").await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    sqlx::query(
+        "INSERT INTO config_change_retention (namespace, retained_sequence, updated_at) \
+         VALUES ('ferrum', -1, '')",
+    )
+    .execute(&db.pool())
+    .await
+    .unwrap();
+    let unavailable = json!({"error": "Authoritative conditional snapshot unavailable"});
+    let backup = get(&base, "/backup?conditional=true").await;
+    assert_eq!(backup.status, 503, "{}", backup.body);
+    assert_eq!(backup.body, unavailable);
+    let refused = restore_ns(&base, "ferrum", opened.etag.as_deref(), &opened.body).await;
+    assert_eq!(refused.status, 503, "{}", refused.body);
+    assert_eq!(refused.body, unavailable);
+    let snapshot = get(&base, "/deployment-snapshot").await;
+    assert_eq!(snapshot.status, 503, "{}", snapshot.body);
+    assert!(snapshot.body.get("deployment_error_details").is_none());
 }
 
 /// A resource that is damaged between the handler's own read and the one in the
-/// replacement transaction is named too. The view damages the bundle only for
-/// the second read: the first one is a read-only transaction.
-async fn assert_postgres_restore_names_a_resource_damaged_after_the_first_read(
-    db: Arc<DatabaseStore>,
-) {
+/// replacement or mutation transaction is named too. The view damages the bundle
+/// only for the second read: the first one is a read-only transaction.
+async fn assert_postgres_names_a_resource_damaged_after_the_first_read(db: Arc<DatabaseStore>) {
     let namespace = format!("damaged-later-{}", uuid::Uuid::new_v4());
     let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
     seed_every_snapshot_resource(db.as_ref(), &base, &namespace).await;
@@ -3039,6 +3363,8 @@ async fn assert_postgres_restore_names_a_resource_damaged_after_the_first_read(
     // The backup reads the namespace exactly as the handler's first read does.
     let first_read = get_ns(&base, "/backup?conditional=true", &namespace).await;
     let refused = restore_ns(&base, &namespace, opened.etag.as_deref(), &opened.body).await;
+    let authority = get_ns(&base, "/deployment-snapshot", &namespace).await;
+    let removal = remove_stored_deployment(&base, &namespace, authority.etag.as_deref()).await;
     for statement in [
         "DROP VIEW gateway_trust_bundles",
         "ALTER TABLE intact_trust_bundles RENAME TO gateway_trust_bundles",
@@ -3051,6 +3377,12 @@ async fn assert_postgres_restore_names_a_resource_damaged_after_the_first_read(
     assert_eq!(
         refused.body,
         restore_data_integrity_body("gateway_trust_bundle", Some(&namespace))
+    );
+    assert_eq!(authority.status, 200, "{}", authority.body);
+    assert_eq!(removal.status, 500, "{}", removal.body);
+    assert_eq!(
+        removal.body,
+        deployment_data_integrity_body("gateway_trust_bundle", Some(&namespace), "not_committed")
     );
     let after = get_ns(&base, "/backup?conditional=true", &namespace).await;
     assert_eq!(after.etag, opened.etag, "the transaction was rolled back");
@@ -3066,8 +3398,7 @@ async fn sqlite_conditional_restore_checks_state_and_lease_inside_the_transactio
     assert_batch_proxy_scoped_plugin_association_parity(db.as_ref()).await;
     assert_batch_admission_sees_implied_proxy_associations(db.as_ref()).await;
     assert_conditional_restore_checks_plugin_attachments(db.as_ref()).await;
-    assert_conditional_restore_names_undecodable_resources(db.clone(), RawStore::Sql(db.clone()))
-        .await;
+    assert_undecodable_resources_are_named(db.clone(), RawStore::Sql(db.clone())).await;
     assert_sql_deployment_raw_preservation(db.clone(), "sqlite", &url).await;
     assert_deployment_mutation_contract(db.clone()).await;
     assert_deployment_cancellation_and_live_ack(db.clone()).await;
@@ -4091,11 +4422,7 @@ async fn mongo_replica_set_conditional_restore_checks_state_and_lease_in_transac
         .await
         .unwrap()
         .database(&database);
-    assert_conditional_restore_names_undecodable_resources(
-        db.clone(),
-        RawStore::Mongo(raw.clone()),
-    )
-    .await;
+    assert_undecodable_resources_are_named(db.clone(), RawStore::Mongo(raw.clone())).await;
     let consumers_raw = raw.collection::<mongodb::bson::Document>("consumers");
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
         db.as_ref(),
@@ -4239,9 +4566,8 @@ async fn postgres_conditional_restore_checks_state_and_lease_in_transaction() {
     assert_batch_admission_sees_implied_proxy_associations(&db).await;
     assert_conditional_restore_checks_plugin_attachments(&db).await;
     let db = Arc::new(db);
-    assert_conditional_restore_names_undecodable_resources(db.clone(), RawStore::Sql(db.clone()))
-        .await;
-    assert_postgres_restore_names_a_resource_damaged_after_the_first_read(db.clone()).await;
+    assert_undecodable_resources_are_named(db.clone(), RawStore::Sql(db.clone())).await;
+    assert_postgres_names_a_resource_damaged_after_the_first_read(db.clone()).await;
     assert_sql_deployment_raw_preservation(db.clone(), "postgres", &url).await;
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
         db.as_ref(),
@@ -4292,8 +4618,7 @@ async fn mysql_conditional_restore_checks_state_and_lease_in_transaction() {
     assert_conditional_restore_checks_plugin_attachments(&db).await;
     assert_mysql_refuses_values_too_long_for_a_column(&db, &url).await;
     let db = Arc::new(db);
-    assert_conditional_restore_names_undecodable_resources(db.clone(), RawStore::Sql(db.clone()))
-        .await;
+    assert_undecodable_resources_are_named(db.clone(), RawStore::Sql(db.clone())).await;
     assert_sql_deployment_raw_preservation(db.clone(), "mysql", &url).await;
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
         db.as_ref(),
@@ -6395,6 +6720,7 @@ async fn assert_mongo_deployment_raw_preservation(
 
     // A schema-rejected resource field refuses authority rather than being
     // projected away, and does not erase the original stored representation.
+    // The document cannot be decoded, so the answer names it.
     consumers
         .update_one(
             doc! { "_id": format!("{namespace}:historical") },
@@ -6402,11 +6728,21 @@ async fn assert_mongo_deployment_raw_preservation(
         )
         .await
         .unwrap();
+    let refused = get_ns(&base, "/deployment-snapshot", &namespace).await;
+    assert_eq!(refused.status, 500, "{}", refused.body);
     assert_eq!(
-        get_ns(&base, "/deployment-snapshot", &namespace)
+        refused.body,
+        deployment_data_integrity_body("consumer", Some("historical"), "not_started")
+    );
+    assert_eq!(refused.etag, None);
+    assert_eq!(
+        consumers
+            .find_one(doc! { "_id": format!("{namespace}:historical") })
             .await
-            .status,
-        503
+            .unwrap()
+            .unwrap()
+            .get_str("future_resource_field"),
+        Ok("preserve")
     );
     consumers
         .update_one(

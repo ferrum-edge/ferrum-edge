@@ -393,6 +393,18 @@ impl FullLoadPurpose {
         }
     }
 
+    /// Classify a failed query of `resource_type` rows. The driver decodes every
+    /// value while it fetches, so a stored value that it cannot decode fails the
+    /// whole query. A restore snapshot reports that as corrupt data, without the
+    /// id that no row gave. Everything else, such as a lost connection, stays an
+    /// availability failure.
+    fn map_query_error(self, resource_type: &'static str, error: anyhow::Error) -> anyhow::Error {
+        if self == Self::RestoreSnapshot && is_undecodable_sql_value(&error) {
+            return self.map_row_error(resource_type, None, error);
+        }
+        error
+    }
+
     fn map_row_error(
         self,
         resource_type: &'static str,
@@ -474,6 +486,23 @@ impl std::error::Error for RowDecodeRejection {}
 /// [`anyhow::Error::is`].
 pub(crate) fn is_row_decode_rejection(err: &anyhow::Error) -> bool {
     err.is::<RowDecodeRejection>()
+}
+
+/// Returns `true` when the SQL driver failed because it could not decode a
+/// stored value, not because the database did not answer.
+pub(crate) fn is_undecodable_sql_value(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<sqlx::Error>(),
+            Some(
+                sqlx::Error::Decode(_)
+                    | sqlx::Error::ColumnDecode { .. }
+                    | sqlx::Error::ColumnIndexOutOfBounds { .. }
+                    | sqlx::Error::ColumnNotFound(_)
+                    | sqlx::Error::TypeNotFound { .. }
+            )
+        )
+    })
 }
 
 /// Attach a [`RowDecodeRejection`] marker unless one is already present.
@@ -3640,7 +3669,10 @@ impl DatabaseStore {
         // Release the driver copy of every stored spec document now that each
         // is decoded, rather than holding both until the snapshot returns.
         drop(rows);
-        let namespace_record = self.get_namespace_tx(tx, namespace).await?;
+        let namespace_record = self
+            .get_namespace_tx(tx, namespace)
+            .await
+            .map_err(|error| snapshot_namespace_record_error(namespace, error))?;
         let row = sqlx::query(self.q(
             "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM config_changes WHERE namespace = ?",
         ))
@@ -4165,7 +4197,7 @@ impl DatabaseStore {
                 {
                     purpose.map_row_error("proxy_plugin", None, error)
                 } else {
-                    error
+                    purpose.map_query_error("proxy_plugin", error)
                 }
             })?;
 
@@ -4187,7 +4219,8 @@ impl DatabaseStore {
             let rows: Vec<AnyRow> = query
                 .bind(self.full_load_page_size)
                 .fetch_all(&mut **tx)
-                .await?;
+                .await
+                .map_err(|error| purpose.map_query_error("proxy", error.into()))?;
             let fetched = rows.len();
             for row in rows {
                 let id: String = row.try_get("id").map_err(|error| {
@@ -4243,7 +4276,8 @@ impl DatabaseStore {
             let rows: Vec<AnyRow> = query
                 .bind(self.full_load_page_size)
                 .fetch_all(&mut **tx)
-                .await?;
+                .await
+                .map_err(|error| purpose.map_query_error("consumer", error.into()))?;
             let fetched = rows.len();
             for row in rows {
                 let id: String = row.try_get("id").map_err(|error| {
@@ -4289,7 +4323,8 @@ impl DatabaseStore {
             let rows: Vec<AnyRow> = query
                 .bind(self.full_load_page_size)
                 .fetch_all(&mut **tx)
-                .await?;
+                .await
+                .map_err(|error| purpose.map_query_error("plugin_config", error.into()))?;
             let fetched = rows.len();
             for row in rows {
                 let id: String = row.try_get("id").map_err(|error| {
@@ -5851,7 +5886,8 @@ impl DatabaseStore {
             let rows: Vec<AnyRow> = query
                 .bind(self.full_load_page_size)
                 .fetch_all(&mut **tx)
-                .await?;
+                .await
+                .map_err(|error| purpose.map_query_error("upstream", error.into()))?;
             let fetched = rows.len();
             for row in rows {
                 let id: String = row.try_get("id").map_err(|error| {
@@ -6785,11 +6821,13 @@ impl DatabaseStore {
         self.load_gateway_trust_bundle_tx(namespace, tx)
             .await
             .map_err(|error| {
-                // Only the row-decode marker means a corrupt row. A query
-                // failure has none and stays an availability failure.
+                // A query failure has no row-decode marker.
                 let resource_id = match error.downcast_ref::<RowDecodeRejection>() {
                     Some(rejection) => rejection.resource_id.clone(),
-                    None => return error,
+                    None => {
+                        return FullLoadPurpose::RestoreSnapshot
+                            .map_query_error(GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, error);
+                    }
                 };
                 FullLoadPurpose::RestoreSnapshot.map_row_error(
                     GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE,
@@ -11113,7 +11151,8 @@ impl DatabaseStore {
             ))
             .bind(name)
             .fetch_optional(&pool)
-            .await?;
+            .await
+            .map_err(namespace_record_query_error)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -11130,7 +11169,8 @@ impl DatabaseStore {
         let rows: Vec<AnyRow> =
             sqlx::query("SELECT name, description, created_at, updated_at FROM namespaces")
                 .fetch_all(pool)
-                .await?;
+                .await
+                .map_err(namespace_record_query_error)?;
         for row in rows {
             self.row_to_namespace_record(None, &row)?;
         }
@@ -11280,7 +11320,8 @@ impl DatabaseStore {
             ))
             .bind(name)
             .fetch_optional(&mut **tx)
-            .await?;
+            .await
+            .map_err(namespace_record_query_error)?;
         let Some(row) = row else {
             return Ok(None);
         };
@@ -16495,22 +16536,30 @@ async fn row_to_api_spec_async(
     Ok(spec)
 }
 
-/// Classify a failed `api_specs` query of a restore snapshot. Only a value the
-/// driver cannot decode is corrupt data; everything else, such as a lost
-/// connection, stays an availability failure.
+/// Classify a failed `api_specs` query of a restore snapshot.
 fn snapshot_api_spec_query_error(error: sqlx::Error) -> anyhow::Error {
-    match &error {
-        sqlx::Error::Decode(_)
-        | sqlx::Error::ColumnDecode { .. }
-        | sqlx::Error::ColumnIndexOutOfBounds { .. }
-        | sqlx::Error::ColumnNotFound(_)
-        | sqlx::Error::TypeNotFound { .. } => anyhow::Error::new(SnapshotDataIntegrityError::new(
-            "api_spec",
-            None,
-            error.into(),
-        )),
-        _ => error.into(),
+    FullLoadPurpose::RestoreSnapshot.map_query_error("api_spec", error.into())
+}
+
+/// Classify a failed query of `namespaces` rows. A stored value that the driver
+/// cannot decode is a corrupt record, like one that the store rejects later. Its
+/// column is not known.
+fn namespace_record_query_error(error: sqlx::Error) -> anyhow::Error {
+    let error = anyhow::Error::new(error);
+    if is_undecodable_sql_value(&error) {
+        return crate::config::namespace_registry::NamespaceRegistryCorrupt::field("row")
+            .into_error();
     }
+    error
+}
+
+/// Name the registry record of a restore snapshot that the store rejects. A
+/// failed read, such as a lost connection, stays an availability failure.
+fn snapshot_namespace_record_error(namespace: &str, error: anyhow::Error) -> anyhow::Error {
+    if crate::config::namespace_registry::is_namespace_registry_corrupt(&error).is_none() {
+        return error;
+    }
+    SnapshotDataIntegrityError::namespace_record(namespace, error).into()
 }
 
 /// Name the `api_specs` row of a restore snapshot that cannot be decoded.

@@ -73,10 +73,11 @@ recovery attempt and requires reconciling against the current authoritative
 state before starting a new operation.
 
 Snapshots require PostgreSQL, MySQL, SQLite or replica-set MongoDB. Standalone
-MongoDB returns `501`. Missing stores or unavailable/undecodable coherent state
-return `503`, without cached fallback. Existing representability checks remain:
+MongoDB returns `501`. Missing stores or unavailable coherent state return `503`,
+without cached fallback. A stored resource that cannot be decoded returns `500`
+(see [Undecodable stored resources](#undecodable-stored-resources)). That includes
 an unknown top-level field on a MongoDB resource whose typed schema rejects
-unknown fields refuses authority; it is never erased to make the operation
+unknown fields: it refuses authority and is never erased to make the operation
 succeed. Unknown metadata inside supported association objects and arbitrary
 credential/config maps is retained and fenced. Unknown collections are not
 mutated or represented as deployable resources by this profile.
@@ -189,6 +190,7 @@ body echoes. A confirmed response has `profile: "deployment-v1"`, `id`,
 | Commit or commit acknowledgement failed, or the settlement task was lost | 503 if a response is available | `unconfirmed` | `false`; durable state `unknown` |
 | Store, lease or admission failure before commit was attempted, ahead of the mutation transaction | 503 | `unconfirmed` | `false`; durable state `not_started` |
 | Lease loss or statement/admission failure inside the rolled-back mutation transaction | 503 | `unconfirmed` | `false`; durable state `not_committed` |
+| A stored resource cannot be decoded | 500 | `unconfirmed` | `false`; durable state `not_started` ahead of the mutation transaction, `not_committed` inside it |
 | Precondition/graph refusal | 412/409 | `unconfirmed` | `false`; durable state `not_committed` |
 | Namespace too large inside the mutation transaction | 507 | `unconfirmed` | `false`; durable state `not_committed` |
 
@@ -214,6 +216,32 @@ and may carry `X-Ferrum-Config-Cursor`. Pre-commit responses never carry that
 cursor. Conditional dependency or ownership refusals use the deployment
 acknowledgement at `409` for both removal and spec replacement. A `503` from
 either mode never authorizes automatic recovery replay or journal removal.
+
+### Undecodable stored resources
+
+The snapshot and both mutations read the whole namespace, so one stored resource
+that cannot be decoded stops them, also when it does not belong to the target.
+They answer `500`, issue no token and apply nothing:
+
+```json
+{
+  "error": "Deployment authority refused: the stored configuration contains a data-integrity error. Repair the identified stored resource.",
+  "failure_class": "data_integrity",
+  "deployment_error_details": [
+    { "resource_type": "proxy", "resource_id": "proxy-123" }
+  ],
+  "durable": "not_started",
+  "live": "unconfirmed",
+  "recovery_cleanup_authorized": false
+}
+```
+
+`resource_id` is absent when it is unknown, and the decode error itself is never
+returned. A retry does not help until the resource is repaired. The repair
+changes the namespace, so a token from before it can be stale (`412`). Releases
+up to 1.7.0 answered `503` here, like an unavailable database.
+
+### What a consumer must do
 
 A consumer adopting this capability must:
 
