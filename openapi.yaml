@@ -5752,9 +5752,9 @@ paths:
         namespace whose canonical representation exceeds 64 MiB returns `507`.
         A stored resource that cannot be decoded returns `500` with
         `failure_class: data_integrity` and is named in `backup_error_details`;
-        an unavailable database returns `503`. So does a corrupt namespace
-        registry record or change sequence, which is not named; a retry does
-        not help then.
+        an unavailable database returns `503`. So does namespace metadata that
+        the store rejects, such as a corrupt registry record: it is not named,
+        and a retry does not help.
         Consumer credentials on this path are copied exactly, including older
         stored fields, rather than canonicalized for archival restoration.
 
