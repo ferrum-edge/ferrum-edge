@@ -113,7 +113,9 @@ fn running_proxy_listens_on(state: &AdminState, proxy: &Proxy, port: u16) -> boo
                 && running.listen_port == Some(port)
                 && running.dispatch_kind.is_stream()
                 && running.dispatch_kind.is_udp() == proxy.dispatch_kind.is_udp()
-        }) && proxy_state.stream_listener_manager.serves_port(port)
+        }) && proxy_state
+            .stream_listener_manager
+            .serves_port(port, proxy.dispatch_kind.is_udp())
     })
 }
 
@@ -5583,33 +5585,21 @@ impl AdminResource for PluginConfig {
     }
 }
 
-/// Validate a plugin config that defines or uses a log schema without the stored
-/// graph, as if the schema that it names existed.
+/// Validate the definition of a plugin config that defines or uses a log schema,
+/// without looking up the schema that it names.
 async fn validate_log_schema_participant_alone(
     state: &AdminState,
     plugin: &PluginConfig,
-) -> Result<(), AfterValidateError> {
-    let mut alone = GatewayConfig {
-        plugin_configs: vec![plugin.clone()],
-        ..Default::default()
-    };
-    if let Some(name) = plugin.config.get("schema_ref").and_then(Value::as_str) {
-        alone.plugin_configs.push(PluginConfig {
-            plugin_name: "transaction_log_schema".to_string(),
-            scope: PluginScope::Global,
-            proxy_id: None,
-            config: json!({"schemas": {name: {"summary_type": "both"}}}),
-            ..plugin.clone()
-        });
+) -> Result<(), String> {
+    if plugin.enabled {
+        let name = format!("plugin {:?}", plugin.plugin_name);
+        crate::plugins::utils::log_schema::schema_ref(&plugin.config, &name)?;
     }
-    let http_client = super::plugin_validation_http_client(state)
-        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_transaction_log_schema_graph_on_blocking_pool(
-        alone,
-        std::slice::from_ref(plugin),
-        http_client,
-    )
-    .await
+    let mut alone = plugin.clone();
+    if let Some(config) = alone.config.as_object_mut() {
+        config.remove("schema_ref");
+    }
+    validate_plugin_config_definition(state, &alone).await
 }
 
 /// Check the namespace as it will be after the repair of the undecodable plugin
@@ -5642,8 +5632,15 @@ async fn validate_undecodable_plugin_repair(
         }
         result => result,
     };
-    if let Some(plugin) = replacement {
-        validate_log_schema_participant_alone(state, plugin).await?;
+    // The caller validated the definition of every other plugin config.
+    if let Some(plugin) = replacement
+        && crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+    {
+        validate_log_schema_participant_alone(state, plugin)
+            .await
+            .map_err(|error| {
+                AfterValidateError::BadRequest(vec![format!("Invalid plugin config: {error}")])
+            })?;
     }
     // Needs no consumers or upstreams. If not even the graph can be read, the
     // proxy that the write attaches the plugin config to is still checked.

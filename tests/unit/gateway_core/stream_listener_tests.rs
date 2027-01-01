@@ -819,11 +819,13 @@ async fn test_reconcile_starts_tcp_listener() {
         "Port {} should be in use after reconcile",
         port
     );
-    assert!(manager.serves_port(port));
+    assert!(manager.serves_port(port, false));
+    let unused = ephemeral_port().await;
+    assert!(!manager.serves_port(unused, false), "it has no listener");
 
     // Cleanup
     manager.shutdown_all().await;
-    assert!(!manager.serves_port(port));
+    assert!(!manager.serves_port(port, false));
 }
 
 #[tokio::test]
@@ -1317,7 +1319,7 @@ async fn test_reconcile_detects_port_conflict() {
         "Error should mention port in use: {}",
         failures[0].2
     );
-    assert!(!manager.serves_port(blocked_port));
+    assert!(!manager.serves_port(blocked_port, false));
 
     // Keep blocker alive until end of test
     drop(blocker);

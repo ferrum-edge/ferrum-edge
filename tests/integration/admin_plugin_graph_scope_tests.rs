@@ -898,10 +898,10 @@ async fn proxy_write_with_mtls_plugins_is_still_checked_against_the_namespace() 
         }))
         .unwrap()
     };
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
+    let port = crate::scaffolding::ports::reserve_port()
+        .await
         .unwrap()
-        .port();
+        .drop_and_take_port();
     let tcp_proxy = |plugin_ids: &[&str]| {
         let mut proxy = http_proxy("tcp", plugin_ids);
         proxy.as_object_mut().unwrap().remove("listen_path");

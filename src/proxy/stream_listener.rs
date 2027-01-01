@@ -707,9 +707,11 @@ impl StreamListenerReadinessScope {
 }
 
 /// One spawned listener task, with what [`StreamListenerReadinessScope`] needs
-/// to judge its exit.
+/// to judge its exit and what it has bound.
 struct ServingTask {
     listen_port: u16,
+    udp: bool,
+    started: Arc<AtomicBool>,
     virtual_service_l4: bool,
     task: tokio::task::AbortHandle,
 }
@@ -718,6 +720,8 @@ impl ServingTask {
     fn from_handle(handle: &ListenerHandle) -> Self {
         Self {
             listen_port: handle.listen_port,
+            udp: handle.scheme.is_udp(),
+            started: Arc::clone(&handle.started),
             virtual_service_l4: handle.virtual_service_l4,
             task: handle.join_handle.abort_handle(),
         }
@@ -2630,20 +2634,16 @@ impl StreamListenerManager {
             })
     }
 
-    /// Whether a listener of this manager runs on `port` without a recorded
-    /// failure. One whose bind is still pending counts.
-    pub fn serves_port(&self, port: u16) -> bool {
+    /// Whether a listener of this manager has bound `port` (UDP if `udp`, else
+    /// TCP) and still runs.
+    pub fn serves_port(&self, port: u16, udp: bool) -> bool {
         !self.stopped.load(Ordering::Acquire)
-            && self
-                .serving_tasks
-                .load()
-                .iter()
-                .any(|serving| serving.listen_port == port && !serving.task.is_finished())
-            && !self
-                .bind_failures
-                .load()
-                .iter()
-                .any(|failure| failure.listen_port == port)
+            && self.serving_tasks.load().iter().any(|serving| {
+                serving.listen_port == port
+                    && serving.udp == udp
+                    && serving.started.load(Ordering::Acquire)
+                    && !serving.task.is_finished()
+            })
     }
 
     /// Any recorded degradation or exited task, including non-fatal frontend

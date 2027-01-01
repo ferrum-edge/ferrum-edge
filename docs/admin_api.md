@@ -1024,8 +1024,10 @@ as for every write.
   damaged resource. It leaves out the checks that need to read that one, and the
   gateway logs a warning for each
   (`Repairing a plugin config without a check of ...`). Something may then
-  still refer to what the repair took away, such as a log schema. So look after
-  the last repair whether the gateway still reports `config_rejected`.
+  still refer to what the repair took away, such as a log schema, or the new
+  plugin config may not go together with the others, which can block the next
+  repair. So write back what was stored before where you can, and look after the
+  last repair whether the gateway still reports `config_rejected`.
 - Until the last damaged resource is repaired, a repair can answer `503` with
   `"applied": false`. It is stored then, but the gateway cannot load the
   configuration yet.

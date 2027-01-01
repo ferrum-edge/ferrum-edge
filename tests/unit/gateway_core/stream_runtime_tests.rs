@@ -632,6 +632,7 @@ async fn a_release_before_a_udp_listener_task_reports_its_bind_failure_wakes_the
 
     // A Gateway QUIC half takes the port before the task binds.
     before_bind.wait_entered().await;
+    assert!(!manager.serves_port(port, true), "nothing has bound it yet");
     let occupied = std::net::UdpSocket::bind(SocketAddr::from(([127, 0, 0, 1], port)))
         .expect("the QUIC stand-in takes the port");
     let ledger = Arc::clone(manager.udp_port_handoff());
@@ -663,6 +664,8 @@ async fn a_release_before_a_udp_listener_task_reports_its_bind_failure_wakes_the
         "{:?}",
         manager.stream_bind_failures()
     );
+    assert!(manager.serves_port(port, true));
+    assert!(!manager.serves_port(port, false), "it is a UDP port");
 
     manager.shutdown_all().await;
 }

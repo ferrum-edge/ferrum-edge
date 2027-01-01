@@ -377,10 +377,10 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     for plugin in [&first, &second] {
         api.create("/plugins/config", plugin).await;
     }
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("find a free port")
-        .port();
+    let port = crate::scaffolding::ports::reserve_port()
+        .await
+        .expect("reserve a port")
+        .drop_and_take_port();
     let plaintext = json!({"id": format!("{label}-plaintext"), "backend_scheme": "tcp",
         "backend_host": "backend.example.com", "backend_port": 9000, "listen_port": port});
     api.create("/proxies", &plaintext).await;
@@ -398,6 +398,11 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
             "stdout_logging",
             json!({"schema_ref": "used", "schema": {"summary_type": "both"}}),
             "mutually exclusive",
+        ),
+        (
+            "stdout_logging",
+            json!({"schema_ref": "used", "colour": "red"}),
+            "colour",
         ),
     ] {
         let invalid = global("first-cors", plugin, config);
