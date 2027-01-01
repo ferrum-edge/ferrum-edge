@@ -1,12 +1,13 @@
 //! Dependency-fenced partial deployment operations. No compensation or fresh-token retry.
 
 use super::audit::{self, AuditActor};
+use super::conditional_snapshots::undecodable_resource;
 use super::crud::{self, NamespaceConfigAdmissionGuard};
 use super::preconditions;
 use super::{AdminState, json_response};
 use crate::config::db_backend::{
     DatabaseBackend, DbWriteTopologyPermit, NamespacePreconditionFailed, NamespaceSnapshotTooLarge,
-    SnapshotDigest, is_namespace_snapshot_too_large,
+    SnapshotDataIntegrityError, SnapshotDigest, is_namespace_snapshot_too_large,
 };
 use crate::config::deployment_mutation::{
     DeploymentGraphInvalid, DeploymentPrecondition, ExternalSpecUpstreamConflict,
@@ -20,6 +21,7 @@ use serde_json::{Value, json};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use tracing::error;
 
 const PREFIX: &str = "deployment-v1-";
 
@@ -144,6 +146,33 @@ fn snapshot_too_large(error: &str, durable: &str) -> Response<Full<Bytes>> {
     )
 }
 
+/// `500`: a stored resource cannot be decoded, so there is no authority to
+/// compare. A retry does not repair it, so it must not look like an outage.
+/// Nothing was committed: the store decodes the namespace before the first
+/// write, and the mutation transaction rolls back on this error.
+fn undecodable(
+    integrity_error: &SnapshotDataIntegrityError,
+    durable: &str,
+) -> Response<Full<Bytes>> {
+    error!("Deployment authority: a stored resource cannot be decoded");
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &undecodable_body(integrity_error, durable),
+    )
+}
+
+pub(super) fn undecodable_body(
+    integrity_error: &SnapshotDataIntegrityError,
+    durable: &str,
+) -> Value {
+    json!({
+        "error": "Deployment authority refused: the stored configuration contains a data-integrity error. Repair the identified stored resource.",
+        "deployment_error_details": [super::data_integrity_error_detail(integrity_error)],
+        "failure_class": "data_integrity",
+        "durable": durable, "live": "unconfirmed", "recovery_cleanup_authorized": false,
+    })
+}
+
 /// Map a failed mutation. Only a commit whose outcome the store could not
 /// confirm (`DeploymentCommitOutcomeUnknown`) reports `durable: unknown`.
 /// A failure tagged `DeploymentMutationNotStarted` was raised before the
@@ -161,6 +190,9 @@ pub(super) fn store_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
     if is_deployment_commit_outcome_unknown(error) {
         // The store may have committed despite a transport or acknowledgement error.
         return unavailable("unknown");
+    }
+    if let Some(integrity_error) = undecodable_resource(error) {
+        return undecodable(integrity_error, "not_committed");
     }
     let status = if error.chain().any(|e| e.is::<NamespacePreconditionFailed>()) {
         StatusCode::PRECONDITION_FAILED
@@ -193,6 +225,8 @@ pub(super) fn store_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
 pub(super) fn read_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
     if is_namespace_snapshot_too_large(error) {
         snapshot_too_large(&NamespaceSnapshotTooLarge.to_string(), "not_started")
+    } else if let Some(integrity_error) = undecodable_resource(error) {
+        undecodable(integrity_error, "not_started")
     } else if crate::config::db_backend::atomic_batch_unsupported(error).is_some() {
         json_response(
             StatusCode::NOT_IMPLEMENTED,

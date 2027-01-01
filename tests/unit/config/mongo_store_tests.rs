@@ -2959,7 +2959,7 @@ fn anyhow_to_mongo_error_preserves_driver_errors_and_typed_conflicts() {
     use ferrum_edge::_test_support::{
         mongo_anyhow_to_error, mongo_anyhow_to_error_preserving_anyhow,
     };
-    use ferrum_edge::config::db_backend::MtlsDnsIdentityConflict;
+    use ferrum_edge::config::db_backend::{MtlsDnsIdentityConflict, SnapshotDataIntegrityError};
     use mongodb::error::ErrorKind;
 
     let write_conflict = mongo_command_error(112, "WriteConflict");
@@ -3001,6 +3001,21 @@ fn anyhow_to_mongo_error_preserves_driver_errors_and_typed_conflicts() {
         inner.chain().any(|e| e.is::<MtlsDnsIdentityConflict>()),
         "MtlsDnsIdentityConflict must survive transaction callback boundary"
     );
+
+    // A document that cannot be decoded keeps its identity even when the driver
+    // reported the decode failure: the driver error alone looks like an outage.
+    let undecodable = anyhow::Error::new(SnapshotDataIntegrityError::new(
+        "consumer",
+        Some("damaged".to_string()),
+        mongodb::error::Error::from(std::io::Error::other("decode failure")).into(),
+    ));
+    let preserved = mongo_anyhow_to_error_preserving_anyhow(undecodable);
+    let named = preserved
+        .get_custom::<anyhow::Error>()
+        .and_then(|inner| inner.downcast_ref::<SnapshotDataIntegrityError>())
+        .expect("the identity must survive the transaction callback boundary");
+    assert_eq!(named.resource_type(), "consumer");
+    assert_eq!(named.resource_id(), Some("damaged"));
 }
 
 #[test]

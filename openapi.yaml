@@ -5719,6 +5719,15 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "500":
+          description: >-
+            A stored resource cannot be decoded, so no authority was issued. It
+            is named in `deployment_error_details`, and a retry does not help
+            until it is repaired.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeploymentDataIntegrityError"
         "501":
           description: Store topology cannot provide atomic deployment authority
           content:
@@ -5752,9 +5761,8 @@ paths:
         namespace whose canonical representation exceeds 64 MiB returns `507`.
         A stored resource that cannot be decoded returns `500` with
         `failure_class: data_integrity` and is named in `backup_error_details`;
-        an unavailable database returns `503`. So does namespace metadata that
-        the store rejects, such as a corrupt registry record: it is not named,
-        and a retry does not help.
+        an unavailable database returns `503`. The namespace registry record
+        counts as a resource here, with the type `namespace`.
         Consumer credentials on this path are copied exactly, including older
         stored fields, rather than canonicalized for archival restoration.
 
@@ -5984,7 +5992,9 @@ paths:
         Nothing is deleted when the snapshot cannot be read: connectivity
         failures return `503`, and corrupt/undecodable stored resources return
         the same `500` as on unconditional restores. That `500` precedes the
-        `412` comparison, because the state cannot be compared.
+        `412` comparison, because the state cannot be compared. The namespace
+        registry record counts as a stored resource for a conditional restore,
+        and for any restore whose body has `namespace_registry`.
 
         API specs are included in the versioned backup section and are restored
         (and rolled back) with config resources. Legacy backups that omit
@@ -6754,7 +6764,7 @@ paths:
                   - $ref: "#/components/schemas/Error"
                   - $ref: "#/components/schemas/DeploymentMutationAcknowledgement"
         "500":
-          $ref: "#/components/responses/InternalServerError"
+          $ref: "#/components/responses/DeploymentMutationServerError"
         "501":
           description: |
             Standalone MongoDB cannot atomically delete the proxy, scoped
@@ -6998,6 +7008,28 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          description: >-
+            The stored consumer cannot be decoded. No tag is issued, and a retry
+            does not help until the consumer is repaired.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, verification_error_details, failure_class]
+                properties:
+                  error:
+                    type: string
+                  verification_error_details:
+                    type: array
+                    minItems: 1
+                    maxItems: 1
+                    items:
+                      $ref: "#/components/schemas/UndecodableResource"
+                    description: The requested consumer.
+                  failure_class:
+                    type: string
+                    enum: [data_integrity]
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
@@ -9499,7 +9531,7 @@ paths:
                   - $ref: "#/components/schemas/ApiSpecParseError"
                   - $ref: "#/components/schemas/Error"
         "500":
-          $ref: "#/components/responses/InternalServerError"
+          $ref: "#/components/responses/DeploymentMutationServerError"
         "503":
           $ref: "#/components/responses/DeploymentMutationUnavailable"
         "507":
@@ -10592,6 +10624,21 @@ components:
             anyOf:
               - $ref: "#/components/schemas/Error"
               - $ref: "#/components/schemas/DeploymentMutationAcknowledgement"
+    DeploymentMutationServerError:
+      description: |
+        Ordinary mutations use the Error body. A conditional deployment mutation
+        answers this when a stored resource of the namespace cannot be decoded.
+        It uses DeploymentDataIntegrityError, which has the acknowledgement
+        members and names the resource. `durable` is `not_started` before the
+        mutation transaction opens and `not_committed` once it rolled back, so
+        nothing was applied. A retry does not help until the resource is
+        repaired, and a repair can make the original token stale.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: "#/components/schemas/DeploymentDataIntegrityError"
+              - $ref: "#/components/schemas/Error"
     NamespaceRegistryAtomicityUnsupported:
       description: >-
         The configured database deployment cannot commit a namespace registry
@@ -10636,6 +10683,43 @@ components:
 
   # ── Schemas ─────────────────────────────────────────────────────────
   schemas:
+    DeploymentDataIntegrityError:
+      type: object
+      description: |
+        A stored resource of the namespace cannot be decoded, so a deployment
+        snapshot or conditional deployment mutation has no authority. The
+        acknowledgement members keep the meaning that they have in
+        DeploymentMutationAcknowledgement. Nothing was applied, and nothing
+        authorizes journal removal, dependent cleanup or replay.
+      required:
+        - error
+        - deployment_error_details
+        - failure_class
+        - durable
+        - live
+        - recovery_cleanup_authorized
+      properties:
+        error:
+          type: string
+        deployment_error_details:
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            $ref: "#/components/schemas/UndecodableResource"
+          description: The stored resource that could not be decoded.
+        failure_class:
+          type: string
+          enum: [data_integrity]
+        durable:
+          type: string
+          enum: [not_started, not_committed]
+        live:
+          type: string
+          enum: [unconfirmed]
+        recovery_cleanup_authorized:
+          type: boolean
+          enum: [false]
     DeploymentMutationAcknowledgement:
       type: object
       required: [durable, live, recovery_cleanup_authorized]
@@ -22421,8 +22505,9 @@ components:
           type: string
           description: >-
             Type of the stored resource, for example `proxy`, `consumer`,
-            `plugin_config`, `upstream`, `api_spec`, `gateway_trust_bundle` or
-            `proxy_plugin` (the association of a proxy with a plugin config).
+            `plugin_config`, `upstream`, `api_spec`, `gateway_trust_bundle`,
+            `proxy_plugin` (the association of a proxy with a plugin config) or
+            `namespace` (the registry record, whose id is the namespace).
         resource_id:
           type: string
           description: >-

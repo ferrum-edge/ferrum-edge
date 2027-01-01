@@ -3535,7 +3535,10 @@ impl DatabaseStore {
         // Release the driver copy of every stored spec document now that each
         // is decoded, rather than holding both until the snapshot returns.
         drop(rows);
-        let namespace_record = self.get_namespace_tx(tx, namespace).await?;
+        let namespace_record = self
+            .get_namespace_tx(tx, namespace)
+            .await
+            .map_err(|error| snapshot_namespace_record_error(namespace, error))?;
         let row = sqlx::query(self.q(
             "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM config_changes WHERE namespace = ?",
         ))
@@ -16373,6 +16376,15 @@ fn snapshot_api_spec_query_error(error: sqlx::Error) -> anyhow::Error {
         )),
         _ => error.into(),
     }
+}
+
+/// Name the registry record of a restore snapshot that the store rejects. A
+/// failed read, such as a lost connection, stays an availability failure.
+fn snapshot_namespace_record_error(namespace: &str, error: anyhow::Error) -> anyhow::Error {
+    if crate::config::namespace_registry::is_namespace_registry_corrupt(&error).is_none() {
+        return error;
+    }
+    SnapshotDataIntegrityError::namespace_record(namespace, error).into()
 }
 
 /// Name the `api_specs` row of a restore snapshot that cannot be decoded.

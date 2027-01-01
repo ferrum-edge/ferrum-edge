@@ -954,6 +954,16 @@ pub mod _test_support {
         crate::admin::conditional_backup_data_integrity_body_for_test(integrity_error)
     }
 
+    /// The `500` body of a deployment snapshot or conditional deployment
+    /// mutation stopped by an undecodable stored resource, built by the
+    /// function those handlers answer with.
+    pub fn deployment_data_integrity_body_for_test(
+        integrity_error: &crate::config::db_backend::SnapshotDataIntegrityError,
+        durable: &str,
+    ) -> serde_json::Value {
+        crate::admin::deployment_data_integrity_body_for_test(integrity_error, durable)
+    }
+
     /// Whether the closed `POST /batch` envelope admits `body` (issue #5565).
     ///
     /// Same object-only parse the batch handler maps to `400` with

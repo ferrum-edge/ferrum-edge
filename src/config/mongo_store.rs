@@ -241,6 +241,14 @@ mod inner {
     pub(crate) fn anyhow_to_mongo_error_preserving_anyhow(
         error: anyhow::Error,
     ) -> mongodb::error::Error {
+        // Checked first: the cause of a decode failure can be a driver error
+        // too, and that one alone would look like an outage.
+        if error
+            .chain()
+            .any(|cause| cause.is::<SnapshotDataIntegrityError>())
+        {
+            return mongodb::error::Error::custom(error);
+        }
         if let Some(mongo_err) = error
             .chain()
             .find_map(|cause| cause.downcast_ref::<mongodb::error::Error>())
@@ -7531,13 +7539,7 @@ mod inner {
                 return anyhow::Error::new(NamespaceSnapshotTooLarge);
             }
             if let Some(integrity_error) = error.get_custom::<SnapshotDataIntegrityError>() {
-                // The driver error only lends its content, so rebuild the
-                // identity. The decode error stays behind: no caller reads it.
-                return anyhow::Error::new(SnapshotDataIntegrityError::new(
-                    integrity_error.resource_type(),
-                    integrity_error.resource_id().map(str::to_string),
-                    anyhow::anyhow!("stored document is not decodable"),
-                ));
+                return integrity_error.without_source().into();
             }
             match error.get_custom::<AtomicBatchAbort>().copied() {
                 Some(AtomicBatchAbort::AdmissionLeaseLost) => {
@@ -7641,7 +7643,8 @@ mod inner {
             }
             let namespace_record = self
                 .get_namespace_in_session(&mut *session, namespace)
-                .await?;
+                .await
+                .map_err(|error| snapshot_namespace_record_error(namespace, error))?;
             let latest = self
                 .config_changes()
                 .find_one(doc! { "namespace": namespace, "sequence": numeric_change_sequence() })
@@ -8379,6 +8382,12 @@ mod inner {
                             }
                             if is_namespace_snapshot_too_large(inner) {
                                 return anyhow::Error::new(NamespaceSnapshotTooLarge);
+                            }
+                            if let Some(integrity_error) = inner
+                                .chain()
+                                .find_map(|e| e.downcast_ref::<SnapshotDataIntegrityError>())
+                            {
+                                return integrity_error.without_source().into();
                             }
                             if inner.chain().any(|e| e.is::<DeploymentGraphInvalid>()) {
                                 return anyhow::Error::new(DeploymentGraphInvalid);
@@ -10951,6 +10960,20 @@ mod inner {
             ))
         } else {
             error
+        }
+    }
+
+    /// Name the registry record of a restore snapshot that the store rejects. A
+    /// failed read keeps the driver error, and with it any retry label.
+    fn snapshot_namespace_record_error(
+        namespace: &str,
+        error: mongodb::error::Error,
+    ) -> anyhow::Error {
+        match error.get_custom::<NamespaceRegistryCorrupt>().copied() {
+            Some(corrupt) => {
+                SnapshotDataIntegrityError::namespace_record(namespace, corrupt.into_error()).into()
+            }
+            None => error.into(),
         }
     }
 
@@ -14422,10 +14445,13 @@ mod inner {
                 .find_one(doc! { "_id": consumer_doc_id(namespace, id) })
                 .await?;
             self.check_slow_query("get_consumer", start);
-            match result {
-                Some(doc) => Ok(Some(doc_to_consumer(doc)?)),
-                None => Ok(None),
-            }
+            result
+                .map(|doc| {
+                    doc_to_consumer(doc).map_err(|error| {
+                        map_snapshot_document_error(true, "consumer", Some(id.to_string()), error)
+                    })
+                })
+                .transpose()
         }
 
         async fn list_consumers_paginated(

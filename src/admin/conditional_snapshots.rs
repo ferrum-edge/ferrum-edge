@@ -21,6 +21,7 @@ use crate::config::db_backend::{
     NamespaceSnapshotTooLarge, SnapshotDataIntegrityError, SnapshotDigest,
     is_namespace_snapshot_too_large,
 };
+use crate::config::db_loader::is_row_decode_rejection;
 use crate::config::types::{Consumer, PluginConfig, Proxy, Upstream, validate_resource_id};
 
 pub(super) fn parse_backup_opt_in(query: Option<&str>) -> Result<bool, &'static str> {
@@ -123,7 +124,7 @@ fn store_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
 
 /// The stored resource that cannot be decoded, when that is why the store
 /// failed. Any other failure, such as an outage, names none.
-fn undecodable_resource(error: &anyhow::Error) -> Option<&SnapshotDataIntegrityError> {
+pub(super) fn undecodable_resource(error: &anyhow::Error) -> Option<&SnapshotDataIntegrityError> {
     error.chain().find_map(|cause| cause.downcast_ref())
 }
 
@@ -176,6 +177,33 @@ pub(super) fn backup_data_integrity_body(
     })
 }
 
+/// [`store_error`] for a consumer verification, which says when the consumer is
+/// there but cannot be decoded. SQL marks such a row as a decode rejection, and
+/// MongoDB names the document.
+fn verification_error(
+    namespace: &str,
+    consumer_id: &str,
+    error: &anyhow::Error,
+) -> Response<Full<Bytes>> {
+    if undecodable_resource(error).is_none() && !is_row_decode_rejection(error) {
+        return store_error(error);
+    }
+    error!(
+        namespace = %namespace,
+        "Consumer verification: the stored consumer cannot be decoded"
+    );
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &json!({
+            "error": "Consumer verification aborted: the stored consumer contains a data-integrity error. Repair it before retrying.",
+            "verification_error_details": [
+                {"resource_type": "consumer", "resource_id": consumer_id}
+            ],
+            "failure_class": "data_integrity",
+        }),
+    )
+}
+
 pub(super) async fn consumer_verification(
     state: &AdminState,
     actor: &AuditActor,
@@ -200,7 +228,7 @@ pub(super) async fn consumer_verification(
                 &json!({"error": "Consumer not found"}),
             ));
         }
-        Err(error) => return Ok(store_error(&error)),
+        Err(error) => return Ok(verification_error(namespace, id, &error)),
     };
     let Some(tag) = crud::current_etag(state, &consumer) else {
         return Ok(unavailable());

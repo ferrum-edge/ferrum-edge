@@ -2381,6 +2381,21 @@ impl SnapshotDataIntegrityError {
         }
     }
 
+    /// The registry record of `namespace`, which is its own id.
+    pub fn namespace_record(namespace: &str, source: anyhow::Error) -> Self {
+        Self::new("namespace", Some(namespace.to_string()), source)
+    }
+
+    /// The same identity without the decode error, for an error that only
+    /// lends its content. No caller reads the decode error.
+    pub(crate) fn without_source(&self) -> Self {
+        Self::new(
+            self.resource_type,
+            self.resource_id.clone(),
+            anyhow::anyhow!("stored resource is not decodable"),
+        )
+    }
+
     /// The resource type, as the display text prints it.
     pub fn resource_type(&self) -> &'static str {
         self.resource_type
@@ -2821,6 +2836,9 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
     }
 
     /// Opt-in complete raw dependency evidence. Unsupported stores fail closed.
+    ///
+    /// Here and in the conditional deployment mutations, a stored resource that
+    /// cannot be decoded is a [`SnapshotDataIntegrityError`].
     async fn load_deployment_snapshot(
         &self,
         _namespace: &str,

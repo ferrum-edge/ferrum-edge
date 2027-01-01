@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   your client retries on `503`, note that a retry does not help here: repair the named resource. An unavailable database
   still answers `503`. See
   [Conditional snapshots and restore](docs/admin_backup_restore.md#conditional-snapshots-and-restore).
+- Undecodable stored resources: three more answers now name the resource with `500` and
+  `failure_class: "data_integrity"`, where they answered `503` like an unavailable database. `GET /deployment-snapshot`
+  and the conditional deployment mutations have `deployment_error_details` beside the acknowledgement fields, with the
+  same `durable` value as before. `GET /consumers/{id}/verification` has `verification_error_details`. A corrupt
+  namespace registry record is named with the type `namespace`, also by a restore whose body has `namespace_registry`,
+  which reported `failure_class: "connectivity"`. An unavailable database still answers `503`. See
+  [Undecodable stored resources](docs/deployment_mutations.md#undecodable-stored-resources).
 
 ## [1.7.0] - 2026-12-31
 
