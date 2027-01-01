@@ -90,8 +90,8 @@ pub use crate::config::db_backend::{
     DbFailoverTopologyState, DbTlsReconnectError, DbTlsReconnectStage, FullConfigLoadPurpose,
     IncrementalResult, MtlsDnsAdmissionUnavailable, MtlsDnsIdentityConflict,
     NamespaceConfigAdmissionLeaseBackend, NamespaceResourceCounts, NamespacedResourceId,
-    PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, SnapshotDataIntegrityError, SortOrder,
-    TcpConnectionThrottleAttachmentConflict, extract_db_hostname, redact_url,
+    PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, ProxySubsetReference, SnapshotDataIntegrityError,
+    SortOrder, TcpConnectionThrottleAttachmentConflict, extract_db_hostname, redact_url,
 };
 
 pub(crate) const CONFIG_ADMISSION_LEASE_DURATION_MILLIS: i64 = 120_000;
@@ -7990,6 +7990,34 @@ impl DatabaseStore {
         Ok(row.is_some())
     }
 
+    /// See [`DatabaseBackend::list_proxy_subset_references`]. Served by
+    /// `idx_proxies_ns_upstream_id`.
+    pub async fn list_proxy_subset_references(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
+        let start = Instant::now();
+        let rows: Vec<AnyRow> = sqlx::query(self.q("SELECT id, upstream_subset FROM proxies \
+             WHERE namespace = ? AND upstream_id = ? AND upstream_subset IS NOT NULL \
+             ORDER BY id"))
+        .bind(namespace)
+        .bind(upstream_id)
+        .fetch_all(&self.pool())
+        .await?;
+        self.check_slow_query("list_proxy_subset_references", start);
+        let mut references = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if let Some(subset) = optional_utf8_text_column(row, "upstream_subset")? {
+                references.push(ProxySubsetReference {
+                    proxy_id: row.try_get("id")?,
+                    subset,
+                });
+            }
+        }
+        Ok(references)
+    }
+
     /// Validate that a proxy's plugin associations reference existing
     /// proxy-scoped plugin configs targeted at the same proxy, and that the
     /// resolved plugin names remain unique for that proxy.
@@ -14863,6 +14891,14 @@ impl DatabaseBackend for DatabaseStore {
         keys: &[RouteKey],
     ) -> Result<HashSet<RouteKey>, anyhow::Error> {
         DatabaseStore::stored_route_keys(self, namespace, keys).await
+    }
+
+    async fn list_proxy_subset_references(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
+        DatabaseStore::list_proxy_subset_references(self, namespace, upstream_id).await
     }
 
     async fn cleanup_orphaned_upstream(

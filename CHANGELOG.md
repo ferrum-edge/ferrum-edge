@@ -53,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open. While a stream stays open, this buffer can take up to 24 KB more than
   before. As before, a body that is read slowly keeps the buffers it was read
   into, and these can now be 32 KB each.
+- **Creating an upstream no longer reads every proxy of the namespace (issue #8490).** `POST /upstreams`, and an update
+  that removes a subset, check that no proxy names a subset the upstream does not have. This loaded all proxies of the
+  namespace, 1,000 at a time. It now asks the database only for the proxies that name this upstream and a subset. A
+  stored proxy that cannot be read no longer makes the check fail unless it is one of these. The rules do not change,
+  and no index or migration is needed.
 
 ### Fixed
 
