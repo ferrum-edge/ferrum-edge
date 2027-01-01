@@ -1931,7 +1931,8 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "If-Match: $ETAG" \
   authoritative state or admission lease returns `503`. A stored resource that
   cannot be decoded returns `500` with `failure_class: "data_integrity"` and is
   named, on the backup and on the restore; it is not compared, so this precedes
-  `412`. See
+  `412`. A corrupt namespace registry record or change sequence is not named and
+  returns `503` too, even while the database is reachable. See
   [Conditional snapshots and restore](admin_backup_restore.md#conditional-snapshots-and-restore).
 - **After a `412`,** re-read the resource, or take another conditional namespace
   backup for restore, and reapply the intended edits to the current state.

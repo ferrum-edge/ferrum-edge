@@ -2946,6 +2946,67 @@ async fn conditional_restore_keeps_a_failed_query_an_outage() {
     assert_eq!(restored.status, 200, "{}", restored.body);
 }
 
+/// Namespace metadata is not a resource: a corrupt registry record or change
+/// sequence names nothing and stays the `503`, while the database is reachable.
+/// Only `GET /namespaces/{name}` tells the corrupt record apart.
+#[tokio::test]
+async fn conditional_restore_does_not_name_corrupt_namespace_metadata() {
+    let dir = TempDir::new().unwrap();
+    let db = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    let created = send(
+        Method::POST,
+        &base,
+        "/namespaces",
+        &admin_token(),
+        None,
+        Some(&json!({"name": "registered"})),
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    seed_every_snapshot_resource(db.as_ref(), &base, "registered").await;
+    let opened = get_ns(&base, "/backup?conditional=true", "registered").await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let mut without_registry = opened.body.clone();
+    let section = without_registry
+        .as_object_mut()
+        .unwrap()
+        .remove("namespace_registry");
+    assert!(section.is_some(), "{}", opened.body);
+    let unavailable = json!({"error": "Authoritative conditional snapshot unavailable"});
+    for (damage, repair, registry_status) in [
+        (
+            "UPDATE namespaces SET created_at = 'x' || created_at WHERE name = 'registered'",
+            "UPDATE namespaces SET created_at = substr(created_at, 2) WHERE name = 'registered'",
+            500,
+        ),
+        (
+            "INSERT INTO config_change_retention (namespace, retained_sequence, updated_at) \
+             VALUES ('registered', -1, '')",
+            "DELETE FROM config_change_retention WHERE namespace = 'registered'",
+            200,
+        ),
+    ] {
+        sqlx::query(damage).execute(&db.pool()).await.unwrap();
+        let backup = get_ns(&base, "/backup?conditional=true", "registered").await;
+        assert_eq!(backup.status, 503, "{damage}: {}", backup.body);
+        assert_eq!(backup.body, unavailable, "{damage}");
+        // A body with the registry section reads the record before the snapshot.
+        let etag = opened.etag.as_deref();
+        let refused = restore_ns(&base, "registered", etag, &opened.body).await;
+        assert_eq!(refused.status, 503, "{damage}: {}", refused.body);
+        assert!(refused.body.get("restore_error_details").is_none());
+        let refused = restore_ns(&base, "registered", etag, &without_registry).await;
+        assert_eq!(refused.status, 503, "{damage}: {}", refused.body);
+        assert_eq!(refused.body, unavailable, "{damage}");
+        let registry = get(&base, "/namespaces/registered").await;
+        assert_eq!(registry.status, registry_status, "{damage}");
+        sqlx::query(repair).execute(&db.pool()).await.unwrap();
+        let repaired = get_ns(&base, "/backup?conditional=true", "registered").await;
+        assert_eq!(repaired.etag, opened.etag, "{damage}: nothing else changed");
+    }
+}
+
 /// A resource that is damaged between the handler's own read and the one in the
 /// replacement transaction is named too. The view damages the bundle only for
 /// the second read: the first one is a read-only transaction.

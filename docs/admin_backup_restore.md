@@ -283,6 +283,13 @@ no tag and names the resource in `backup_error_details`:
 }
 ```
 
+A corrupt namespace registry record (for example an invalid `created_at`) or
+change sequence is not a resource, so it is not named. Both steps then answer
+`503`, although the database is reachable and a retry does not help. The restore
+can even report `failure_class: "connectivity"`. If a `503` persists while the
+database is reachable, call `GET /namespaces/{name}`: it answers `500` when the
+registry record is corrupt.
+
 `conditional` body metadata is accepted and ignored by restore and batch. It
 does not establish a precondition by itself. Omitting `If-Match` retains the
 existing unconditional restore behavior described above. Admin role, namespace
