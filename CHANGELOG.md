@@ -54,11 +54,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   before. As before, a body that is read slowly keeps the buffers it was read
   into, and these can now be 32 KB each.
 - **A WAF scan of a large body no longer delays other requests (issue #8489).** The `waf` plugin scanned every body on
-  the thread that also serves other requests, which then waited until the scan was over. A body or WebSocket message of
-  2 KiB or more is now scanned on a separate thread. The number of these scans at a time is limited to one per CPU, less
-  one for every eight CPUs, and to a quarter of `FERRUM_BLOCKING_THREADS`; further large bodies wait and are not
-  refused. `scan_budget_ms` does not count this wait. If a scan cannot complete because of an internal error, the body
-  is refused with `503` and `waf.block_reason=scan_failed`. Rules and decisions do not change. See
+  the thread that also serves other requests, which then waited until the scan was over. A scan of 2 KiB or more now
+  runs on a separate thread. The number of these scans at a time is limited to one per CPU, less one for every eight
+  CPUs, and to a quarter of `FERRUM_BLOCKING_THREADS`; further scans wait, and their bodies are not refused.
+  `scan_budget_ms` does not count this wait. An HTTP body is copied for the scan, and the copy counts against the memory
+  budget of buffered bodies. If the gateway shuts down before a scan completes, the body is refused with `503` and
+  `waf.block_reason=scan_failed`. Rules and decisions do not change. See
   [Scans of large bodies](docs/waf.md#scans-of-large-bodies).
 
 ### Fixed

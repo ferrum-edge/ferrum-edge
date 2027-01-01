@@ -911,6 +911,25 @@ impl RequestBufferPermit {
     }
 }
 
+/// Copy `data`, and charge the copy to `budget` for as long as it exists.
+///
+/// `None` means that the budget has no room for it. Then nothing is copied, and no
+/// refusal is counted: the caller goes on without a copy.
+pub(crate) fn charged_copy(budget: BudgetRef<'_>, data: &[u8]) -> Option<Bytes> {
+    let mut permit = RequestBufferPermit::unreserved_in(budget);
+    if !permit.try_grow(data.len()) {
+        return None;
+    }
+    let mut copy = Vec::new();
+    copy.reserve_exact(data.len());
+    // The allocator may return more than what was asked for.
+    if !permit.cover(copy.capacity()) {
+        return None;
+    }
+    copy.extend_from_slice(data);
+    permit.into_charged_bytes(copy)
+}
+
 /// Count one buffered-request capacity refusal the client is answered with
 /// (`request_buffer.rejections` on the authenticated `/overload` snapshot).
 pub(crate) fn note_request_buffer_refusal() {

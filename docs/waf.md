@@ -1417,20 +1417,25 @@ query, or path rule — still appears in `waf.rule_hits` beside it.
 ### Scans of large bodies
 
 A scan is CPU work that cannot be interrupted. So that it does not delay the
-other requests of its worker thread, a body or WebSocket message of 2 KiB or
-more is scanned on a separate blocking thread. Smaller ones are scanned in place.
+other requests of its worker thread, a scan of 2 KiB or more of a body or
+WebSocket message runs on a separate blocking thread. Shorter scans run in place.
+What counts is the part that is scanned, which `max_scan_bytes` limits.
 
 The number of such scans at a time is limited for the whole process: one per CPU,
-less one for every eight CPUs, at most a quarter of `FERRUM_BLOCKING_THREADS`,
-and at least one. When all are in use, the next large body waits its turn; it is
-not refused. A flood of large bodies therefore slows down mostly the large
-bodies, and much less the small requests beside them. An HTTP body is copied for
-the scan, up to `max_scan_bytes`, after its turn has come.
+less one for every eight CPUs, and at most a quarter of `FERRUM_BLOCKING_THREADS`.
+When all are in use, the next scan waits its turn; its body is not refused. A
+flood of large bodies therefore slows down mostly the large bodies, and much less
+the small requests beside them.
 
-If such a scan cannot complete, for example because of an internal error, nothing
-is known about the body. It is then refused in every mode: HTTP traffic with
-status `503` and `waf.block_reason=scan_failed`, and a WebSocket session with
-close code 1008.
+An HTTP body is copied for the scan after its turn has come. The copy counts
+against `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` or
+`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES` until the scan ends. Without room for
+the copy, the scan runs in place and can delay other requests. So does every scan
+if `FERRUM_BLOCKING_THREADS` is less than 4.
+
+If the gateway shuts down before such a scan completes, nothing is known about the
+body. It is then refused in every mode: HTTP traffic with status `503` and
+`waf.block_reason=scan_failed`, and a WebSocket session with close code 1008.
 
 ### Unbounded response streams
 

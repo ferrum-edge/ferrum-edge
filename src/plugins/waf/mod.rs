@@ -67,7 +67,7 @@ use super::{
     WebSocketFrameDirection,
 };
 use crate::config::types::BackendScheme;
-use crate::proxy::response_buffer_budget::BudgetRef;
+use crate::proxy::response_buffer_budget::{BudgetRef, charged_copy};
 use crate::util::unknown_keys::reject_unknown_keys;
 
 /// Exhaustive top-level WAF config keys. Unknown properties are rejected before
@@ -285,11 +285,11 @@ pub struct Waf {
     /// `global_exemptions.header_present` names. Their values are shared
     /// secrets, so diagnostics and policy calls must never see them.
     request_headers_to_redact: Vec<String>,
-    /// Budget a gRPC-Web text body's decode is charged to. `None` in
-    /// production: request bodies charge the request-decode budget and
-    /// response bodies the retained-response budget. Tests bind an isolated
-    /// budget.
-    grpc_decode_budget: Option<BudgetRef<'static>>,
+    /// Budget for a gRPC-Web text body's decode and for the copy of a body that
+    /// another thread scans. `None` in production, see
+    /// [`Self::grpc_decode_budget`] and [`Self::scan_copy_budget`]. Tests bind an
+    /// isolated budget.
+    test_body_budget: Option<BudgetRef<'static>>,
 }
 
 /// Size the off-worker body scans from the configured blocking pool. Called once
@@ -300,8 +300,8 @@ pub fn initialize_scan_slots(blocking_threads: Option<usize>) {
 
 /// Run `future` with its own scan slots. Not a production API: external tests
 /// use it to hold every slot, or to close them, which fails a scan.
+#[cfg(feature = "test-support")]
 #[doc(hidden)]
-#[allow(dead_code)] // used only by external tests
 pub async fn with_scan_slots_for_test<F: Future>(
     slots: Arc<tokio::sync::Semaphore>,
     future: F,
@@ -733,20 +733,28 @@ impl Waf {
             identity,
             score_metadata_key,
             request_headers_to_redact,
-            grpc_decode_budget: None,
+            test_body_budget: None,
         })
     }
 
     /// Charge this instance's gRPC-Web text decodes, in both directions, to
     /// `budget`. Test-only binding.
     #[doc(hidden)]
-    pub(crate) fn bind_grpc_decode_budget_for_test(&mut self, budget: BudgetRef<'static>) {
-        self.grpc_decode_budget = Some(budget);
+    pub(crate) fn bind_body_budget_for_test(&mut self, budget: BudgetRef<'static>) {
+        self.test_body_budget = Some(budget);
     }
 
     fn grpc_decode_budget(&self, direction: BodyDirection) -> BudgetRef<'static> {
-        self.grpc_decode_budget.unwrap_or(match direction {
+        self.test_body_budget.unwrap_or(match direction {
             BodyDirection::Request => BudgetRef::request_decode(),
+            BodyDirection::Response => BudgetRef::global(),
+        })
+    }
+
+    /// The copy of a body counts against the budget of the body itself.
+    fn scan_copy_budget(&self, direction: BodyDirection) -> BudgetRef<'static> {
+        self.test_body_budget.unwrap_or(match direction {
+            BodyDirection::Request => BudgetRef::request_buffer(),
             BodyDirection::Response => BudgetRef::global(),
         })
     }
@@ -1157,7 +1165,9 @@ impl Waf {
     /// `shared` is the buffer that `body.bytes` is the start of, if the caller
     /// has it in shared form. Otherwise a scan on another thread needs a copy. It
     /// is made only with a scan slot in hand, so the copies never hold more than
-    /// `max_scan_bytes` for each slot.
+    /// `max_scan_bytes` for each slot, and it is charged to the budget of buffered
+    /// bodies until the scan ends. If the budget has no room for it, the scan runs
+    /// in place.
     async fn scan_http_body(
         &self,
         ctx: &RequestContext,
@@ -1166,32 +1176,37 @@ impl Waf {
     ) -> Result<HttpBodyScan, ScanFailed> {
         let decode_budget = self.grpc_decode_budget(body.direction);
         let scan_budget = self.scan_budget();
-        if body.bytes.len() < offload::OFFLOAD_THRESHOLD_BYTES {
-            let subject = ScanSubject::Http(ctx);
-            return Ok(self
-                .engine
-                .scan_http_body(subject, body, decode_budget, scan_budget));
-        }
-        let slot = offload::slot().await?;
-        let engine = Arc::clone(&self.engine);
-        let verdicts = RuleVerdicts::of_request(&engine, ctx);
-        let bytes = match shared {
-            Some(shared) => shared.slice_ref(body.bytes),
-            None => Bytes::copy_from_slice(body.bytes),
-        };
-        let content_type = body.content_type.map(str::to_owned);
-        let (direction, truncated) = (body.direction, body.truncated);
-        offload::run(slot, move || {
-            let body = HttpBody {
-                direction,
-                bytes: &bytes,
-                content_type: content_type.as_deref(),
-                truncated,
+        if offload::applies(body.bytes.len()) {
+            let slot = offload::slot().await?;
+            let bytes = match shared {
+                Some(shared) => Some(shared.slice_ref(body.bytes)),
+                None => charged_copy(self.scan_copy_budget(body.direction), body.bytes),
             };
-            let subject = ScanSubject::Resolved(&verdicts);
-            engine.scan_http_body(subject, body, decode_budget, scan_budget)
-        })
-        .await
+            if let Some(bytes) = bytes {
+                let engine = Arc::clone(&self.engine);
+                let verdicts = RuleVerdicts::of_request(&engine, ctx);
+                let content_type = body.content_type.map(str::to_owned);
+                let (direction, truncated) = (body.direction, body.truncated);
+                return offload::run(slot, move || {
+                    let body = HttpBody {
+                        direction,
+                        bytes: &bytes,
+                        content_type: content_type.as_deref(),
+                        truncated,
+                    };
+                    let subject = ScanSubject::Resolved(&verdicts);
+                    engine.scan_http_body(subject, body, decode_budget, scan_budget)
+                })
+                .await;
+            }
+            drop(slot);
+            // The other requests of this worker get a turn before the long scan.
+            tokio::task::yield_now().await;
+        }
+        let subject = ScanSubject::Http(ctx);
+        Ok(self
+            .engine
+            .scan_http_body(subject, body, decode_budget, scan_budget))
     }
 
     /// Refuse a body whose scan did not run to completion. Nothing is known about

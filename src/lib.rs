@@ -19721,12 +19721,13 @@ pub mod _test_support {
         plugin.bind_request_decode_budget_for_test(probe.0.handle());
     }
 
-    /// Charge a WAF's gRPC-Web text decodes (both directions) to `probe`.
-    pub fn bind_waf_grpc_decode_budget_for_test(
+    /// Charge a WAF's gRPC-Web text decodes and its copies of scanned bodies (both
+    /// directions) to `probe`.
+    pub fn bind_waf_body_budget_for_test(
         plugin: &mut crate::plugins::waf::Waf,
         probe: &'static ResponseBufferBudgetProbe,
     ) {
-        plugin.bind_grpc_decode_budget_for_test(probe.0.handle());
+        plugin.bind_body_budget_for_test(probe.0.handle());
     }
 
     /// A decode charge a plugin handed to the replacement scope; released when

@@ -582,7 +582,7 @@ impl Plugin for WafWsSession {
 
         // The relay awaits this hook before it reads the next message of this
         // direction, so a scan on another thread cannot reorder messages.
-        let outcome = if payload.len() < offload::OFFLOAD_THRESHOLD_BYTES {
+        let outcome = if !offload::applies(payload.len()) {
             let (engine, verdicts) = (&self.waf.engine, &self.policy.verdicts);
             Ok(scan_budget.time(|| scan_message(engine, verdicts, governed, payload, extent)))
         } else {

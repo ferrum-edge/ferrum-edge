@@ -4,7 +4,9 @@
 //! * It is decided exactly like a small one: rules, `conditions`, exemptions,
 //!   gRPC framing, and the scan budget.
 //! * A scan that cannot complete refuses the body in every mode.
+//! * The copy that it needs counts as a buffered body.
 
+use ferrum_edge::_test_support::{ResponseBufferBudgetProbe, bind_waf_body_budget_for_test};
 use ferrum_edge::plugins::waf::{Waf, with_scan_slots_for_test};
 use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, WebSocketFrameDirection};
 use serde_json::{Value, json};
@@ -332,6 +334,55 @@ async fn a_scan_that_cannot_complete_refuses_the_body() {
             assert_eq!(refused.err(), Some(status), "{mode} {surface:?}");
         }
     }
+}
+
+/// The copy of a body is charged while the scan has it. Without room for a copy,
+/// the scan runs on the thread of the request.
+#[test]
+fn the_copy_of_a_body_is_charged() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let budget: &'static ResponseBufferBudgetProbe =
+            Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
+        let idle = budget.available_bytes();
+        let mut waf = Waf::new(&config(json!({}))).expect("valid waf config");
+        bind_waf_body_budget_for_test(&mut waf, budget);
+        let waf = Arc::new(waf);
+        for surface in [Surface::Request, Surface::Response] {
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || released.recv());
+            let scan = |hit| {
+                let scan = decide(&waf, request("/scanned"), surface, body(THRESHOLD, hit));
+                with_scan_slots_for_test(Arc::new(Semaphore::new(2)), scan)
+            };
+
+            let copied = scan(true);
+            tokio::pin!(copied);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut copied)
+                    .await
+                    .is_err(),
+                "{surface:?}: the only blocking thread is taken"
+            );
+            assert!(budget.available_bytes() < idle, "{surface:?}: no charge");
+
+            let rest = budget
+                .try_reserve(budget.available_bytes())
+                .expect("the rest of the budget");
+            assert_eq!(scan(true).await.err(), Some(403), "{surface:?}: in place");
+            assert!(scan(false).await.is_ok(), "{surface:?}: in place");
+            drop(rest);
+
+            release.send(()).expect("the blocker waits");
+            assert_eq!(copied.await.err(), Some(403), "{surface:?}");
+            blocker.await.expect("blocker").expect("released");
+            assert_eq!(budget.available_bytes(), idle, "{surface:?}: still charged");
+        }
+    });
 }
 
 /// A cancelled request gives up its place in the queue.
