@@ -119,6 +119,7 @@ pub async fn assert_undecodable_resources_are_repaired<D, F>(
 {
     assert_repairs_keep_references(api, label, &damage).await;
     assert_spec_owned_proxy_is_repaired(api, label, &damage).await;
+    assert_damaged_plugin_configs_are_repaired_in_turn(api, label, &damage).await;
 
     let policy = format!("{label}-san-dns");
     for guarded in [false, true] {
@@ -229,6 +230,60 @@ where
             let (status, reply) = api.call(Method::DELETE, &target, None).await;
             assert_eq!(status, 204, "DELETE {target}: {reply}");
         }
+    }
+}
+
+/// Another damaged plugin config does not stop the repair of the first one.
+async fn assert_damaged_plugin_configs_are_repaired_in_turn<D, F>(
+    api: &RepairApi,
+    label: &str,
+    damage: &D,
+) where
+    D: Fn(&'static str, String) -> F,
+    F: Future<Output = ()>,
+{
+    let stored = [
+        (
+            "cors",
+            json!({"allowed_origins": ["https://a.example.com"]}),
+        ),
+        ("correlation_id", json!({})),
+        ("stdout_logging", json!({})),
+    ]
+    .map(|(name, config)| {
+        json!({"id": format!("{label}-{name}"), "plugin_name": name, "scope": "global",
+            "enabled": true, "config": config})
+    });
+    for plugin in &stored {
+        api.create("/plugins/config", plugin).await;
+    }
+    for plugin in &stored {
+        damage("plugin_configs", plugin["id"].as_str().expect("id").into()).await;
+    }
+    // A gateway that meets the other damaged ones cannot apply the write yet.
+    for (plugin, method) in stored
+        .iter()
+        .zip([Method::PUT, Method::DELETE, Method::PUT])
+    {
+        let path = format!(
+            "/plugins/config/{}{NO_PROXIES}",
+            plugin["id"].as_str().expect("id")
+        );
+        let path = format!("{path}&apply=async");
+        let body = (method == Method::PUT).then_some(plugin);
+        let (status, reply) = api.call(method.clone(), &path, body).await;
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {reply}"
+        );
+    }
+    for plugin in [&stored[0], &stored[2]] {
+        let path = format!(
+            "/plugins/config/{}{NO_PROXIES}",
+            plugin["id"].as_str().expect("id")
+        );
+        let (status, reply) = api.call(Method::DELETE, &path, None).await;
+        assert_eq!(status, 204, "DELETE {path}: {reply}");
     }
 }
 

@@ -1013,6 +1013,14 @@ as for every write.
   checked against the whole namespace, such as `mtls_auth` with
   `cert_field: san_dns`, two damaged consumers block each other's repair and the
   removal of the policy. Then repair one of them in the database.
+- If yet another resource is damaged, the repair of a plugin config goes on
+  without the checks that need to read it, and the gateway logs a warning for
+  each (`Repairing a plugin config without a check of ...`). Something may then
+  still refer to what the repair took away, such as a log schema. So look after
+  the last repair whether the gateway still reports `config_rejected`.
+- Until the last damaged resource is repaired, a repair can answer `503` with
+  `"applied": false`. It is stored then, but the gateway cannot load the
+  configuration yet.
 - On MongoDB, some damage has to be repaired in the database: a namespace record
   or a gateway trust bundle that cannot be decoded, a document whose `_id` is not
   `<namespace>:<id>`, and an ownership tag (`api_spec_id`) that is an empty

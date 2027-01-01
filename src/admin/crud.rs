@@ -5487,6 +5487,23 @@ impl AdminResource for PluginConfig {
             return Err(AfterValidateError::BadRequest(upstream_errors));
         }
 
+        // Validate the graph the write will produce, including the proxy
+        // association it attaches (issue #4611).
+        let attach_candidates = plugin_attach_proxy_candidates(db, namespace, resource)
+            .await
+            .map_err(AfterValidateError::Db)?;
+        if existing.is_none() && repairs_undecodable_target(namespace) {
+            return validate_undecodable_plugin_repair(
+                db,
+                state,
+                namespace,
+                &resource.id,
+                Some(resource),
+                &attach_candidates,
+            )
+            .await;
+        }
+
         if resource.plugin_name == "mtls_auth"
             || existing.is_some_and(|plugin| plugin.plugin_name == "mtls_auth")
         {
@@ -5498,11 +5515,6 @@ impl AdminResource for PluginConfig {
             // instance is exempt (it no-ops on plaintext listeners).
             validate_spiffe_identity_candidate(db, namespace, resource).await?;
         }
-        // Validate the graph the write will produce, including the proxy
-        // association it attaches (issue #4611).
-        let attach_candidates = plugin_attach_proxy_candidates(db, namespace, resource)
-            .await
-            .map_err(AfterValidateError::Db)?;
         validate_plugin_graph_candidates(
             db,
             state,
@@ -5526,10 +5538,6 @@ impl AdminResource for PluginConfig {
             )
             .await?;
         }
-        if existing.is_none() && repairs_undecodable_target(namespace) {
-            validate_undecodable_plugin_removal(db, state, namespace, &resource.id, Some(resource))
-                .await?;
-        }
 
         Ok(())
     }
@@ -5540,7 +5548,7 @@ impl AdminResource for PluginConfig {
         namespace: &str,
         id: &str,
     ) -> Result<(), AfterValidateError> {
-        validate_undecodable_plugin_removal(db, state, namespace, id, None).await
+        validate_undecodable_plugin_repair(db, state, namespace, id, None, &[]).await
     }
 
     async fn before_delete(
@@ -5569,38 +5577,57 @@ impl AdminResource for PluginConfig {
     }
 }
 
-/// Check what is left of the namespace without the undecodable plugin config
-/// `id`, which `replacement` replaces or a `DELETE` removes.
+/// Check the namespace as it will be after the repair of the undecodable plugin
+/// config `id`: `replacement` replaces it and is attached to `attach_candidates`,
+/// or a `DELETE` removes it.
 ///
 /// Nobody can tell what the damaged config was: a log schema that others
 /// reference, or an `mtls_auth` policy. So the checks that depend on the type
-/// of a removed config all apply. If one cannot run because yet another stored
-/// resource is damaged, the repair goes on: the gateway cannot load the
-/// namespace anyway until that one is repaired too.
-async fn validate_undecodable_plugin_removal(
+/// of a removed config all apply. A check that cannot run because yet another
+/// stored resource is damaged is left out: the gateway cannot load the namespace
+/// anyway until that one is repaired too.
+async fn validate_undecodable_plugin_repair(
     db: &dyn DatabaseBackend,
     state: &AdminState,
     namespace: &str,
     id: &str,
     replacement: Option<&PluginConfig>,
+    attach_candidates: &[Proxy],
 ) -> Result<(), AfterValidateError> {
     let removed = replacement.is_none().then_some(id);
     let written = replacement.map_or(&[][..], std::slice::from_ref);
-    let checks = async {
-        validate_mtls_auth_candidate(db, namespace, None, replacement, removed).await?;
-        validate_plugin_graph_candidates(db, state, namespace, &[], written, removed).await?;
-        validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await
-    };
-    match checks.await {
+    let unless_damaged = |check: &str, result| match result {
         Err(AfterValidateError::Db(error)) if !is_transient_database_error(&error) => {
             tracing::warn!(
-                "Repairing a plugin config without a check of the rest of its namespace: {}",
+                "Repairing a plugin config without a check of {check} in its namespace: {}",
                 crate::startup::sanitize_startup_cause(&error, &[])
             );
             Ok(())
         }
         result => result,
+    };
+    unless_damaged(
+        "mTLS identities",
+        validate_mtls_auth_candidate(db, namespace, None, replacement, removed).await,
+    )?;
+    if let Some(plugin) = replacement
+        && plugin.plugin_name == "spiffe_identity"
+        && plugin.scope != PluginScope::Global
+    {
+        unless_damaged(
+            "SPIFFE identities",
+            validate_spiffe_identity_candidate(db, namespace, plugin).await,
+        )?;
     }
+    unless_damaged(
+        "the plugin chains",
+        validate_plugin_graph_candidates(db, state, namespace, attach_candidates, written, removed)
+            .await,
+    )?;
+    unless_damaged(
+        "log schema references",
+        validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await,
+    )
 }
 
 /// Check for an enabled Prometheus registry owner already persisted anywhere.
