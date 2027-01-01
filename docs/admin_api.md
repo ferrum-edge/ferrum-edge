@@ -1015,7 +1015,8 @@ as for every write.
   removal of the policy. Then repair one of them in the database.
 - On MongoDB, some damage has to be repaired in the database: a namespace record
   or a gateway trust bundle that cannot be decoded, a document whose `_id` is not
-  `<namespace>:<id>`, and an ownership tag (`api_spec_id`) that is not a string.
+  `<namespace>:<id>`, and an ownership tag (`api_spec_id`) that is an empty
+  string or neither a string nor `null`.
   The write never guesses an owner, so that it cannot take a resource away from
   its API spec.
 
