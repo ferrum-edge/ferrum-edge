@@ -512,18 +512,20 @@ pub(crate) fn is_undecodable_sql_value(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Returns `true` when a read failed because of what the store holds: a stored
-/// resource or plugin association that cannot be decoded. An outage, a refused
-/// query or a failed task is not one.
+/// Returns `true` when a read failed because a stored resource cannot be decoded.
+/// An outage, a refused query or a failed task is not such a failure, and neither
+/// is a plugin association that decodes but refers to nothing.
 pub(crate) fn is_undecodable_resource_error(error: &anyhow::Error) -> bool {
-    is_row_decode_rejection(error)
-        || is_undecodable_sql_value(error)
-        || error.chain().any(|cause| {
-            cause.is::<SnapshotDataIntegrityError>()
+    if is_undecodable_sql_value(error) {
+        return true;
+    }
+    !error
+        .chain()
+        .any(|cause| cause.is::<ProxyPluginAssociationLoadError>())
+        && error.chain().any(|cause| {
+            cause.is::<RowDecodeRejection>()
+                || cause.is::<SnapshotDataIntegrityError>()
                 || cause.is::<UndecodableAdmissionRow>()
-                || cause
-                    .downcast_ref::<ProxyPluginAssociationLoadError>()
-                    .is_some_and(|error| error.source.is_none())
         })
 }
 
@@ -3419,6 +3421,31 @@ impl DatabaseStore {
         };
         config.normalize_fields();
         self.check_slow_query("load_namespace_policy_graph", start);
+        Ok(config)
+    }
+
+    /// Load the plugin configs of a namespace in one primary snapshot, without
+    /// the proxies of [`Self::load_namespace_policy_graph`].
+    pub async fn load_namespace_plugin_configs(
+        &self,
+        namespace: &str,
+    ) -> Result<GatewayConfig, anyhow::Error> {
+        let start = Instant::now();
+        let loaded_at = UtcTimestamp::now();
+        let mut tx = self.pool().begin().await?;
+        self.configure_full_load_snapshot(&mut tx).await?;
+        let plugin_configs = self
+            .load_plugin_configs_tx(namespace, FullLoadPurpose::AdmissionValidation, &mut tx)
+            .await?;
+        tx.commit().await?;
+        let mut config = GatewayConfig {
+            version: crate::config::types::CURRENT_CONFIG_VERSION.to_string(),
+            plugin_configs,
+            loaded_at,
+            ..Default::default()
+        };
+        config.normalize_fields();
+        self.check_slow_query("load_namespace_plugin_configs", start);
         Ok(config)
     }
 
@@ -14680,6 +14707,13 @@ impl DatabaseBackend for DatabaseStore {
         DatabaseStore::load_namespace_policy_graph(self, namespace).await
     }
 
+    async fn load_namespace_plugin_configs(
+        &self,
+        namespace: &str,
+    ) -> Result<GatewayConfig, anyhow::Error> {
+        DatabaseStore::load_namespace_plugin_configs(self, namespace).await
+    }
+
     async fn load_namespace_tls_reference_graph(
         &self,
         namespace: &str,
@@ -17095,6 +17129,10 @@ mod row_decode_rejection_classification_tests {
             let failed = anyhow::Error::new(failed).context("load consumers");
             assert!(!is_undecodable_resource_error(&failed), "{failed:#}");
         }
+        // Loaded for a snapshot, an orphan association is an integrity error too.
+        let orphan = ProxyPluginAssociationLoadError::new("no such proxy".to_string());
+        let orphan = FullLoadPurpose::RestoreSnapshot.map_row_error("proxy", None, orphan.into());
+        assert!(!is_undecodable_resource_error(&orphan), "{orphan:#}");
         assert!(
             mapped
                 .to_string()

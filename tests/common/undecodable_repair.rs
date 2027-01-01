@@ -333,7 +333,7 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     };
 
     // The references to a log schema are in the plugin configs, so a damaged
-    // upstream does not hide them.
+    // upstream or proxy does not hide them.
     let schema = global(
         "used-schema",
         "transaction_log_schema",
@@ -349,15 +349,22 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         "targets": [{"host": "a.example.com", "port": 8080}]});
     api.create("/plugins/config", &schema).await;
     api.create("/plugins/config", &logger).await;
+    let proxy = json!({"id": format!("{label}-bystander"),
+        "listen_path": format!("/{label}-bystander"),
+        "backend_host": "a.example.com", "backend_port": 8080});
     api.create("/upstreams", &upstream).await;
+    api.create("/proxies", &proxy).await;
     damage("plugin_configs", id(&schema)).await;
     damage("upstreams", id(&upstream)).await;
+    damage("proxies", id(&proxy)).await;
     let other = global("used-schema", "cors", cors.clone());
     refused(Method::PUT, target(&schema), Some(&other), "unknown schema").await;
     refused(Method::DELETE, target(&schema), None, "unknown schema").await;
     accepted(Method::PUT, target(&schema), Some(&schema)).await;
-    let bystander = format!("/upstreams/{}?apply=async", id(&upstream));
-    accepted(Method::DELETE, bystander, None).await;
+    for path in ["/proxies", "/upstreams"] {
+        let bystander = format!("{path}/{}?apply=async", id(&upstream));
+        accepted(Method::DELETE, bystander, None).await;
+    }
     accepted(Method::DELETE, target(&logger), None).await;
     accepted(Method::DELETE, target(&schema), None).await;
 
@@ -380,17 +387,24 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     for plugin in [&first, &second] {
         damage("plugin_configs", id(plugin)).await;
     }
-    let empty = global("first-cors", "transaction_log_schema", json!({}));
-    refused(
-        Method::PUT,
-        target(&first),
-        Some(&empty),
-        "`schemas` is required",
-    )
-    .await;
-    accepted(Method::DELETE, target(&second), None).await;
+    for (plugin, config, reason) in [
+        ("transaction_log_schema", json!({}), "`schemas` is required"),
+        (
+            "stdout_logging",
+            json!({"schema_ref": 42}),
+            "must be a string",
+        ),
+        (
+            "stdout_logging",
+            json!({"schema_ref": "used", "schema": {"summary_type": "both"}}),
+            "mutually exclusive",
+        ),
+    ] {
+        let invalid = global("first-cors", plugin, config);
+        refused(Method::PUT, target(&first), Some(&invalid), reason).await;
+    }
 
-    // The repair attaches the plugin config to its proxy.
+    // The repair attaches the plugin config to its proxy, which can be read.
     let mtls = json!({"id": first["id"], "plugin_name": "mtls_auth", "scope": "proxy",
         "proxy_id": plaintext["id"], "enabled": true, "config": {"cert_field": "subject_cn"}});
     refused(
@@ -400,6 +414,7 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         "cannot use `mtls_auth`",
     )
     .await;
+    accepted(Method::DELETE, target(&second), None).await;
     accepted(Method::DELETE, target(&first), None).await;
     let plaintext = format!("/proxies/{}", id(&plaintext));
     accepted(Method::DELETE, plaintext, None).await;

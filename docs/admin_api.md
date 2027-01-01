@@ -1016,6 +1016,10 @@ as for every write.
   `cert_field: san_dns`, two damaged consumers block each other's repair and the
   removal of the policy, and so do two damaged plugin configs. Then repair one of
   them in the database.
+- A damaged `mtls_auth`, `tcp_connection_throttle` or `udp_rate_limiting` plugin
+  config can block other repairs, because nobody can tell whether it is a policy
+  that they have to follow. Repair it first. Two of them can block each other;
+  then repair one of them in the database.
 - Without such a policy, the repair of a plugin config goes on beside another
   damaged resource. It leaves out the checks that need to read that one, and the
   gateway logs a warning for each

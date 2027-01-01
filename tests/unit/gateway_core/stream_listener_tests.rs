@@ -819,9 +819,11 @@ async fn test_reconcile_starts_tcp_listener() {
         "Port {} should be in use after reconcile",
         port
     );
+    assert!(manager.serves_port(port));
 
     // Cleanup
     manager.shutdown_all().await;
+    assert!(!manager.serves_port(port));
 }
 
 #[tokio::test]
@@ -1315,6 +1317,7 @@ async fn test_reconcile_detects_port_conflict() {
         "Error should mention port in use: {}",
         failures[0].2
     );
+    assert!(!manager.serves_port(blocked_port));
 
     // Keep blocker alive until end of test
     drop(blocker);

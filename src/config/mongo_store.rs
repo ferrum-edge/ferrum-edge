@@ -3332,7 +3332,7 @@ mod inner {
             {
                 return Ok(());
             }
-            let mut policy_candidate = self.load_mtls_dns_policy_candidate(namespace).await?;
+            let mut policy_candidate = self.load_policy_candidate(namespace, true).await?;
             mutate(&mut policy_candidate);
             policy_candidate.normalize_fields();
             if validate_plugin_graph {
@@ -3439,9 +3439,11 @@ mod inner {
             Ok(false)
         }
 
-        async fn load_mtls_dns_policy_candidate(
+        /// The plugin configs of a namespace, and its proxies if `with_proxies`.
+        async fn load_policy_candidate(
             &self,
             namespace: &str,
+            with_proxies: bool,
         ) -> Result<GatewayConfig, anyhow::Error> {
             let loaded_at = crate::time_compat::UtcTimestamp::now();
             let (proxies, plugin_configs) = if self.replica_set_configured() {
@@ -3454,13 +3456,16 @@ mod inner {
                     .await?;
 
                 let loaded = async {
-                    let proxies = self
-                        .load_full_proxies_opt_session(
+                    let proxies = if with_proxies {
+                        self.load_full_proxies_opt_session(
                             namespace,
                             Some((connection.as_ref(), &mut session)),
                             true,
                         )
-                        .await?;
+                        .await?
+                    } else {
+                        Vec::new()
+                    };
                     let plugin_configs = self
                         .load_full_plugin_configs_opt_session(
                             namespace,
@@ -3483,12 +3488,16 @@ mod inner {
                     }
                 }
             } else {
-                (
+                let proxies = if with_proxies {
                     self.load_full_proxies_opt_session(namespace, None, true)
-                        .await?,
-                    self.load_full_plugin_configs_opt_session(namespace, None, true)
-                        .await?,
-                )
+                        .await?
+                } else {
+                    Vec::new()
+                };
+                let plugin_configs = self
+                    .load_full_plugin_configs_opt_session(namespace, None, true)
+                    .await?;
+                (proxies, plugin_configs)
             };
 
             let mut candidate = GatewayConfig {
@@ -12684,7 +12693,14 @@ mod inner {
             &self,
             namespace: &str,
         ) -> Result<GatewayConfig, anyhow::Error> {
-            self.load_mtls_dns_policy_candidate(namespace).await
+            self.load_policy_candidate(namespace, true).await
+        }
+
+        async fn load_namespace_plugin_configs(
+            &self,
+            namespace: &str,
+        ) -> Result<GatewayConfig, anyhow::Error> {
+            self.load_policy_candidate(namespace, false).await
         }
 
         /// Proxies, upstreams and plugin configs only (issue #7394). The TLS

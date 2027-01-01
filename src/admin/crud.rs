@@ -103,18 +103,17 @@ pub(crate) fn process_global_frontend_conflict(
 }
 
 /// Whether this process, and not another one, holds `port` for this stream
-/// proxy: the running configuration has it there, and its listener did not fail.
+/// proxy: the running configuration has it there, and a listener serves it.
 fn running_proxy_listens_on(state: &AdminState, proxy: &Proxy, port: u16) -> bool {
     state.proxy_state.as_ref().is_some_and(|proxy_state| {
         let epoch = proxy_state.request_epoch.load();
-        let failures = proxy_state.stream_listener_manager.stream_bind_failures();
         epoch.config().proxies.iter().any(|running| {
             running.namespace == proxy.namespace
                 && running.id == proxy.id
                 && running.listen_port == Some(port)
                 && running.dispatch_kind.is_stream()
                 && running.dispatch_kind.is_udp() == proxy.dispatch_kind.is_udp()
-        }) && !failures.iter().any(|failure| failure.listen_port == port)
+        }) && proxy_state.stream_listener_manager.serves_port(port)
     })
 }
 
@@ -2580,10 +2579,10 @@ async fn validate_direct_api_spec_proxy_delete_restore_ownership(
 
 /// Validate the post-mutation named log-schema graph for one namespace.
 ///
-/// The authoritative policy graph is overlaid exactly as plugin CRUD/batch
-/// persistence will change it, then definitions and referrers are validated in
-/// an isolated registry bracket. No live registry state participates. Only
-/// plugin configs take part, so a damaged consumer or upstream is no obstacle.
+/// The authoritative plugin configs are overlaid exactly as plugin CRUD/batch
+/// persistence will change them, then definitions and referrers are validated in
+/// an isolated registry bracket. No live registry state participates. Nothing
+/// else is read, so a damaged resource of another type is no obstacle.
 pub(crate) async fn validate_transaction_log_schema_candidates(
     db: &dyn DatabaseBackend,
     state: &AdminState,
@@ -2592,7 +2591,7 @@ pub(crate) async fn validate_transaction_log_schema_candidates(
     removed_plugin_id: Option<&str>,
 ) -> Result<(), AfterValidateError> {
     let mut candidate = db
-        .load_namespace_policy_graph(namespace)
+        .load_namespace_plugin_configs(namespace)
         .await
         .map_err(AfterValidateError::Db)?;
 
@@ -5584,6 +5583,35 @@ impl AdminResource for PluginConfig {
     }
 }
 
+/// Validate a plugin config that defines or uses a log schema without the stored
+/// graph, as if the schema that it names existed.
+async fn validate_log_schema_participant_alone(
+    state: &AdminState,
+    plugin: &PluginConfig,
+) -> Result<(), AfterValidateError> {
+    let mut alone = GatewayConfig {
+        plugin_configs: vec![plugin.clone()],
+        ..Default::default()
+    };
+    if let Some(name) = plugin.config.get("schema_ref").and_then(Value::as_str) {
+        alone.plugin_configs.push(PluginConfig {
+            plugin_name: "transaction_log_schema".to_string(),
+            scope: PluginScope::Global,
+            proxy_id: None,
+            config: json!({"schemas": {name: {"summary_type": "both"}}}),
+            ..plugin.clone()
+        });
+    }
+    let http_client = super::plugin_validation_http_client(state)
+        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
+    validate_transaction_log_schema_graph_on_blocking_pool(
+        alone,
+        std::slice::from_ref(plugin),
+        http_client,
+    )
+    .await
+}
+
 /// Check the namespace as it will be after the repair of the undecodable plugin
 /// config `id`: `replacement` replaces it and is attached to `attach_candidates`,
 /// or a `DELETE` removes it.
@@ -5614,33 +5642,36 @@ async fn validate_undecodable_plugin_repair(
         }
         result => result,
     };
-    if let Some(plugin) = replacement
-        && crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
-    {
-        // The schema that it names is part of the graph check below.
-        let mut alone = plugin.clone();
-        if let Some(config) = alone.config.as_object_mut() {
-            config.remove("schema_ref");
-        }
-        validate_plugin_config_definition(state, &alone)
-            .await
-            .map_err(|error| {
-                AfterValidateError::BadRequest(vec![format!("Invalid plugin config: {error}")])
-            })?;
+    if let Some(plugin) = replacement {
+        validate_log_schema_participant_alone(state, plugin).await?;
     }
+    // Needs no consumers or upstreams. If not even the graph can be read, the
+    // proxy that the write attaches the plugin config to is still checked.
+    let attached = overlay_plugin_graph_write(
+        GatewayConfig::default(),
+        namespace,
+        attach_candidates,
+        written,
+        None,
+    );
+    attached
+        .validate_mtls_auth_compatibility()
+        .map_err(AfterValidateError::BadRequest)?;
+    unless_damaged(
+        "the TLS termination of stream proxies",
+        plugin_graph_admission_candidate(db, namespace, attach_candidates, written, removed)
+            .await
+            .map_err(AfterValidateError::Db)
+            .and_then(|graph| {
+                graph
+                    .validate_mtls_auth_compatibility()
+                    .map_err(AfterValidateError::BadRequest)
+            }),
+    )?;
     unless_damaged(
         "mTLS identities",
         validate_mtls_auth_candidate(db, namespace, None, replacement, removed).await,
     )?;
-    if let Some(plugin) = replacement
-        && plugin.plugin_name == "spiffe_identity"
-        && plugin.scope != PluginScope::Global
-    {
-        unless_damaged(
-            "SPIFFE identities",
-            validate_spiffe_identity_candidate(db, namespace, plugin).await,
-        )?;
-    }
     unless_damaged(
         "the plugin chains",
         validate_plugin_graph_candidates(db, state, namespace, attach_candidates, written, removed)

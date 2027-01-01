@@ -2630,6 +2630,22 @@ impl StreamListenerManager {
             })
     }
 
+    /// Whether a listener of this manager runs on `port` without a recorded
+    /// failure. One whose bind is still pending counts.
+    pub fn serves_port(&self, port: u16) -> bool {
+        !self.stopped.load(Ordering::Acquire)
+            && self
+                .serving_tasks
+                .load()
+                .iter()
+                .any(|serving| serving.listen_port == port && !serving.task.is_finished())
+            && !self
+                .bind_failures
+                .load()
+                .iter()
+                .any(|failure| failure.listen_port == port)
+    }
+
     /// Any recorded degradation or exited task, including non-fatal frontend
     /// TLS/DTLS deferrals. Pending binds alone are not degraded. Used for the
     /// admin health status and recovery retries independently of readiness.
