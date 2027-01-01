@@ -8807,6 +8807,44 @@ pub(crate) fn payload_persist_error_message(error: &anyhow::Error) -> String {
     }
 }
 
+/// Whether every upstream of `payload` that one of its proxies or an enabled
+/// `mesh_route_dispatch` plugin config references is stored. A failed read
+/// counts as not stored.
+async fn referenced_upstreams_stored(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    payload: &RestorePayload,
+) -> bool {
+    let ids: Vec<String> = payload
+        .upstreams
+        .iter()
+        .map(|upstream| upstream.id.clone())
+        .collect();
+    let stored = match db.get_upstreams_by_ids(namespace, &ids).await {
+        Ok(stored) => stored,
+        Err(_) => {
+            warn_persistence_failure_redacted("restore_upstream_readback");
+            return false;
+        }
+    };
+    let mut missing: HashSet<String> = ids.into_iter().collect();
+    for upstream in &stored {
+        missing.remove(&upstream.id);
+    }
+    let proxy_misses_one = payload.proxies.iter().any(|proxy| {
+        proxy
+            .upstream_id
+            .as_ref()
+            .is_some_and(|id| missing.contains(id))
+    });
+    // A full load refuses a dispatch config that names a missing upstream too.
+    !proxy_misses_one
+        && !payload.plugin_configs.iter().any(|plugin| {
+            crate::config::store_policy::mesh_route_dispatch_referenced_upstream(plugin, &missing)
+                .is_some()
+        })
+}
+
 async fn persist_payload_resources(
     db: &dyn DatabaseBackend,
     payload: &RestorePayload,
@@ -8821,6 +8859,7 @@ async fn persist_payload_resources(
     let mut counts = PersistCounts::default();
     let mut errors = Vec::new();
     let mut admission_unavailable = false;
+    let mut upstreams_persisted = true;
     let should_continue = |errors: &[String]| !halt_on_error || errors.is_empty();
 
     if should_continue(&errors) && !payload.consumers.is_empty() {
@@ -8839,6 +8878,7 @@ async fn persist_payload_resources(
         match db.batch_create_upstreams(&payload.upstreams, mode).await {
             Ok(n) => counts.upstreams = n,
             Err(e) => {
+                upstreams_persisted = false;
                 admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
                 let message = payload_persist_error_message(&e);
                 errors.push(format!("upstreams: {message}"));
@@ -8855,7 +8895,23 @@ async fn persist_payload_resources(
     // above still commit first in bounded chunks: without proxies they route
     // nothing.
     let proxy_graph_atomic = db.ensure_atomic_batch_supported().is_ok();
+    // A rollback goes on after an error, and its proxy writes do not check
+    // references. Proxies or dispatch plugins that point at upstreams which were
+    // just not written would make every later load of the namespace fail.
+    // Upstreams commit in chunks, so a failed write can still have stored the
+    // referenced ones.
+    let proxies_blocked = !upstreams_persisted
+        && should_continue(&errors)
+        && !referenced_upstreams_stored(db, namespace, payload).await;
+    if proxies_blocked {
+        errors.push(
+            "proxies and plugin_configs: not written, because the upstreams they reference \
+             could not be written"
+                .to_string(),
+        );
+    }
     if proxy_graph_atomic
+        && !proxies_blocked
         && should_continue(&errors)
         && (!payload.proxies.is_empty() || !payload.plugin_configs.is_empty())
     {
@@ -8901,7 +8957,11 @@ async fn persist_payload_resources(
             })
         };
     let mut shared_plugin_configs_persisted = true;
-    if !proxy_graph_atomic && should_continue(&errors) && !early_plugin_configs.is_empty() {
+    if !proxy_graph_atomic
+        && !proxies_blocked
+        && should_continue(&errors)
+        && !early_plugin_configs.is_empty()
+    {
         match db
             .batch_create_plugin_configs(&early_plugin_configs, mode)
             .await
@@ -8916,6 +8976,7 @@ async fn persist_payload_resources(
         }
     }
     if !proxy_graph_atomic
+        && !proxies_blocked
         && shared_plugin_configs_persisted
         && should_continue(&errors)
         && !payload.proxies.is_empty()
@@ -8933,6 +8994,7 @@ async fn persist_payload_resources(
         }
     }
     if !proxy_graph_atomic
+        && !proxies_blocked
         && shared_plugin_configs_persisted
         && should_continue(&errors)
         && !late_plugin_configs.is_empty()
@@ -8950,6 +9012,7 @@ async fn persist_payload_resources(
         }
     }
     if !proxy_graph_atomic
+        && !proxies_blocked
         && shared_plugin_configs_persisted
         && should_continue(&errors)
         && !payload.proxies.is_empty()
@@ -9307,6 +9370,46 @@ pub(crate) fn intervening_clear_recovery_candidate_for_test(
     intervening_clear_recovery_candidate(&restore_payload_from_config(snapshot), &current).0
 }
 
+/// How many of the `missing` snapshot proxies claim a route that a proxy of the
+/// intervening writer already serves.
+///
+/// The replay writes skip the route check, because a snapshot may conflict with
+/// itself. The intervening writer's routes are not part of that snapshot, so
+/// this recovery has to compare against them itself.
+fn replayed_routes_already_claimed(missing: &[Proxy], current: &[Proxy]) -> usize {
+    fn route(proxy: &Proxy) -> Option<(Option<u16>, Option<&str>)> {
+        (!proxy.effective_scheme().is_stream())
+            .then_some((proxy.listen_port, proxy.listen_path.as_deref()))
+    }
+    let mut claimed: HashMap<_, Vec<&[String]>> = HashMap::new();
+    for proxy in current {
+        if let Some(route) = route(proxy) {
+            claimed.entry(route).or_default().push(&proxy.hosts);
+        }
+    }
+    missing
+        .iter()
+        .filter(|proxy| {
+            route(proxy)
+                .and_then(|route| claimed.get(&route))
+                .is_some_and(|claims| {
+                    claims
+                        .iter()
+                        .any(|hosts| crate::config::types::hosts_overlap(&proxy.hosts, hosts))
+                })
+        })
+        .count()
+}
+
+#[doc(hidden)]
+// External tests reach this through the lib target's `_test_support` shim.
+pub(crate) fn replayed_routes_already_claimed_for_test(
+    missing: &[Proxy],
+    current: &[Proxy],
+) -> usize {
+    replayed_routes_already_claimed(missing, current)
+}
+
 async fn restore_snapshot_after_intervening_clear(
     state: &AdminState,
     db: &dyn DatabaseBackend,
@@ -9340,6 +9443,12 @@ async fn restore_snapshot_after_intervening_clear(
         return Err(vec![format!(
             "additive rollback would leave invalid mTLS identities or associations: {}",
             identity_errors.join("; ")
+        )]);
+    }
+    let claimed_routes = replayed_routes_already_claimed(&missing.proxies, &current.proxies);
+    if claimed_routes > 0 {
+        return Err(vec![format!(
+            "additive rollback would leave conflicting routes: {claimed_routes} pre-restore proxy(ies) claim a route that an intervening writer already serves"
         )]);
     }
     let validation_http_client = match plugin_validation_http_client(state) {
@@ -13058,6 +13167,9 @@ fn restore_candidate_validation_errors(
         Ok(errors) => errors,
         Err(error) => vec![error.to_string()],
     };
+    // The stores refuse more same-path host pairs than the runtime does. Found
+    // only during the import, such a pair fails after the namespace is cleared.
+    errors.extend(candidate.stored_route_conflict_errors());
     // Restore is an operator-provided admin write, so reject mesh-PROJECTED
     // upstream fields the same way direct POST/PUT does. This check is
     // intentionally NOT part of the shared `validate_all_fields` step (that

@@ -4507,3 +4507,109 @@ fn node_independent_inline_pem_check_decodes_x509() {
         "a well-formed inline key passes: {errors:?}"
     );
 }
+
+/// The database refuses more same-path host pairs than the router. A restore
+/// clears the namespace first, so its validation must report such a pair.
+#[test]
+fn test_restore_refuses_same_path_hosts_that_the_database_cannot_store() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    let policy = ferrum_edge::config::BackendEgressPolicy::unrestricted();
+    let errors = |routes: &[(&str, &str, Option<u16>)]| {
+        let proxies = routes
+            .iter()
+            .enumerate()
+            .map(|(index, (host, path, port))| {
+                let mut proxy = make_proxy(&format!("p{index}"), path);
+                proxy.hosts = vec![host.to_string()];
+                proxy.listen_port = *port;
+                proxy
+            })
+            .collect();
+        let mut candidate = GatewayConfig {
+            proxies,
+            ..Default::default()
+        };
+        ferrum_edge::_test_support::restore_candidate_validation_errors_for_test(
+            &mut candidate,
+            30,
+            &policy,
+        )
+    };
+
+    let found = errors(&[
+        ("api.example.com", "/api", None),
+        ("*.example.com", "/api", None),
+    ]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("\"/api\" in proxy \"p1\" (conflicts with \"p0\")")
+            && found[0].contains("config database"),
+        "{found:?}"
+    );
+
+    // The shared validator already reports this pair. It must not appear twice.
+    let found = errors(&[
+        ("api.example.com", "/api", None),
+        ("api.example.com", "/api", None),
+    ]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].contains("config database"), "{found:?}");
+
+    let found = errors(&[
+        ("api.example.com", "/api", None),
+        ("*.example.com", "/other", None),
+        ("*.example.org", "/api", None),
+        ("*.example.com", "/api", Some(8443)),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// With a mesh model, validation accepts a producer GAMMA route next to a
+/// private VirtualService route on the same host (issue #7538). The database
+/// still refuses the pair, so a restore must report it.
+#[test]
+fn test_restore_refuses_a_mesh_exempt_pair_that_the_database_cannot_store() {
+    use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
+
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    let namespace = ferrum_edge::config::types::default_namespace();
+    let route = |id: &str| {
+        let mut proxy = make_proxy(id, "/");
+        proxy.hosts = vec![format!("reviews.{namespace}.svc.cluster.local")];
+        proxy
+    };
+    let binding = |name: String, export_to: &str, proxy_id: &str| MeshVirtualServiceHttpRoutes {
+        name,
+        namespace: namespace.clone(),
+        export_to: vec![export_to.to_string()],
+        proxy_ids: vec![proxy_id.to_string()],
+        authorized_cross_namespace_targets: Vec::new(),
+    };
+    let gamma = "istio-vs-gamma_service-reviews";
+    let private = "istio-vs-reviews-private";
+    let mut candidate = GatewayConfig {
+        proxies: vec![route(gamma), route(private)],
+        mesh: Some(Box::new(MeshConfig {
+            virtual_service_http_routes: vec![
+                binding(format!("gamma_{namespace}_reviews"), "*", gamma),
+                binding("reviews-private-vs".to_string(), ".", private),
+            ],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    candidate
+        .validate_unique_listen_paths()
+        .expect("positive control: the mesh model exempts the pair");
+
+    let errors = ferrum_edge::_test_support::restore_candidate_validation_errors_for_test(
+        &mut candidate,
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+    );
+    let reported = errors
+        .iter()
+        .filter(|error| error.contains("config database"))
+        .count();
+    assert_eq!(reported, 1, "{errors:?}");
+}

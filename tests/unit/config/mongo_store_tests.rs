@@ -3306,3 +3306,58 @@ fn pollers_do_not_warn_on_the_standalone_full_reload_path() {
         "the multi-namespace loader must escalate the standalone refusal:\n{escalation}"
     );
 }
+
+/// Compaction runs only when a writer asks for it. Every transaction that can
+/// append change records must ask after its commit, or a deployment that uses
+/// only that endpoint lets the change log of its namespace grow without limit.
+#[test]
+fn every_change_recording_transaction_compacts_after_its_commit() {
+    // These transactions append no change record.
+    const NO_CHANGE_RECORDS: [&str; 3] = [
+        "create_namespace",
+        "batch_insert_api_specs",
+        "apply_api_spec_ownership_from_resources",
+    ];
+    let mut without_compaction: Vec<&str> = Vec::new();
+    let mut transactions = 0;
+    for method in MONGO_STORE_SOURCE.split("\n        async fn ").skip(1) {
+        let body = method.split("\n        fn ").next().unwrap_or(method);
+        let Some(start) = body.rfind(".and_run(") else {
+            continue;
+        };
+        transactions += 1;
+        // The transaction runs when the call is awaited, and it is committed
+        // once the error exit after that await is passed.
+        let mut depth = 0usize;
+        let end = body[start..]
+            .find(|c: char| {
+                match c {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => return false,
+                }
+                depth == 0
+            })
+            .expect("the and_run call is closed");
+        let (callback, rest) = body[start..].split_at(end);
+        let rest = rest[1..].trim_start();
+        assert!(rest.starts_with(".await"), "not awaited at once: {rest}");
+        let error_exit = ["?", "return Err("]
+            .iter()
+            .filter_map(|exit| rest.find(exit))
+            .min()
+            .expect("a failed transaction leaves the method");
+        let (before_commit, after_commit) = rest.split_at(error_exit);
+        for early in [callback, before_commit] {
+            assert!(
+                !early.contains("compact_config_changes"),
+                "compaction must wait for the confirmed commit: {early}"
+            );
+        }
+        if !after_commit.contains("compact_config_changes_best_effort(") {
+            without_compaction.push(body.split('(').next().unwrap_or(body));
+        }
+    }
+    assert!(transactions > 20, "found only {transactions} transactions");
+    assert_eq!(without_compaction, NO_CHANGE_RECORDS);
+}

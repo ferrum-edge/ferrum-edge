@@ -8935,7 +8935,7 @@ impl DatabaseStore {
         self.lock_config_change_sequences_tx(&mut tx, &admission_namespaces)
             .await?;
         let mut touched_namespaces = HashSet::new();
-        self.insert_proxies_in_tx(&mut tx, proxies, &mut touched_namespaces)
+        self.insert_proxies_in_tx(&mut tx, proxies, mode, &mut touched_namespaces)
             .await?;
 
         if mode.validates_mtls_dns() {
@@ -8965,13 +8965,17 @@ impl DatabaseStore {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         proxies: &[Proxy],
+        mode: &BatchConfigWriteMode,
         touched_namespaces: &mut HashSet<String>,
     ) -> Result<(), anyhow::Error> {
         let insert_sql = self.q(Self::PROXY_INSERT_SQL);
 
         for proxy in proxies {
-            self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
-                .await?;
+            // A replayed snapshot may hold routes that already conflicted.
+            if !mode.replays_snapshot() {
+                self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
+                    .await?;
+            }
 
             let circuit_breaker_json = proxy
                 .circuit_breaker
@@ -9725,7 +9729,7 @@ impl DatabaseStore {
         for (index, chunk) in graph.proxies.chunks(chunk_size).enumerate() {
             // Associations are attached in their own phase below so a plugin
             // config submitted in the same graph is already present.
-            self.insert_proxies_in_tx(&mut tx, chunk, &mut touched_namespaces)
+            self.insert_proxies_in_tx(&mut tx, chunk, mode, &mut touched_namespaces)
                 .await?;
             Self::check_atomic_batch_fault(fault, AtomicBatchPhase::Proxies, index + 1)?;
         }
@@ -12312,6 +12316,8 @@ impl DatabaseStore {
                     "upsert",
                 )
                 .await?;
+                self.compact_config_changes_tx(&mut tx, &spec.namespace)
+                    .await?;
                 self.renew_pinned_restore_lease_tx(&mut tx, &spec.namespace, &precondition.lease)
                     .await?;
             }

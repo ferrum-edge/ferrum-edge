@@ -59,6 +59,14 @@ fn deployment_entry_pins_precede_dependency_reads_and_original_comparison() {
     ] {
         let mutation = section(SQL, start, end);
         assert!(mutation.contains("renew_pinned_restore_lease_tx("));
+        // Every branch that records a change also trims the change log, and
+        // renews the lease last because the trim can take long.
+        let branches: Vec<&str> = mutation.split("renew_pinned_restore_lease_tx(").collect();
+        for branch in &branches[..branches.len() - 1] {
+            let recorded = branch.rfind("record_config_change").unwrap();
+            let compacted = branch.rfind("compact_config_changes_tx(");
+            assert!(compacted > Some(recorded), "{start} skips the compaction");
+        }
         // Only the deployment commit itself may report an unknown outcome.
         assert!(mutation.contains("tx.commit().await.map_err(deployment_commit_unknown)?"));
     }

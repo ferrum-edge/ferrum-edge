@@ -1671,6 +1671,10 @@ pub(crate) fn mark_mtls_dns_admission_unavailable(error: anyhow::Error) -> anyho
 /// exact raw snapshot captured immediately before a destructive restore. That
 /// snapshot can contain a pre-existing ambiguity the normal runtime rejects,
 /// so validating it during rollback could destroy the operator's prior state.
+/// That covers the persistence checks too: the same rows were stored side by
+/// side a moment ago, whatever route overlap or dangling reference they hold.
+/// The caller must not replay proxies after it failed to replay the upstreams
+/// they reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchConfigWriteMode {
     Admission,
@@ -1681,6 +1685,11 @@ pub enum BatchConfigWriteMode {
 impl BatchConfigWriteMode {
     pub(crate) fn validates_mtls_dns(&self) -> bool {
         matches!(self, Self::Admission | Self::GuardedAdmission { .. })
+    }
+
+    /// Whether this write replays the snapshot a failed restore cleared.
+    pub(crate) fn replays_snapshot(&self) -> bool {
+        matches!(self, Self::RestoreRollbackReplay { .. })
     }
 
     pub(crate) fn guard_owner(&self) -> Option<&str> {

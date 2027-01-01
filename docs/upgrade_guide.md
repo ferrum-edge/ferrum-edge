@@ -38,6 +38,39 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### Restore refuses overlapping hosts on one path (#8503)
+
+**Breaking.** `POST /restore` answers `400` when two proxies of the payload share a `listen_path` and
+`listen_port` and one has a wildcard host that covers an exact host of the other, such as
+`*.example.com` and `api.example.com`. Nothing is deleted. Before, PostgreSQL, MySQL, SQLite and
+MongoDB replica sets cleared the namespace, refused the import and rolled back. Only a standalone
+MongoDB stored such a payload.
+
+**You are affected if** you restore a backup of a file-mode gateway, which can serve such a pair, or
+one from a standalone MongoDB. Running gateways and stored configurations do not change.
+
+**To find out whether a backup has such pairs,** run this with the environment of the gateway that you
+restore on (`-m cp` for a control plane):
+
+```bash
+ferrum-edge validate -m database --backup backup.json
+```
+
+It reports `Overlapping host+listen_path` for each pair, but it withholds the path and the proxy IDs.
+This lists the proxies that share a `listen_path` and `listen_port`, with their hosts:
+
+```bash
+jq -c '[.proxies[] | select(.listen_path)] | group_by([.listen_path, .listen_port])[]
+  | select(length > 1) | map({id, listen_path, listen_port, hosts})' backup.json
+```
+
+Look for a wildcard host that covers a host of another proxy in the same line. Give one of the two
+another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
+
 ## Upgrading to 1.7.0
 
 1.7.0 is a minor release on the 1.x line. The frozen `V001` core database schema

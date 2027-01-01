@@ -171,6 +171,10 @@ mod inner {
     const MONGO_MIGRATION_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
     const MONGO_MIGRATION_LEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
     const CONFIG_ADMISSION_LEASE_DURATION_MILLIS: i64 = 120_000;
+    /// Longest change-log cleanup after a fenced deployment change. Well below
+    /// [`CONFIG_ADMISSION_LEASE_DURATION_MILLIS`], because the caller releases
+    /// its namespace lease only afterwards.
+    const DEPLOYMENT_COMPACTION_TIMEOUT: Duration = Duration::from_secs(30);
     /// Documents per `insert_many` inside one atomic batch transaction. Bounds
     /// individual command payloads well under the 16 MB BSON limit; it does
     /// **not** bound durability, because every chunk shares one transaction.
@@ -8420,6 +8424,22 @@ mod inner {
             // The transaction is confirmed committed. Cleanup cannot reclassify
             // that durable result as a failed or uncertain mutation.
             Self::release_mtls_dns_admission_leases_after_commit(&mut mtls_leases).await;
+            // The caller still holds the namespace lease, which nothing renews
+            // any more. A long backlog must not outlast it, or the committed
+            // change would be reported as one whose cleanup failed. The gate is
+            // not marked when the pass is cut off, so the next write retries.
+            if tokio::time::timeout(
+                DEPLOYMENT_COMPACTION_TIMEOUT,
+                self.compact_config_changes_best_effort(precondition.namespace),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    "MongoDB config change compaction timed out for namespace {} after a deployment change",
+                    crate::startup::sanitize_startup_scalar(precondition.namespace)
+                );
+            }
             Ok(())
         }
 
@@ -16449,7 +16469,12 @@ mod inner {
                 }
             }
 
-            let plan = Self::prepare_atomic_batch_plan(graph, chunk_size, fault, None)?;
+            let mut plan = Self::prepare_atomic_batch_plan(graph, chunk_size, fault, None)?;
+            if mode.replays_snapshot() {
+                // The snapshot may hold route overlaps or dangling upstream
+                // references that the guards refuse in a new proxy.
+                plan.proxy_write_guards.clear();
+            }
 
             let counts = Self::run_mtls_dns_mutations(&mut mtls_leases, async {
                 let connection = self.connection();
@@ -16531,10 +16556,15 @@ mod inner {
                         .iter()
                         .map(|proxy| (proxy.namespace.clone(), proxy.id.clone()))
                         .collect();
-                    let proxy_guards: Vec<ProxyWriteGuardParams> = proxies
-                        .iter()
-                        .map(ProxyWriteGuardParams::from_proxy)
-                        .collect();
+                    // As in `batch_create_config_graph_atomically`.
+                    let proxy_guards: Vec<ProxyWriteGuardParams> = if mode.replays_snapshot() {
+                        Vec::new()
+                    } else {
+                        proxies
+                            .iter()
+                            .map(ProxyWriteGuardParams::from_proxy)
+                            .collect()
+                    };
                     let count = session
                         .start_transaction()
                         .and_run(
