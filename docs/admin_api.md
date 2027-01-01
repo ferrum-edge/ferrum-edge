@@ -1006,11 +1006,18 @@ the write ignore the stored version. A plugin config needs its
 [`expected_proxy_ids`](#plugin-config-association-precondition-expected_proxy_ids),
 as for every write.
 
-- Every other resource is still read. With a policy that is checked against the
-  whole namespace, such as `mtls_auth` with `cert_field: san_dns`, a second
-  damaged resource blocks the repair of the first, and also the removal of the
-  policy. Then repair all but one of them in the database.
-- A damaged MongoDB namespace record has to be repaired in the database.
+- The write is refused, as for an intact resource, if something still refers to
+  what it takes away: an `access_control` that names the consumer, or a plugin
+  config that uses a log schema.
+- Other resources are still read where a check needs them. With a policy that is
+  checked against the whole namespace, such as `mtls_auth` with
+  `cert_field: san_dns`, two damaged consumers block each other's repair and the
+  removal of the policy. Then repair one of them in the database.
+- On MongoDB, some damage has to be repaired in the database: a namespace record
+  or a gateway trust bundle that cannot be decoded, a document whose `_id` is not
+  `<namespace>:<id>`, and an ownership tag (`api_spec_id`) that is not a string.
+  The write never guesses an owner, so that it cannot take a resource away from
+  its API spec.
 
 ## Cached-config read fallback
 

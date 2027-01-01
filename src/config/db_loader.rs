@@ -438,7 +438,12 @@ impl FullLoadPurpose {
     }
 }
 
-/// Marker for a reachable-SQL row whose column values could not be decoded into
+/// [`RowDecodeRejection::stored_as`] of the SQL stores.
+pub(crate) const SQL_ROW: &str = "SQL row";
+/// [`RowDecodeRejection::stored_as`] of MongoDB.
+pub(crate) const MONGO_DOCUMENT: &str = "MongoDB document";
+
+/// Marker for a stored SQL row or MongoDB document that could not be decoded into
 /// the domain model (malformed JSON, `ColumnDecode`, etc.).
 ///
 /// Distinct from connectivity/driver failures and from
@@ -455,6 +460,8 @@ impl FullLoadPurpose {
 /// bodies.
 #[derive(Debug)]
 pub(crate) struct RowDecodeRejection {
+    /// What could not be decoded: [`SQL_ROW`] or [`MONGO_DOCUMENT`].
+    pub stored_as: &'static str,
     pub resource_type: &'static str,
     pub resource_id: Option<String>,
     pub reason: String,
@@ -465,13 +472,13 @@ impl std::fmt::Display for RowDecodeRejection {
         match &self.resource_id {
             Some(id) => write!(
                 f,
-                "SQL row decode rejected for {} {:?}: {}",
-                self.resource_type, id, self.reason
+                "{} decode rejected for {} {:?}: {}",
+                self.stored_as, self.resource_type, id, self.reason
             ),
             None => write!(
                 f,
-                "SQL row decode rejected for {}: {}",
-                self.resource_type, self.reason
+                "{} decode rejected for {}: {}",
+                self.stored_as, self.resource_type, self.reason
             ),
         }
     }
@@ -505,7 +512,8 @@ pub(crate) fn is_undecodable_sql_value(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Attach a [`RowDecodeRejection`] marker unless one is already present.
+/// Attach a [`RowDecodeRejection`] marker of a SQL row unless one is already
+/// present.
 ///
 /// Builds a self-contained marker via [`anyhow::Error::new`] (not
 /// `.context(...)`) so top-level `Display` / `to_string()` carry the decode
@@ -516,11 +524,30 @@ pub(crate) fn mark_row_decode_rejection(
     resource_id: Option<String>,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    mark_decode_rejection(SQL_ROW, resource_type, resource_id, error)
+}
+
+/// [`mark_row_decode_rejection`] for a MongoDB document.
+pub(crate) fn mark_document_decode_rejection(
+    resource_type: &'static str,
+    resource_id: Option<String>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    mark_decode_rejection(MONGO_DOCUMENT, resource_type, resource_id, error)
+}
+
+fn mark_decode_rejection(
+    stored_as: &'static str,
+    resource_type: &'static str,
+    resource_id: Option<String>,
+    error: anyhow::Error,
+) -> anyhow::Error {
     if is_row_decode_rejection(&error) {
         error
     } else {
         let reason = error.to_string();
         anyhow::Error::new(RowDecodeRejection {
+            stored_as,
             resource_type,
             resource_id,
             reason,

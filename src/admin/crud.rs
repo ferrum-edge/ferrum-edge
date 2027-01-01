@@ -29,7 +29,9 @@ use crate::config::db_backend::{
     tcp_connection_throttle_attachment_conflict, validate_api_spec_proxy_plugin_association,
     validate_api_spec_restore_inputs, without_undecodable_target,
 };
-use crate::config::db_loader::{is_proxy_plugin_association_load_error, is_row_decode_rejection};
+use crate::config::db_loader::{
+    is_proxy_plugin_association_load_error, is_row_decode_rejection, is_transient_database_error,
+};
 use crate::config::gateway_trust::GatewayTrustBundleRecord;
 use crate::config::policy_graph_scope::{PolicyGraphScope, requires_full_policy_graph};
 use crate::config::runtime_config_apply::LiveApplyMode;
@@ -98,6 +100,20 @@ pub(crate) fn process_global_frontend_conflict(
         proxy,
         &frontends,
     )
+}
+
+/// Whether the running configuration has this stream proxy on `port` already, so
+/// that this process, and not another one, holds the port.
+fn running_proxy_listens_on(state: &AdminState, proxy: &Proxy, port: u16) -> bool {
+    state.proxy_state.as_ref().is_some_and(|proxy_state| {
+        let epoch = proxy_state.request_epoch.load();
+        epoch.config().proxies.iter().any(|running| {
+            running.namespace == proxy.namespace
+                && running.id == proxy.id
+                && running.listen_port == Some(port)
+                && running.dispatch_kind.is_udp() == proxy.dispatch_kind.is_udp()
+        })
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -3307,6 +3323,17 @@ pub(crate) trait AdminResource:
         Ok(())
     }
 
+    /// Like `before_delete`, for a stored resource that cannot be decoded. It runs
+    /// inside [`without_undecodable_target`].
+    async fn before_undecodable_delete(
+        _db: &dyn DatabaseBackend,
+        _state: &AdminState,
+        _namespace: &str,
+        _id: &str,
+    ) -> Result<(), AfterValidateError> {
+        Ok(())
+    }
+
     async fn compensate_late_delete(
         db: &dyn DatabaseBackend,
         _namespace: &str,
@@ -3819,6 +3846,15 @@ pub(crate) async fn handle_delete<R: AdminResource>(
             if let Err(error) =
                 R::check_delete_precondition(db, namespace, id, None, &delete_query).await
             {
+                return Ok(map_after_validate_error::<R>(error));
+            }
+            let target = UndecodableTarget {
+                resource_type: R::STORED_TYPE,
+                namespace: namespace.to_string(),
+                id: id.to_string(),
+            };
+            let checks = R::before_undecodable_delete(db, state, namespace, id);
+            if let Err(error) = without_undecodable_target(target, checks).await {
                 return Ok(map_after_validate_error::<R>(error));
             }
             // Issue #2997: the target row exists but cannot be decoded. Skip
@@ -5490,8 +5526,21 @@ impl AdminResource for PluginConfig {
             )
             .await?;
         }
+        if existing.is_none() && repairs_undecodable_target(namespace) {
+            validate_undecodable_plugin_removal(db, state, namespace, &resource.id, Some(resource))
+                .await?;
+        }
 
         Ok(())
+    }
+
+    async fn before_undecodable_delete(
+        db: &dyn DatabaseBackend,
+        state: &AdminState,
+        namespace: &str,
+        id: &str,
+    ) -> Result<(), AfterValidateError> {
+        validate_undecodable_plugin_removal(db, state, namespace, id, None).await
     }
 
     async fn before_delete(
@@ -5517,6 +5566,40 @@ impl AdminResource for PluginConfig {
             .await?;
         }
         Ok(())
+    }
+}
+
+/// Check what is left of the namespace without the undecodable plugin config
+/// `id`, which `replacement` replaces or a `DELETE` removes.
+///
+/// Nobody can tell what the damaged config was: a log schema that others
+/// reference, or an `mtls_auth` policy. So the checks that depend on the type
+/// of a removed config all apply. If one cannot run because yet another stored
+/// resource is damaged, the repair goes on: the gateway cannot load the
+/// namespace anyway until that one is repaired too.
+async fn validate_undecodable_plugin_removal(
+    db: &dyn DatabaseBackend,
+    state: &AdminState,
+    namespace: &str,
+    id: &str,
+    replacement: Option<&PluginConfig>,
+) -> Result<(), AfterValidateError> {
+    let removed = replacement.is_none().then_some(id);
+    let written = replacement.map_or(&[][..], std::slice::from_ref);
+    let checks = async {
+        validate_mtls_auth_candidate(db, namespace, None, replacement, removed).await?;
+        validate_plugin_graph_candidates(db, state, namespace, &[], written, removed).await?;
+        validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await
+    };
+    match checks.await {
+        Err(AfterValidateError::Db(error)) if !is_transient_database_error(&error) => {
+            tracing::warn!(
+                "Repairing a plugin config without a check of the rest of its namespace: {}",
+                crate::startup::sanitize_startup_cause(&error, &[])
+            );
+            Ok(())
+        }
+        result => result,
     }
 }
 
@@ -6188,9 +6271,16 @@ impl AdminResource for Proxy {
             match db.get_upstream(namespace, upstream_id).await {
                 Ok(Some(upstream)) => {
                     if let Some(owner_spec_id) = upstream.api_spec_id.as_deref() {
-                        let same_spec_proxy = existing
-                            .and_then(|proxy| proxy.api_spec_id.as_deref())
-                            == Some(owner_spec_id);
+                        let same_spec_proxy = match existing {
+                            Some(proxy) => proxy.api_spec_id.as_deref() == Some(owner_spec_id),
+                            // The stored proxy cannot be decoded, but its spec names it.
+                            None if repairs_undecodable_target(namespace) => db
+                                .get_api_spec_by_proxy(namespace, &resource.id)
+                                .await
+                                .map_err(AfterValidateError::Db)?
+                                .is_some_and(|spec| spec.id == owner_spec_id),
+                            None => false,
+                        };
                         if !same_spec_proxy {
                             return Err(AfterValidateError::BadRequest(vec![format!(
                                 "upstream_id '{}' is owned by api_spec '{}' and cannot be attached to proxy '{}'; create a hand-managed upstream or update the owning API spec",
@@ -6289,7 +6379,14 @@ impl AdminResource for Proxy {
             // this gateway's own listener for its namespace) say nothing
             // about it (issue #7716). In-namespace port uniqueness is still
             // enforced by the stream-proxy validation above.
+            //
+            // The repair of an undecodable proxy does not know its stored port,
+            // but the running configuration does, and holds it.
+            let repairs_running_listener = existing.is_none()
+                && repairs_undecodable_target(namespace)
+                && running_proxy_listens_on(state, resource, port);
             let should_probe = (existing.is_none() || port_changed || transport_changed)
+                && !repairs_running_listener
                 && !shares_existing_stream_port
                 && super::namespace_served_by_local_data_plane(state, namespace);
             if should_probe

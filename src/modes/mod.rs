@@ -855,6 +855,7 @@ mod tests {
 
     fn row_decode_rejection_error() -> anyhow::Error {
         anyhow::Error::new(crate::config::db_loader::RowDecodeRejection {
+            stored_as: crate::config::db_loader::SQL_ROW,
             resource_type: "consumer",
             resource_id: Some("bad".to_string()),
             reason: "Consumer bad: failed to parse credentials JSON: EOF".to_string(),

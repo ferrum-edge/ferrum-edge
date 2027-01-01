@@ -73,7 +73,7 @@ mod inner {
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
-        format_consumer_identity_conflict, is_row_decode_rejection, mark_row_decode_rejection,
+        format_consumer_identity_conflict, is_row_decode_rejection, mark_document_decode_rejection,
         proxy_route_key_hash,
     };
     use crate::config::deployment_mutation::{
@@ -6391,56 +6391,6 @@ mod inner {
             Ok(None)
         }
 
-        /// What an update or a delete must know about the stored consumer.
-        ///
-        /// A consumer that cannot be decoded still holds its reservations in
-        /// `consumer_identity_index`. They are the identity values to release,
-        /// and they stand in for a username that the document no longer shows.
-        async fn stored_consumer_identity(
-            &self,
-            namespace: &str,
-            id: &str,
-            stored: &RawDocument,
-            session: Option<&mut ClientSession>,
-        ) -> mongodb::error::Result<StoredConsumerIdentity> {
-            if let Ok(consumer) = decode_stored_document(stored, "consumer", id, doc_to_consumer) {
-                return Ok(StoredConsumerIdentity {
-                    identity_values: consumer_identity_values(&consumer),
-                    usernames: vec![consumer.username],
-                });
-            }
-            let index = self.consumer_identity_index();
-            let find = index
-                .find(doc! { "namespace": namespace, "consumer_id": id })
-                .projection(doc! { "_id": 0, "identity_value": 1 });
-            let mut identity_values = Vec::new();
-            if let Some(session) = session {
-                let mut cursor = find.session(&mut *session).await?;
-                while cursor.advance(&mut *session).await? {
-                    let doc = cursor.deserialize_current()?;
-                    identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
-                }
-            } else {
-                let mut cursor = find.await?;
-                while cursor.advance().await? {
-                    let doc = cursor.deserialize_current()?;
-                    identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
-                }
-            }
-            let usernames = match stored.get_str("username") {
-                Ok(username) => vec![username.to_string()],
-                Err(_) => identity_values
-                    .iter()
-                    .filter(|value| *value != id)
-                    .cloned()
-                    .collect(),
-            };
-            Ok(StoredConsumerIdentity {
-                usernames,
-                identity_values,
-            })
-        }
-
         /// First `access_control` plugin config in `namespace` whose config
         /// `references` reports as naming `username`.
         async fn find_access_control_consumer_ref_opt_session(
@@ -6485,6 +6435,53 @@ mod inner {
                 }
             }
             Ok(None)
+        }
+
+        /// What an update or a delete must know about the stored consumer.
+        ///
+        /// A consumer that cannot be decoded still holds its reservations in
+        /// `consumer_identity_index`. They are the identity values to release,
+        /// and they stand in for a username that the document no longer shows.
+        async fn stored_consumer_identity(
+            &self,
+            namespace: &str,
+            id: &str,
+            stored: &RawDocument,
+            session: Option<&mut ClientSession>,
+        ) -> mongodb::error::Result<StoredConsumerIdentity> {
+            if let Ok(consumer) = decode_stored_document(stored, "consumer", id, doc_to_consumer) {
+                return Ok(StoredConsumerIdentity {
+                    identity_values: consumer_identity_values(&consumer),
+                    usernames: vec![consumer.username],
+                });
+            }
+            let index = self.consumer_identity_index();
+            let find = index
+                .find(doc! { "namespace": namespace, "consumer_id": id })
+                .projection(doc! { "_id": 0, "identity_value": 1 });
+            let mut identity_values = Vec::new();
+            if let Some(session) = session {
+                let mut cursor = find.session(&mut *session).await?;
+                while cursor.advance(&mut *session).await? {
+                    let doc = cursor.deserialize_current()?;
+                    identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
+                }
+            } else {
+                let mut cursor = find.await?;
+                while cursor.advance().await? {
+                    let doc = cursor.deserialize_current()?;
+                    identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
+                }
+            }
+            let usernames = match stored.get_str("username") {
+                Ok(username) => vec![username.to_string()],
+                // The id too: a consumer can have its id as its username.
+                Err(_) => identity_values.clone(),
+            };
+            Ok(StoredConsumerIdentity {
+                usernames,
+                identity_values,
+            })
         }
 
         // -------------------------------------------------------------------
@@ -10682,7 +10679,9 @@ mod inner {
         mongodb::bson::from_slice::<Document>(stored.as_bytes())
             .map_err(anyhow::Error::new)
             .and_then(decode)
-            .map_err(|error| mark_row_decode_rejection(resource_type, Some(id.to_string()), error))
+            .map_err(|error| {
+                mark_document_decode_rejection(resource_type, Some(id.to_string()), error)
+            })
     }
 
     /// The API spec that owns a stored document. A tag that cannot be read is an
@@ -11243,7 +11242,7 @@ mod inner {
             // A poll loop keeps admin writes open for this, so that a PUT or
             // DELETE can repair the document. Without the marker it would count
             // as a database outage, and every repair would answer 503.
-            mark_row_decode_rejection(resource_type, resource_id, error)
+            mark_document_decode_rejection(resource_type, resource_id, error)
         }
     }
 
@@ -16622,9 +16621,9 @@ mod inner {
                 "credentials.keyauth.key": partial_index_string_eq(key),
             };
             if let Some(id) = exclude_consumer_id {
-                // Consumer `_id` is composite ("{namespace}:{id}") — exclude
-                // by the plain `id` field.
-                filter.insert("id", doc! { "$ne": id });
+                // By `_id`: the plain `id` field of a damaged document that an
+                // admin PUT repairs can be unreadable.
+                filter.insert("_id", doc! { "$ne": consumer_doc_id(namespace, id) });
             }
             Ok(!document_exists(&self.consumers(), filter).await?)
         }
@@ -16642,9 +16641,9 @@ mod inner {
                 "credentials.mtls_auth.identity": partial_index_string_eq(identity),
             };
             if let Some(id) = exclude_consumer_id {
-                // Consumer `_id` is composite ("{namespace}:{id}") — exclude
-                // by the plain `id` field.
-                filter.insert("id", doc! { "$ne": id });
+                // By `_id`: the plain `id` field of a damaged document that an
+                // admin PUT repairs can be unreadable.
+                filter.insert("_id", doc! { "$ne": consumer_doc_id(namespace, id) });
             }
             Ok(!document_exists(&self.consumers(), filter).await?)
         }
@@ -23169,7 +23168,7 @@ mod inner {
                 .expect("delete_consumer standalone marker");
             let standalone_path = &delete_body[standalone_start..];
             let target_lookup = standalone_path
-                .find(".find_one(doc! { \"_id\": &composite_id })")
+                .find("find_stored_document(")
                 .expect("standalone consumer existence lookup");
             let plugin_refs = standalone_path
                 .find(".find_access_control_consumer_ref_opt_session(")

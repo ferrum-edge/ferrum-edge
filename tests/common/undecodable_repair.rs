@@ -117,6 +117,9 @@ pub async fn assert_undecodable_resources_are_repaired<D, F>(
     D: Fn(&'static str, String) -> F,
     F: Future<Output = ()>,
 {
+    assert_repairs_keep_references(api, label, &damage).await;
+    assert_spec_owned_proxy_is_repaired(api, label, &damage).await;
+
     let policy = format!("{label}-san-dns");
     for guarded in [false, true] {
         if guarded {
@@ -159,6 +162,114 @@ pub async fn assert_undecodable_resources_are_repaired<D, F>(
     }
 }
 
+/// A repair is refused, as for an intact resource, if it would leave something
+/// that refers to what was there: a consumer that an `access_control` names, or
+/// a log schema that a logging plugin uses.
+async fn assert_repairs_keep_references<D, F>(api: &RepairApi, label: &str, damage: &D)
+where
+    D: Fn(&'static str, String) -> F,
+    F: Future<Output = ()>,
+{
+    // The id is also the username, so the reserved identity values show one value.
+    let named = format!("{label}-named");
+    let member = json!({"id": named, "username": named});
+    let list = json!({"id": format!("{label}-acl"), "plugin_name": "access_control",
+        "scope": "proxy_group", "config": {"allowed_consumers": [named]}});
+    let schema = json!({"id": format!("{label}-schema"), "plugin_name": "transaction_log_schema",
+        "scope": "global", "config": {"schemas": {"audit": {"summary_type": "both"}}}});
+    let logger = json!({"id": format!("{label}-logger"), "plugin_name": "stdout_logging",
+        "scope": "global", "config": {"schema_ref": "audit"}});
+    let unrelated = json!({"id": schema["id"], "plugin_name": "cors", "scope": "global",
+        "enabled": true, "config": {}});
+    let mut kept_schema = schema.clone();
+    kept_schema["enabled"] = json!(true);
+
+    for (table, path, query, stored, referrer, replaced, kept, refusal) in [
+        (
+            "consumers",
+            "/consumers",
+            "",
+            &member,
+            &list,
+            json!({"id": named, "username": format!("{named}-new")}),
+            &member,
+            409,
+        ),
+        (
+            "plugin_configs",
+            "/plugins/config",
+            NO_PROXIES,
+            &schema,
+            &logger,
+            unrelated,
+            &kept_schema,
+            400,
+        ),
+    ] {
+        api.create(path, stored).await;
+        api.create("/plugins/config", referrer).await;
+        let id = stored["id"].as_str().expect("id");
+        damage(table, id.to_string()).await;
+
+        let target = format!("{path}/{id}{query}");
+        for (method, body, expected) in [
+            (Method::PUT, Some(&replaced), refusal),
+            (Method::DELETE, None, refusal),
+            (Method::PUT, Some(kept), 200),
+        ] {
+            let (status, reply) = api.call(method.clone(), &target, body).await;
+            assert_eq!(status, expected, "{method} {target} {body:?}: {reply}");
+        }
+
+        let referrer = referrer["id"].as_str().expect("id");
+        for target in [
+            format!("/plugins/config/{referrer}{NO_PROXIES}"),
+            target.clone(),
+        ] {
+            let (status, reply) = api.call(Method::DELETE, &target, None).await;
+            assert_eq!(status, 204, "DELETE {target}: {reply}");
+        }
+    }
+}
+
+/// A proxy that an API spec owns keeps its owner, and with it the right to use
+/// the upstream of that spec.
+async fn assert_spec_owned_proxy_is_repaired<D, F>(api: &RepairApi, label: &str, damage: &D)
+where
+    D: Fn(&'static str, String) -> F,
+    F: Future<Output = ()>,
+{
+    let (proxy, upstream) = (format!("{label}-owned"), format!("{label}-owned-upstream"));
+    let document = json!({
+        "openapi": "3.0.3", "info": {"title": "Owned", "version": "1"},
+        "paths": {"/items": {"get": {"responses": {"200": {"description": "OK"}}}}},
+        "x-ferrum-proxy": {"id": proxy, "listen_path": format!("/{proxy}"),
+            "backend_host": "backend.example.com", "backend_port": 8080},
+        "x-ferrum-upstream": {"id": upstream, "targets": [
+            {"host": "backend.example.com", "port": 8080}
+        ]},
+    });
+    let (status, spec) = api.call(Method::POST, "/api-specs", Some(&document)).await;
+    assert_eq!(status, 201, "{spec}");
+    damage("proxies", proxy.clone()).await;
+
+    let path = format!("/proxies/{proxy}");
+    let mut body = document["x-ferrum-proxy"].clone();
+    body["upstream_id"] = json!(upstream);
+    let (status, reply) = api.call(Method::PUT, &path, Some(&body)).await;
+    assert_eq!(status, 200, "PUT {path}: {reply}");
+    let (status, reply) = api.call(Method::GET, &path, None).await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["upstream_id"], upstream.as_str(), "{reply}");
+    assert_eq!(reply["api_spec_id"], spec["id"], "{reply}");
+
+    let target = format!("/api-specs/{}", spec["id"].as_str().expect("spec id"));
+    let (status, reply) = api.call(Method::DELETE, &target, None).await;
+    assert_eq!(status, 204, "{reply}");
+    let (status, _) = api.call(Method::GET, &path, None).await;
+    assert_eq!(status, 404, "the spec still owns the repaired proxy");
+}
+
 async fn assert_repaired<D, F>(api: &RepairApi, kind: &Kind, method: &Method, id: &str, damage: &D)
 where
     D: Fn(&'static str, String) -> F,
@@ -187,9 +298,14 @@ where
         assert_eq!(status, 404, "{path}: {reply}");
     } else {
         assert_eq!(status, 200, "{path}: {reply}");
-        for field in ["backend_host", "username", "targets", "config"] {
-            if let Some(Value::String(expected)) = repaired.get(field) {
-                assert_eq!(reply[field], expected.as_str(), "{path}.{field}");
+        for field in [
+            "/backend_host",
+            "/username",
+            "/targets/0/host",
+            "/config/allowed_origins",
+        ] {
+            if let Some(expected) = repaired.pointer(field) {
+                assert_eq!(reply.pointer(field), Some(expected), "{path}{field}");
             }
         }
     }

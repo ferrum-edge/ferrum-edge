@@ -387,7 +387,9 @@ paths:
         serving — `config_rejected: true`. In database/CP, rejection is by the
         runtime-config validation contract or because a stored row or document
         cannot be decoded while the backend is reachable, and the admin API
-        stays writable as the in-band repair path, gated on any deferred schema migration applying first; in
+        stays writable as the in-band repair path, gated on any deferred schema migration applying first
+        (docs/admin_api.md, "Repairing a stored resource that cannot be decoded", names what needs a repair
+        in the database instead); in
         file mode the admin API stays read-only and operators repair by fixing
         the file and reloading. In mesh mode the flag additionally covers the
         localized `file` and `stock_xds` mesh policy sources: a SIGHUP reload
@@ -18609,7 +18611,9 @@ components:
             gateway keeps serving the last known-good
             config. In database/CP, because the backend is reachable, the admin
             API stays writable (`admin_writes_enabled` stays `true`) so the
-            offending resource can be repaired in-band; `status` is forced to
+            offending resource can be repaired in-band (docs/admin_api.md,
+            "Repairing a stored resource that cannot be decoded", names the
+            exceptions); `status` is forced to
             `degraded`. Re-enabling writes is gated on any deferred schema
             migration applying first, so a reachable backend with a still-pending
             schema keeps writes blocked while this flag stays set. In file mode

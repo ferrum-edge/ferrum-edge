@@ -2395,18 +2395,21 @@ async fn damage_stored_document(
                 .await
                 .expect("read the stored bytes")
                 .expect("the document to damage");
-            // The username is the value that a repair needs the most.
-            let value: &[u8] = match table {
-                "proxies" => b"backend.example.com\0",
-                "consumers" => b"user-",
-                "upstreams" => b"a.example.com\0",
-                _ => b"cors\0",
+            // The username is the value that a repair needs the most. A BSON string
+            // is its type, its name, four bytes for its length, and the text.
+            let field: &[u8] = match table {
+                "proxies" => b"\x02backend_host\0",
+                "consumers" => b"\x02username\0",
+                "upstreams" => b"\x02host\0",
+                _ => b"\x02plugin_name\0",
             };
             let mut bytes = stored.into_bytes();
             let at = bytes
-                .windows(value.len())
-                .position(|window| window == value)
-                .expect("the value to damage");
+                .windows(field.len())
+                .position(|window| window == field)
+                .expect("the value to damage")
+                + field.len()
+                + 4;
             bytes[at] = 0xff;
             let damaged = RawDocumentBuf::from_bytes(bytes).expect("the length is unchanged");
             documents.replace_one(filter, damaged).await
@@ -2468,6 +2471,58 @@ async fn assert_undecodable_documents_are_repaired(
         status, 200,
         "a rejected poll must not block the repair: {reply}"
     );
+
+    // The running gateway holds the port of a stream proxy. That must not count
+    // as a conflict when the proxy is repaired on the same port.
+    let port = crate::common::gateway_harness::ephemeral_port()
+        .await
+        .expect("a free port");
+    let stream = json!({"id": "stream", "backend_scheme": "tcp", "listen_port": port,
+        "backend_host": "127.0.0.1", "backend_port": 9});
+    let (status, reply) = api.call(Method::POST, "/proxies", Some(&stream)).await;
+    assert_eq!(status, 201, "{reply}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no listener on {port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    damage_stored_document(&observer, "ferrum", "proxies", "stream", damage).await;
+    let (status, reply) = api
+        .call(Method::PUT, "/proxies/stream", Some(&stream))
+        .await;
+    assert_eq!(status, 200, "the repair keeps the port: {reply}");
+    // The `mtls_auth` policy below does not allow a stream proxy without TLS.
+    let (status, reply) = api.call(Method::DELETE, "/proxies/stream", None).await;
+    assert_eq!(status, 204, "{reply}");
+
+    // The stored `id` is no help to tell a consumer from the others.
+    let credentials = json!({"id": "renumbered", "username": "renumbered", "credentials": {
+        "mtls_auth": [{"identity": "renumbered.example.com"}],
+        "keyauth": [{"key": "key-of-renumbered-with-enough-length"}],
+    }});
+    let (status, reply) = api
+        .call(Method::POST, "/consumers", Some(&credentials))
+        .await;
+    assert_eq!(status, 201, "{reply}");
+    let replaced = observer
+        .collection::<Document>("consumers")
+        .update_one(
+            doc! { "_id": mongo_doc_id("ferrum", "renumbered") },
+            doc! { "$set": { "id": 7 } },
+        )
+        .await
+        .expect("damage the id");
+    assert_eq!(replaced.modified_count, 1);
+    let (status, reply) = api
+        .call(Method::PUT, "/consumers/renumbered", Some(&credentials))
+        .await;
+    assert_eq!(status, 200, "its own credentials are no conflict: {reply}");
 
     assert_undecodable_resources_are_repaired(&api, "repair", |table, id| {
         let observer = &observer;

@@ -9584,6 +9584,7 @@ pub mod _test_support {
         message: &str,
     ) -> anyhow::Error {
         anyhow::Error::new(crate::config::db_loader::RowDecodeRejection {
+            stored_as: crate::config::db_loader::SQL_ROW,
             resource_type,
             resource_id: resource_id.map(str::to_string),
             reason: message.to_string(),
