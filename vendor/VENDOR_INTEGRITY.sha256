@@ -150,6 +150,7 @@ a41ea489b0594954c8f0658fa8079d0d206f2000c7c50c3d77bc8a94e0b1b1dd  vendor/dimpl-0
 9f9c8539eecc3dcfa910e8c34109c087832bf340237b40968d5201acd11dc294  vendor/dimpl-0.6.1-ferrum-patched/tests/ossl/mod.rs
 112ad867cdc1dfd9556ce0a890afc062485cac8ee96dfb2d26a6f3cbc783e8e6  vendor/dimpl-0.6.1-ferrum-patched/tests/ossl/stream.rs
 f64cfd9e2d9317a9fe173a04485130e6118f80d141c089eec3bba4816fa87467  vendor/dimpl-0.6.1-ferrum-patched/tests/wolfssl/mod.rs
+ed9fc27b1904edc5afb6b92459824a0d77a8bb5b813bbc38860cd79fcc903d98  vendor/h2-0.4.20-ferrum-patched/Cargo.lock
 f3573329b04c951be8d623aa1f6d5886988e79db11140025d80aff7978919e5e  vendor/h2-0.4.20-ferrum-patched/Cargo.toml
 b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d  vendor/h2-0.4.20-ferrum-patched/LICENSE
 5981f9df0b61ed7e098fb802b154f892401ceea00fd83cf43fc55b11a4dee303  vendor/h2-0.4.20-ferrum-patched/README.md
