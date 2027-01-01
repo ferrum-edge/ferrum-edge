@@ -5,7 +5,9 @@
 //! SQLite SQL path because the same `DatabaseStore` implementation is shared by
 //! all SQL backends behind dialect-specific SQL rendering.
 
-use ferrum_edge::config::db_backend::is_incremental_full_reload_required;
+use ferrum_edge::config::db_backend::{
+    is_change_log_cursor_unusable, is_incremental_full_reload_required,
+};
 use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
 use ferrum_edge::config::types::{
     AuthMode, BackendScheme, DispatchKind, LoadBalancerAlgorithm, PluginAssociation, PluginConfig,
@@ -680,7 +682,7 @@ async fn retention_gap_reports_cursor_behind_retained_sequence() {
     };
     let message = err.to_string();
     assert!(
-        message.contains("behind retained sequence"),
+        is_change_log_cursor_unusable(&err) && message.contains("behind retained sequence"),
         "retention gap error should explain the cursor problem, got: {message}"
     );
 }
@@ -790,7 +792,9 @@ async fn saturated_change_log_batch_forces_full_reload_fallback() {
     };
     let message = err.to_string();
     assert!(
-        message.contains("reached limit") && message.contains("forcing full reload"),
+        is_change_log_cursor_unusable(&err)
+            && message.contains("reached limit")
+            && message.contains("forcing full reload"),
         "saturated batch error should explain the full-reload fallback, got: {message}"
     );
 }
@@ -1218,12 +1222,12 @@ async fn full_reload_publishes_when_the_change_watermark_read_fails() {
 /// Proxies provisioned by
 /// [`saturated_change_log_fallback_converges_within_two_poll_cycles`].
 ///
-/// Each proxy insert records one `config_changes` row and each of its two
-/// proxy-scoped plugin configs records two (the plugin row plus the proxy
-/// re-upsert), so 2,100 proxies append 10,500 rows — past the 10,000-row cap
+/// Each proxy insert records one `config_changes` row, each of its two
+/// proxy-scoped plugin configs one more, and the plugin batch records the proxy
+/// once again, so 2,600 proxies append 10,400 rows — past the 10,000-row cap
 /// the test sets, the shape one scale-harness wave produces against the
 /// production cap.
-const SATURATED_BATCH_PROXIES: usize = 2_100;
+const SATURATED_BATCH_PROXIES: usize = 2_600;
 
 fn scale_proxy_plugin_config(
     id: &str,
@@ -1338,8 +1342,8 @@ async fn saturated_change_log_fallback_converges_within_two_poll_cycles() {
     use std::sync::Arc;
 
     let (store, _temp_dir) = sqlite_store().await;
-    // The fixture's 10,500 rows saturate a 10,000-row cap, as a scale wave
-    // would saturate the production cap (issue #6058 raised it to 100,000).
+    // The fixture's 10,400 rows saturate a cap lowered to 10,000 rows, as more
+    // than 100,000 rows would saturate the production cap (issue #6058).
     let _cap = ChangeLogCap::set("ferrum", 10_000);
     let db: Arc<dyn DatabaseBackend> = Arc::new(store);
     let proxy_state = scale_proxy_state();

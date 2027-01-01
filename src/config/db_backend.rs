@@ -2121,6 +2121,38 @@ pub fn is_incremental_batch_read_rejected(error: &anyhow::Error) -> bool {
     error.is::<IncrementalBatchReadRejected>()
 }
 
+/// An incremental load that cannot continue from its cursor: the change log no
+/// longer holds the rows after it, or holds more than one poll reads.
+///
+/// The next incremental poll would fail the same way, so a poller of several
+/// namespaces must take the full-reload path at once. Treated as one
+/// namespace's transient failure, it would leave that namespace on its old
+/// configuration for as long as another namespace still loads.
+#[derive(Debug)]
+pub struct ChangeLogCursorUnusable(String);
+
+impl ChangeLogCursorUnusable {
+    pub(crate) fn error(message: String) -> anyhow::Error {
+        anyhow::Error::new(Self(message))
+    }
+}
+
+impl std::fmt::Display for ChangeLogCursorUnusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChangeLogCursorUnusable {}
+
+/// Whether only a full reload can move the namespace's cursor forward (see
+/// [`ChangeLogCursorUnusable`]).
+pub fn is_change_log_cursor_unusable(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| cause.is::<ChangeLogCursorUnusable>())
+}
+
 /// `true` the first time a poller in this process takes the standalone
 /// MongoDB full-reload path, so it is announced once at `info` and then
 /// logged per poll at `debug` only.

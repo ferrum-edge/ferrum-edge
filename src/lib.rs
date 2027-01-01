@@ -3510,6 +3510,14 @@ pub mod _test_support {
         crate::admin::collect_guarded_admin_response_for_test(response).await
     }
 
+    /// The `/metrics` document as the admin dispatcher renders it from
+    /// `registry`, without proxy or mesh state.
+    pub async fn render_metrics_off_worker_for_test(
+        registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
+    ) -> Result<String, tokio::task::JoinError> {
+        crate::admin::render_metrics_off_worker(registry, None, None, None).await
+    }
+
     /// `GET /charges` exactly as the admin dispatcher answers it for
     /// `authorization` (collector-scope decision included), rendered from
     /// `registry` instead of the process-global one. `None` when the token
@@ -21584,7 +21592,7 @@ pub mod _test_support {
         accepted.sort();
         let mut rejected: Vec<String> = outcome.rejected.iter().map(|(ns, _)| ns.clone()).collect();
         rejected.sort();
-        (outcome.config, accepted, rejected)
+        ((*outcome.config).clone(), accepted, rejected)
     }
 
     /// Returns `(published_config, accepted_namespaces, rejected_namespaces)`.
@@ -21613,7 +21621,7 @@ pub mod _test_support {
         // When nothing was accepted the ArcSwap is unchanged; return the
         // compose view so callers can still inspect last-known-good state.
         let config = if accepted.is_empty() {
-            outcome.config
+            (*outcome.config).clone()
         } else {
             published
         };

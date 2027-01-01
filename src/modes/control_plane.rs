@@ -809,8 +809,10 @@ async fn load_incremental_config_multi<B: CpIncrementalLoadSource + ?Sized>(
                 // standalone MongoDB refuses incremental loads for every
                 // namespace by design, so it takes the same full-reload
                 // path instead of an ERROR per namespace (#7682). A refused
-                // batched read would be refused again on every poll.
+                // batched read would be refused again on every poll, and a
+                // cursor the change log cannot serve stays unusable.
                 if db_backend::is_incremental_full_reload_required(&error)
+                    || db_backend::is_change_log_cursor_unusable(&error)
                     || db_backend::is_standalone_mongo_incremental_refusal(&error)
                     || db_backend::is_incremental_batch_read_rejected(&error)
                 {
@@ -1631,6 +1633,17 @@ pub(crate) fn compose_incremental_partitions(
     compose_incremental_partitions_with_cluster_domain(base, partitions, &cluster_domain)
 }
 
+/// Share a composed candidate without the spare capacity applying the delta
+/// left in it. Removals keep the capacity of the removed rows and one added row
+/// can double it, and the published snapshot lives until the next change.
+fn into_published_snapshot(mut config: GatewayConfig) -> Arc<GatewayConfig> {
+    config.proxies.shrink_to_fit();
+    config.consumers.shrink_to_fit();
+    config.plugin_configs.shrink_to_fit();
+    config.upstreams.shrink_to_fit();
+    Arc::new(config)
+}
+
 fn try_compose_combined_incremental_partitions_with_cluster_domain(
     base: &GatewayConfig,
     partitions: &HashMap<String, IncrementalResult>,
@@ -1650,7 +1663,7 @@ fn try_compose_combined_incremental_partitions_with_cluster_domain(
     )
     .is_empty()
     .then(|| PartitionComposeOutcome {
-        config: candidate,
+        config: into_published_snapshot(candidate),
         accepted: partitions.clone(),
         rejected: Vec::new(),
     })
@@ -1710,7 +1723,7 @@ pub(crate) fn compose_incremental_partitions_with_cluster_domain(
     }
 
     PartitionComposeOutcome {
-        config: working,
+        config: into_published_snapshot(working),
         accepted,
         rejected,
     }
@@ -1719,7 +1732,9 @@ pub(crate) fn compose_incremental_partitions_with_cluster_domain(
 /// Not `Debug`: holds `IncrementalResult` (consumer credentials) and a
 /// `GatewayConfig`, neither of which may reach a log line.
 pub(crate) struct PartitionComposeOutcome {
-    pub config: GatewayConfig,
+    /// Shared with the `ArcSwap` once published, so publication does not copy
+    /// the configuration again.
+    pub config: Arc<GatewayConfig>,
     pub accepted: HashMap<String, IncrementalResult>,
     pub rejected: Vec<(String, Vec<String>)>,
 }
@@ -1782,10 +1797,10 @@ pub(crate) fn cas_publish_incremental_partitions_with_cluster_domain(
                     .saturating_add(delta.sequence_cursor);
             }
             revision.advance_change_log_sequence(mesh_sequence);
-            outcome.config.mesh_revision = Some(revision);
+            // Not shared yet, so this edits in place and copies nothing.
+            Arc::make_mut(&mut outcome.config).mesh_revision = Some(revision);
         }
-        let new_config = Arc::new(outcome.config.clone());
-        let previous = config_arc.compare_and_swap(&*old_config, new_config);
+        let previous = config_arc.compare_and_swap(&*old_config, Arc::clone(&outcome.config));
         if Arc::ptr_eq(&*old_config, &*previous) {
             return outcome;
         }
@@ -5410,7 +5425,8 @@ mod tests {
     /// Scripted incremental source for the escalation cases. Inline because
     /// `IncrementalFullReloadRequired`'s constructors are crate-private.
     /// `hard-*` fails with a connectivity error, `esc-*` yields once and then
-    /// escalates, and anything else yields a few times before succeeding.
+    /// escalates, `gap-*` has a cursor its change log cannot serve, and anything
+    /// else yields a few times before succeeding.
     #[derive(Default)]
     struct EscalatingIncrementalSource {
         events: std::sync::Mutex<Vec<String>>,
@@ -5436,6 +5452,14 @@ mod tests {
             self.record(format!("start:{namespace}"));
             if namespace.starts_with("hard-") {
                 return Err(anyhow::anyhow!("scripted connectivity failure"));
+            }
+            if namespace.starts_with("gap-") {
+                return Err(crate::config::db_backend::ChangeLogCursorUnusable::error(
+                    format!(
+                        "config change cursor {after_sequence} for namespace {namespace:?} is \
+                         behind retained sequence 9"
+                    ),
+                ));
             }
             if namespace.starts_with("esc-") {
                 tokio::task::yield_now().await;
@@ -5482,6 +5506,26 @@ mod tests {
             crate::config::db_backend::is_incremental_full_reload_required(&error),
             "the escalation must be the poll's error: {error}"
         );
+    }
+
+    /// The cursor stays where it is until a full reload, so namespaces that
+    /// still load must not hide it: this one would keep its old configuration.
+    #[tokio::test]
+    async fn an_unusable_change_log_cursor_fails_the_whole_multi_ns_poll() {
+        let namespaces = namespace_list(&["ok-a", "gap-b", "ok-c"]);
+        for concurrency in [1, CP_NAMESPACE_LOAD_CONCURRENCY_MAX] {
+            let source = EscalatingIncrementalSource::default();
+            let result =
+                load_incremental_config_multi(&source, &namespaces, &HashMap::new(), concurrency)
+                    .await;
+            let Err(error) = result else {
+                panic!("the poll must fall back to a full reload");
+            };
+            assert_eq!(
+                crate::config::db_backend::incremental_fallback_reason(&error),
+                "cursor behind the retained change log"
+            );
+        }
     }
 
     #[tokio::test]
@@ -6268,6 +6312,69 @@ mod tests {
                     .all(|upstream| upstream.targets[0].port == 81)
             );
         }
+    }
+
+    /// The published snapshot is the composed candidate itself, stamped with the
+    /// new mesh revision, and not a second copy of the configuration.
+    #[test]
+    fn incremental_publication_shares_the_composed_config() {
+        let config_arc = ArcSwap::from_pointee(GatewayConfig {
+            upstreams: vec![upstream_in("a", "up", 80)],
+            mesh_revision: Some(MeshConfigRevision::new("authority", 5)),
+            ..Default::default()
+        });
+        let mut delta = empty_incremental();
+        delta.added_or_modified_upstreams = vec![upstream_in("a", "up", 81)];
+        delta.sequence_cursor = 7;
+
+        let outcome = cas_publish_incremental_partitions(
+            &config_arc,
+            &HashMap::from([("a".to_string(), delta)]),
+            &HashMap::from([("a".to_string(), 5)]),
+        );
+
+        assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
+        let published = config_arc.load_full();
+        assert!(Arc::ptr_eq(&published, &outcome.config));
+        assert_eq!(published.upstreams[0].targets[0].port, 81);
+        assert_eq!(published.mesh_revision.as_ref().unwrap().sequence, 7);
+    }
+
+    /// The published snapshot is the edited candidate, so it must not keep the
+    /// room of removed rows or the doubled room of one added row.
+    #[test]
+    fn incremental_publication_keeps_no_spare_capacity() {
+        const COUNT: usize = 200;
+        let stored = || GatewayConfig {
+            upstreams: (0..COUNT)
+                .map(|index| upstream_in("a", &format!("up-{index}"), 80))
+                .collect(),
+            ..Default::default()
+        };
+        let publish = |delta: IncrementalResult| {
+            let config_arc = ArcSwap::from_pointee(stored());
+            let outcome = cas_publish_incremental_partitions(
+                &config_arc,
+                &HashMap::from([("a".to_string(), delta)]),
+                &HashMap::new(),
+            );
+            assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
+            config_arc.load_full()
+        };
+
+        let mut removal = empty_incremental();
+        removal.removed_upstream_ids = (1..COUNT)
+            .map(|index| NamespacedResourceId::new("a", format!("up-{index}")))
+            .collect();
+        let published = publish(removal);
+        assert_eq!(published.upstreams.len(), 1);
+        assert!(published.upstreams.capacity() < COUNT / 2);
+
+        let mut addition = empty_incremental();
+        addition.added_or_modified_upstreams = vec![upstream_in("a", "new", 80)];
+        let published = publish(addition);
+        assert_eq!(published.upstreams.len(), COUNT + 1);
+        assert!(published.upstreams.capacity() < COUNT + COUNT / 2);
     }
 
     /// Issue #8260: applying every partition in one pass gives exactly what one

@@ -1233,3 +1233,117 @@ async fn multi_row_consumer_batch_keeps_collisions_and_namespaces_apart() {
         assert_eq!(stored.acl_groups, consumer.acl_groups);
     }
 }
+
+async fn change_ids(
+    store: &DatabaseStore,
+    namespace: &str,
+    resource_type: &str,
+    operation: &str,
+) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT resource_id FROM config_changes \
+         WHERE namespace = ? AND resource_type = ? AND operation = ? ORDER BY sequence",
+    )
+    .bind(namespace)
+    .bind(resource_type)
+    .bind(operation)
+    .fetch_all(&store.pool())
+    .await
+    .expect("change rows")
+}
+
+/// A batch, a namespace rename and a namespace clear each log one change per
+/// resource and kind, but write them in one group per kind instead of one
+/// statement pair per resource.
+#[tokio::test]
+async fn bulk_writes_group_their_change_log_rows() {
+    // More than the 180 rows one change-log statement holds.
+    const COUNT: usize = 200;
+    const KINDS: [&str; 4] = ["proxy", "plugin_config", "consumer", "upstream"];
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp).await;
+    record_change_counter_updates(&store).await;
+    let (base, _shutdown) = start_admin(admin_state(store.clone())).await;
+
+    let mut graph = graph_payload(COUNT, "log");
+    // Proxy 0 gains two plugins and proxy 1 none: one change for proxy 0.
+    graph["plugin_configs"][1]["proxy_id"] = json!("log-proxy-0");
+    graph["plugin_configs"][1]["enabled"] = json!(false);
+    graph["proxies"][0]["plugins"] = json!([
+        {"plugin_config_id": "log-plugin-0"},
+        {"plugin_config_id": "log-plugin-1"},
+    ]);
+    graph["proxies"][1]["plugins"] = json!([]);
+    let (status, body) = post_ns(&base, "/batch", "log-old", &graph).await;
+    assert_eq!(status, 201, "{body:?}");
+
+    let ids = |kind: &str| -> Vec<String> {
+        (0..COUNT)
+            .map(|index| format!("log-{kind}-{index}"))
+            .collect()
+    };
+    for (resource_type, kind) in [
+        ("upstream", "upstream"),
+        ("plugin_config", "plugin"),
+        ("consumer", "consumer"),
+    ] {
+        assert_eq!(
+            change_ids(&store, "log-old", resource_type, "upsert").await,
+            ids(kind),
+            "{resource_type}"
+        );
+    }
+    let mut proxies = ids("proxy");
+    proxies.extend(ids("proxy").into_iter().filter(|id| id != "log-proxy-1"));
+    assert_eq!(
+        change_ids(&store, "log-old", "proxy", "upsert").await,
+        proxies,
+        "one change when created, one when plugins are attached"
+    );
+    assert_eq!(
+        count_rows(&store, "SELECT SUM(added) FROM counter_updates").await,
+        (5 * COUNT - 1) as i64
+    );
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM counter_updates").await,
+        6,
+        "two groups of consumers, then one group per kind and one for attached proxies"
+    );
+
+    let renamed = reqwest::Client::new()
+        .put(format!("{base}/namespaces/log-old"))
+        .bearer_auth(admin_token())
+        .json(&json!({"name": "log-new"}))
+        .send()
+        .await
+        .expect("rename request");
+    assert_eq!(renamed.status().as_u16(), 200);
+    store
+        .delete_all_resources("log-new", &BatchConfigWriteMode::Admission)
+        .await
+        .expect("clear namespace");
+
+    for resource_type in KINDS {
+        let kind = resource_type.trim_end_matches("_config");
+        let mut expected = ids(kind);
+        expected.sort();
+        for (namespace, operation) in [
+            ("log-old", "delete"),
+            ("log-new", "upsert"),
+            ("log-new", "delete"),
+        ] {
+            let mut logged = change_ids(&store, namespace, resource_type, operation).await;
+            logged.sort();
+            assert_eq!(logged, expected, "{namespace} {resource_type} {operation}");
+        }
+    }
+    assert_eq!(
+        count_rows(&store, "SELECT SUM(added) FROM counter_updates").await,
+        (5 * COUNT - 1 + 12 * COUNT) as i64
+    );
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM counter_updates").await,
+        6 + 12,
+        "one group per kind for the tombstones, the moved rows and the clear"
+    );
+}
