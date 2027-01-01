@@ -5750,6 +5750,11 @@ paths:
         metadata and the durable namespace change watermark. Send it as
         `If-Match` to `POST /restore?confirm=true` on this same namespace. A
         namespace whose canonical representation exceeds 64 MiB returns `507`.
+        A stored resource that cannot be decoded returns `500` with
+        `failure_class: data_integrity` and is named in `backup_error_details`;
+        an unavailable database returns `503`. So does namespace metadata that
+        the store rejects, such as a corrupt registry record: it is not named,
+        and a retry does not help.
         Consumer credentials on this path are copied exactly, including older
         stored fields, rather than canonicalized for archival restoration.
 
@@ -5894,7 +5899,34 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "500":
-          $ref: "#/components/responses/InternalServerError"
+          description: >-
+            The export could not be built. With `conditional=true`, a stored
+            resource that cannot be decoded returns this with
+            `failure_class: data_integrity` and `backup_error_details`. No
+            namespace ETag is issued then, and a retry does not help until the
+            named resource is repaired.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error:
+                    type: string
+                  backup_error_details:
+                    type: array
+                    minItems: 1
+                    maxItems: 1
+                    items:
+                      $ref: "#/components/schemas/UndecodableResource"
+                    description: >-
+                      The stored resource that could not be decoded. Present
+                      only together with `failure_class: data_integrity`.
+                  failure_class:
+                    type: string
+                    enum: [data_integrity]
+                    description: >-
+                      Present when a stored resource could not be decoded.
         "501":
           description: Conditional snapshots require a transaction-capable MongoDB deployment.
           content:
@@ -5948,13 +5980,16 @@ paths:
         clear/replay is used — the store aborts and rolls back the single
         transaction on any pre-commit error (while an ambiguous commit or
         acknowledgement loss, or a post-commit guard-release failure, returns
-        `503` and requires verifying authoritative state before retrying), and
-        snapshot read failures (including corrupt or undecodable stored
-        resources) return `503`. API specs are included in the
-        versioned backup section and are restored (and rolled back) with config
-        resources. Legacy backups that omit `api_specs` while the target
-        namespace holds specs require `?confirm_api_spec_deletion=true` in
-        addition to `?confirm=true`.
+        `503` and requires verifying authoritative state before retrying).
+        Nothing is deleted when the snapshot cannot be read: connectivity
+        failures return `503`, and corrupt/undecodable stored resources return
+        the same `500` as on unconditional restores. That `500` precedes the
+        `412` comparison, because the state cannot be compared.
+
+        API specs are included in the versioned backup section and are restored
+        (and rolled back) with config resources. Legacy backups that omit
+        `api_specs` while the target namespace holds specs require
+        `?confirm_api_spec_deletion=true` in addition to `?confirm=true`.
 
         An unconditional restore (no `If-Match`) on a store that cannot commit
         it atomically (standalone MongoDB: neither `FERRUM_MONGO_REPLICA_SET`
@@ -6158,10 +6193,10 @@ paths:
             intervening post-expiry write, or the response warns that the
             best-effort rollback was incomplete. Additive reconciliation rejects
             an invalid combined transaction-log schema graph before replaying any
-            snapshot resources. Also returned when a stored row/document cannot
-            be decoded for the pre-delete rollback snapshot; that fail-safe
-            response has `failure_class: data_integrity` and no delete is
-            attempted.
+            snapshot resources. Also returned, with or without `If-Match`, when
+            a stored row/document cannot be decoded for the snapshot that
+            precedes every delete; that fail-safe response has
+            `failure_class: data_integrity` and nothing was deleted.
           content:
             application/json:
               schema:
@@ -6180,32 +6215,11 @@ paths:
                     minItems: 1
                     maxItems: 1
                     items:
-                      type: object
-                      required: [resource_type]
-                      additionalProperties: false
-                      properties:
-                        resource_type:
-                          type: string
-                          description: >-
-                            Type of the stored resource, as `restore_errors`
-                            prints it, for example `proxy`, `consumer`,
-                            `plugin_config`, `upstream`, `api_spec`,
-                            `gateway_trust_bundle` or `proxy_plugin` (the
-                            association of a proxy with a plugin config).
-                        resource_id:
-                          type: string
-                          description: >-
-                            Id of the stored resource, as `restore_errors`
-                            quotes it, without the namespace. Absent when it is
-                            unknown. The MongoDB document `_id` is
-                            `<namespace>:<id>`, and for a gateway trust bundle
-                            the namespace. A proxy, consumer, plugin config or
-                            upstream document whose `_id` is not
-                            `<namespace>:<id>` is reported with its whole `_id`.
+                      $ref: "#/components/schemas/UndecodableResource"
                     description: >-
-                      The stored resource that could not be decoded, as fields.
-                      Present only together with `failure_class: data_integrity`.
-                      It carries no decode error and no stored value.
+                      The stored resource that `restore_errors` names, as
+                      fields. Present only together with
+                      `failure_class: data_integrity`.
                   rollback:
                     type: string
                     enum: [completed, incomplete, not_needed, unknown_outcome]
@@ -22395,6 +22409,28 @@ components:
       additionalProperties:
         type: string
 
+    UndecodableResource:
+      type: object
+      description: >-
+        A stored resource that could not be decoded. It carries no decode error
+        and no stored value.
+      required: [resource_type]
+      additionalProperties: false
+      properties:
+        resource_type:
+          type: string
+          description: >-
+            Type of the stored resource, for example `proxy`, `consumer`,
+            `plugin_config`, `upstream`, `api_spec`, `gateway_trust_bundle` or
+            `proxy_plugin` (the association of a proxy with a plugin config).
+        resource_id:
+          type: string
+          description: >-
+            Id of the stored resource, without the namespace. Absent when it is
+            unknown. The MongoDB document `_id` is `<namespace>:<id>`, and for a
+            gateway trust bundle the namespace. A proxy, consumer, plugin config
+            or upstream document whose `_id` is not `<namespace>:<id>` is
+            reported with its whole `_id`.
     BackupResponse:
       type: object
       required: [version, ferrum_version, exported_at, source, counts, proxies, consumers, plugin_configs, upstreams]

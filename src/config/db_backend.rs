@@ -2783,6 +2783,9 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
 
     /// Read all namespace resources and their revision in ONE primary snapshot.
     /// A deployment without snapshot transactions must refuse this safe path.
+    ///
+    /// A stored resource that cannot be decoded is a
+    /// [`SnapshotDataIntegrityError`]; a failed read is not.
     async fn load_conditional_namespace_snapshot(
         &self,
         _namespace: &str,
@@ -2804,6 +2807,9 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
 
     /// Compare and replace the complete namespace in ONE transaction. Empty
     /// graphs still check the precondition and can delete existing resources.
+    ///
+    /// A stored resource that cannot be decoded for the comparison is a
+    /// [`SnapshotDataIntegrityError`], and nothing was deleted.
     async fn restore_namespace_conditionally(
         &self,
         _restore: &ConditionalNamespaceRestore<'_>,

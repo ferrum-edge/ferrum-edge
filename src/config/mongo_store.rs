@@ -266,6 +266,22 @@ mod inner {
         mongodb::error::Error::custom(fallback)
     }
 
+    /// Carry a failed snapshot read out of the conditional restore transaction.
+    ///
+    /// A document that cannot be decoded keeps its identity, for
+    /// `MongoStore::atomic_batch_transaction_error` to unwrap. It is checked
+    /// first, because its cause can be a driver error too, and that one alone
+    /// would look like an outage. A snapshot read marks only decode failures,
+    /// so no error with a retry label is held back from `and_run`.
+    fn conditional_snapshot_to_mongo_error(error: anyhow::Error) -> mongodb::error::Error {
+        match error.downcast::<SnapshotDataIntegrityError>() {
+            Ok(integrity_error) => mongodb::error::Error::custom(integrity_error),
+            Err(error) => {
+                anyhow_to_mongo_error_with_fallback(error, "Conditional namespace snapshot failed")
+            }
+        }
+    }
+
     #[derive(Clone, Copy)]
     struct ConfigChangeWrite<'a> {
         namespace: &'a str,
@@ -7514,6 +7530,15 @@ mod inner {
             if error.get_custom::<NamespaceSnapshotTooLarge>().is_some() {
                 return anyhow::Error::new(NamespaceSnapshotTooLarge);
             }
+            if let Some(integrity_error) = error.get_custom::<SnapshotDataIntegrityError>() {
+                // The driver error only lends its content, so rebuild the
+                // identity. The decode error stays behind: no caller reads it.
+                return anyhow::Error::new(SnapshotDataIntegrityError::new(
+                    integrity_error.resource_type(),
+                    integrity_error.resource_id().map(str::to_string),
+                    anyhow::anyhow!("stored document is not decodable"),
+                ));
+            }
             match error.get_custom::<AtomicBatchAbort>().copied() {
                 Some(AtomicBatchAbort::AdmissionLeaseLost) => {
                     anyhow::Error::new(BatchAdmissionLeaseLost).context(
@@ -7602,12 +7627,17 @@ mod inner {
                 .await?;
             let mut api_specs = Vec::new();
             while cursor.advance(&mut *session).await? {
-                let raw = cursor.deserialize_current()?;
-                let spec = match codec_slots {
-                    Some(slots) => doc_to_api_spec_async(raw, slots).await?,
-                    None => doc_to_api_spec_inner(raw, true, false)?,
+                let raw = cursor
+                    .deserialize_current()
+                    .map_err(|error| map_snapshot_document_error(true, "api_spec", None, error))?;
+                let spec_id = api_spec_document_id(&raw);
+                let decoded = match codec_slots {
+                    Some(slots) => doc_to_api_spec_async(raw, slots).await,
+                    None => doc_to_api_spec_inner(raw, true, false),
                 };
-                api_specs.push(spec);
+                api_specs.push(decoded.map_err(|error| {
+                    map_snapshot_document_error(true, "api_spec", spec_id, error)
+                })?);
             }
             let namespace_record = self
                 .get_namespace_in_session(&mut *session, namespace)
@@ -8593,12 +8623,7 @@ mod inner {
                         Some(&crate::admin::api_specs::SPEC_WRITE_CODEC_SLOTS),
                     )
                     .await
-                    .map_err(|error| {
-                        anyhow_to_mongo_error_with_fallback(
-                            error,
-                            "Conditional namespace snapshot failed",
-                        )
-                    })?;
+                    .map_err(conditional_snapshot_to_mongo_error)?;
                 let digest = current.digest().map_err(|error| {
                     if is_namespace_snapshot_too_large(&error) {
                         mongodb::error::Error::custom(NamespaceSnapshotTooLarge)
@@ -10951,6 +10976,14 @@ mod inner {
             _ => document_id,
         };
         Some(id.to_string())
+    }
+
+    /// The id of a stored API spec that may not decode.
+    fn api_spec_document_id(doc: &Document) -> Option<String> {
+        doc.get_str("id")
+            .ok()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
     }
 
     fn decode_loaded_document<T>(
@@ -19290,13 +19323,9 @@ mod inner {
                 let doc = cursor
                     .deserialize_current()
                     .map_err(|error| map_snapshot_document_error(true, "api_spec", None, error))?;
-                let spec_id = doc
-                    .get_str("id")
-                    .ok()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string);
+                let spec_id = api_spec_document_id(&doc);
                 let spec = doc_to_api_spec_inner(doc, true, false).map_err(|error| {
-                    anyhow::Error::new(SnapshotDataIntegrityError::new("api_spec", spec_id, error))
+                    map_snapshot_document_error(true, "api_spec", spec_id, error)
                 })?;
                 specs.push(spec);
             }

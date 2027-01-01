@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   envelopes are handled as before.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
+- Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
+  same `500` as a restore without `If-Match`, with `failure_class: "data_integrity"` and `restore_error_details`, and
+  deletes nothing. `GET /backup?conditional=true`, which issues the tag for such a restore, also answers `500` then and
+  names the resource in the new field `backup_error_details`. Both answered `503` before, like an unavailable database. If
+  your client retries on `503`, note that a retry does not help here: repair the named resource. An unavailable database
+  still answers `503`. See
+  [Conditional snapshots and restore](docs/admin_backup_restore.md#conditional-snapshots-and-restore).
 
 ## [1.7.0] - 2026-12-31
 
