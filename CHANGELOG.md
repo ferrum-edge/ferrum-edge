@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The connection now does this check, and only after a client takes back
   flow-control window. `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` still resets a
   response that waits that long for window.
+- **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
+  connection that receives such bodies now reads several of them at a time,
+  into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
+  open. While a stream stays open, this buffer can take up to 24 KB more than
+  before. As before, a body that is read slowly keeps the buffers it was read
+  into, and these can now be 32 KB each.
 
 ### Fixed
 
