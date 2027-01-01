@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Small HTTP/2 and gRPC responses cost the gateway less.** Since 1.0.0, each
+  response tracked its own bytes inside the HTTP/2 library, and one that ended
+  before they were written kept its task, set a timer and was woken once more.
+  The connection now does this check, and only after a client takes back
+  flow-control window. `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` still resets a
+  response that waits that long for window.
+
 ### Fixed
 
 - Inbound PROXY protocol: headers that the specification forbids are now refused, and the connection is closed as for any

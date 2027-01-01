@@ -33,6 +33,11 @@ impl<T> Buffer<T> {
     pub fn is_empty(&self) -> bool {
         self.slab.is_empty()
     }
+
+    #[cfg(test)]
+    pub fn len_for_test(&self) -> usize {
+        self.slab.len()
+    }
 }
 
 impl Deque {

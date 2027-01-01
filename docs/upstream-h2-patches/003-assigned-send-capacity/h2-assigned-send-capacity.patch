@@ -1,8 +1,375 @@
+diff --git a/src/proto/connection.rs b/src/proto/connection.rs
+index f465c9a..e6626d0 100644
+--- a/src/proto/connection.rs
++++ b/src/proto/connection.rs
+@@ -11,7 +11,7 @@ use std::io;
+ use std::marker::PhantomData;
+ use std::pin::Pin;
+ use std::task::{Context, Poll};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ use tokio::io::AsyncRead;
+ 
+ /// An H2 connection
+@@ -200,6 +200,31 @@ where
+         self.inner.settings.send_settings(settings)
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn held_for_test(&self) -> (usize, usize) {
++        self.inner.streams.held_for_test()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
++        self.inner.streams.stream_counts_for_test()
++    }
++
++    /// FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
++    pub(crate) fn take_stalled_send_check(&mut self) -> bool {
++        self.inner.streams.take_stalled_send_check()
++    }
++
++    /// FERRUM PATCH 003: see `server::Connection::reset_stalled_sends`.
++    pub(crate) fn reset_stalled_sends(
++        &mut self,
++        now: Instant,
++        timeout: Duration,
++        reason: Reason,
++    ) -> Option<Instant> {
++        self.inner.streams.reset_stalled_sends(now, timeout, reason)
++    }
++
+     /// Returns the maximum number of concurrent streams that may be initiated
+     /// by this peer.
+     pub(crate) fn max_send_streams(&self) -> usize {
+diff --git a/src/proto/streams/buffer.rs b/src/proto/streams/buffer.rs
+index 02d2650..bb8cf02 100644
+--- a/src/proto/streams/buffer.rs
++++ b/src/proto/streams/buffer.rs
+@@ -33,6 +33,11 @@ impl<T> Buffer<T> {
+     pub fn is_empty(&self) -> bool {
+         self.slab.is_empty()
+     }
++
++    #[cfg(test)]
++    pub fn len_for_test(&self) -> usize {
++        self.slab.len()
++    }
+ }
+ 
+ impl Deque {
+diff --git a/src/proto/streams/counts.rs b/src/proto/streams/counts.rs
+index f74aa14..373bfa5 100644
+--- a/src/proto/streams/counts.rs
++++ b/src/proto/streams/counts.rs
+@@ -355,6 +355,12 @@ impl Counts {
+         }
+     }
+ 
++    /// The peer's active streams and the locally reset ones still remembered.
++    #[cfg(test)]
++    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
++        (self.num_recv_streams, self.num_local_reset_streams)
++    }
++
+     fn dec_num_reset_streams(&mut self) {
+         assert!(self.num_local_reset_streams > 0);
+         self.num_local_reset_streams -= 1;
+diff --git a/src/proto/streams/prioritize.rs b/src/proto/streams/prioritize.rs
+index 910b257..fb6d6d8 100644
+--- a/src/proto/streams/prioritize.rs
++++ b/src/proto/streams/prioritize.rs
+@@ -6,10 +6,15 @@ use crate::frame::Reason;
+ use crate::codec::UserError;
+ use crate::codec::UserError::*;
+ 
++use atomic_waker::AtomicWaker;
+ use bytes::buf::Take;
+ use std::{
+     cmp::{self, Ordering},
+     fmt, io, mem,
++    sync::{
++        atomic::{self, AtomicBool},
++        Arc,
++    },
+     task::Waker,
+ };
+ 
+@@ -54,10 +59,43 @@ pub(super) struct Prioritize {
+     /// What `DATA` frame is currently being sent in the codec.
+     in_flight_data_frame: InFlightData,
+ 
++    /// FERRUM PATCH 003: whether the connection must look for queued DATA
++    /// without window.
++    stall_check: Arc<StallCheck>,
++
++    /// FERRUM PATCH 003: whether that becomes due once the DATA frame in the
++    /// codec has been written.
++    stall_check_after_in_flight: bool,
++
+     /// The maximum amount of bytes a stream should buffer.
+     max_buffer_size: usize,
+ }
+ 
++/// FERRUM PATCH 003: tells the connection to look for queued DATA without
++/// window. It is shared with `Streams`, so that the connection can ask without a
++/// lock, and is told also while its codec is blocked.
++#[derive(Debug, Default)]
++pub(super) struct StallCheck {
++    due: AtomicBool,
++    /// The connection's task, registered when it waits for the codec.
++    /// `Actions::task` is registered only once everything is in the codec.
++    blocked: AtomicWaker,
++}
++
++impl StallCheck {
++    /// Whether a check became due since the last call.
++    pub fn take(&self) -> bool {
++        // Almost always false, and then this writes nothing.
++        self.due.load(atomic::Ordering::Acquire) && self.due.swap(false, atomic::Ordering::AcqRel)
++    }
++
++    /// Wake `waker` when a producer makes a check due. The connection asks
++    /// `take` after this, so a check that came first is not missed.
++    pub fn register_blocked(&self, waker: &Waker) {
++        self.blocked.register(waker);
++    }
++}
++
+ #[derive(Debug, Eq, PartialEq)]
+ enum InFlightData {
+     /// There is no `DATA` frame in flight.
+@@ -100,6 +138,8 @@ impl Prioritize {
+             flow,
+             last_opened_id: StreamId::ZERO,
+             in_flight_data_frame: InFlightData::Nothing,
++            stall_check: Arc::default(),
++            stall_check_after_in_flight: false,
+             max_buffer_size: config.local_max_buffer_size,
+         }
+     }
+@@ -218,6 +258,17 @@ impl Prioritize {
+             stream.pending_send.push_back(buffer, frame.into());
+         }
+ 
++        // FERRUM PATCH 003: the peer can take window back between the caller
++        // reading its capacity and this call. The SETTINGS then found nothing
++        // queued to report, so report it here.
++        if stream.is_send_uncovered() && counts.peer().is_server() {
++            self.request_stall_check();
++            if let Some(task) = task.take() {
++                task.wake();
++            }
++            self.stall_check.blocked.wake();
++        }
++
+         Ok(())
+     }
+ 
+@@ -384,7 +435,7 @@ impl Prioritize {
+ 
+         // Assign newly acquired capacity to streams pending capacity.
+         while self.flow.available() > 0 {
+-            let stream = match self.pending_capacity.pop(store) {
++            let mut stream = match self.pending_capacity.pop(store) {
+                 Some(stream) => stream,
+                 None => return,
+             };
+@@ -394,6 +445,12 @@ impl Prioritize {
+             // capacity, and so we shouldn't "transition" on it, but just evict
+             // it and continue the loop.
+             if !(stream.state.is_send_streaming() || stream.buffered_send_data > 0) {
++                // FERRUM PATCH 003: with no handle left, this queue was all that
++                // kept the stream. The caller may still be using it, so let
++                // `pop_frame` remove it, as it does other dangling streams.
++                if stream.is_released() {
++                    self.pending_send.push(&mut stream);
++                }
+                 continue;
+             }
+ 
+@@ -510,6 +567,7 @@ impl Prioritize {
+         buffer: &mut Buffer<Frame<B>>,
+         store: &mut Store,
+         counts: &mut Counts,
++        recv: &mut Recv,
+         dst: &mut Codec<T, Prioritized<B>>,
+     ) -> io::Result<BufferStatus>
+     where
+@@ -534,7 +592,7 @@ impl Prioritize {
+                 self.try_assign_capacity(&mut stream);
+             }
+ 
+-            match self.pop_frame(buffer, store, max_frame_len, counts) {
++            match self.pop_frame(buffer, store, max_frame_len, counts, recv) {
+                 Some(frame) => {
+                     tracing::trace!(?frame, "writing");
+ 
+@@ -557,6 +615,28 @@ impl Prioritize {
+         }
+     }
+ 
++    /// FERRUM PATCH 003: whether the codec is still writing a DATA frame of
++    /// the stream `key`.
++    pub fn is_in_flight(&self, key: store::Key) -> bool {
++        self.in_flight_data_frame == InFlightData::DataFrame(key)
++    }
++
++    /// FERRUM PATCH 003: ask for a stalled-send check now.
++    pub fn request_stall_check(&mut self) {
++        self.stall_check.due.store(true, atomic::Ordering::Release);
++    }
++
++    /// FERRUM PATCH 003: ask for one once the DATA frame in the codec has been
++    /// written.
++    pub fn request_stall_check_after_in_flight(&mut self) {
++        self.stall_check_after_in_flight = true;
++    }
++
++    /// FERRUM PATCH 003: what `request_stall_check` sets.
++    pub fn stall_check(&self) -> Arc<StallCheck> {
++        Arc::clone(&self.stall_check)
++    }
++
+     pub fn reclaim_written_frame<T, B>(
+         &mut self,
+         buffer: &mut Buffer<Frame<B>>,
+@@ -614,6 +694,11 @@ impl Prioritize {
+         let mut eos = false;
+         let key = frame.payload().stream;
+ 
++        // FERRUM PATCH 003: the frame a stalled-send check waited for is out.
++        if mem::take(&mut self.stall_check_after_in_flight) {
++            self.request_stall_check();
++        }
++
+         match mem::replace(&mut self.in_flight_data_frame, InFlightData::Nothing) {
+             InFlightData::Nothing => panic!("wasn't expecting a frame to reclaim"),
+             InFlightData::Drop => {
+@@ -706,6 +791,7 @@ impl Prioritize {
+         store: &mut Store,
+         max_len: usize,
+         counts: &mut Counts,
++        recv: &mut Recv,
+     ) -> Option<Frame<Prioritized<B>>>
+     where
+         B: Buf,
+@@ -864,6 +950,13 @@ impl Prioritize {
+ 
+                         let frame = frame::Reset::new(stream.id, reason);
+                         Frame::Reset(frame)
++                    } else if stream.owes_early_reset(counts.peer()) {
++                        // FERRUM PATCH 003: the whole response is sent and the
++                        // client is still uploading. The stream was open until
++                        // now, so it is remembered from here.
++                        stream.set_reset(Reason::NO_ERROR, Initiator::Library);
++                        recv.enqueue_reset_expiration(&mut stream, counts);
++                        Frame::Reset(frame::Reset::new(stream.id, Reason::NO_ERROR))
+                     } else {
+                         // If the stream receives a RESET from the peer, it may have
+                         // had data buffered to be sent, but all the frames are cleared
+@@ -886,7 +979,10 @@ impl Prioritize {
+                 self.last_opened_id = stream.id;
+             }
+ 
+-            if !stream.pending_send.is_empty() || stream.state.is_scheduled_reset() {
++            if !stream.pending_send.is_empty()
++                || stream.state.is_scheduled_reset()
++                || stream.owes_early_reset(counts.peer())
++            {
+                 // TODO: Only requeue the sender IF it is ready to send
+                 // the next frame. i.e. don't requeue it if the next
+                 // frame is a data frame and the stream does not have
+diff --git a/src/proto/streams/recv.rs b/src/proto/streams/recv.rs
+index bf4d53d..9d28c12 100644
+--- a/src/proto/streams/recv.rs
++++ b/src/proto/streams/recv.rs
+@@ -413,6 +413,11 @@ impl Recv {
+         }
+     }
+ 
++    #[cfg(test)]
++    pub fn buffered_for_test(&self) -> usize {
++        self.buffer.len_for_test()
++    }
++
+     /// Transition the stream based on receiving trailers
+     pub fn recv_trailers(
+         &mut self,
+@@ -427,6 +432,13 @@ impl Recv {
+             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+         }
+ 
++        // FERRUM PATCH 003: the body handle is gone, and an early response's
++        // stream can outlive its last handle, so nothing would take these
++        // trailers out of the connection's buffer again.
++        if !stream.is_recv {
++            return Ok(());
++        }
++
+         let trailers = frame.into_fields();
+ 
+         // Push the frame onto the stream's recv buffer
 diff --git a/src/proto/streams/send.rs b/src/proto/streams/send.rs
-index 4d94869..1cea686 100644
+index 4d94869..6790f23 100644
 --- a/src/proto/streams/send.rs
 +++ b/src/proto/streams/send.rs
-@@ -413,6 +413,27 @@ impl Send {
+@@ -1,6 +1,7 @@
++use super::prioritize::StallCheck;
+ use super::{
+-    store, Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Store,
+-    Stream, StreamId, StreamIdOverflow, WindowSize,
++    store, Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Recv,
++    Store, Stream, StreamId, StreamIdOverflow, WindowSize,
+ };
+ use crate::codec::UserError;
+ use crate::frame::{self, Reason};
+@@ -11,6 +12,7 @@ use tokio::io::AsyncWrite;
+ 
+ use std::cmp::Ordering;
+ use std::io;
++use std::sync::Arc;
+ use std::task::{Context, Poll, Waker};
+ 
+ /// Manages state transitions related to outbound frames.
+@@ -294,6 +296,18 @@ impl Send {
+         self.prioritize.schedule_send(stream, task);
+     }
+ 
++    /// FERRUM PATCH 003: gives a stream that owes an early reset its turn in
++    /// `Prioritize::pop_frame`, and leaves it open until then.
++    pub fn schedule_early_reset(
++        &mut self,
++        stream: &mut store::Ptr,
++        counts: &mut Counts,
++        task: &mut Option<Waker>,
++    ) {
++        self.prioritize.reclaim_reserved_capacity(stream, counts);
++        self.prioritize.schedule_send(stream, task);
++    }
++
+     pub fn send_data<B>(
+         &mut self,
+         frame: frame::Data<B>,
+@@ -349,13 +363,15 @@ impl Send {
+         buffer: &mut Buffer<Frame<B>>,
+         store: &mut Store,
+         counts: &mut Counts,
++        recv: &mut Recv,
+         dst: &mut Codec<T, Prioritized<B>>,
+     ) -> io::Result<BufferStatus>
+     where
+         T: AsyncWrite + Unpin,
+         B: Buf,
+     {
+-        self.prioritize.buffer_pending(buffer, store, counts, dst)
++        self.prioritize
++            .buffer_pending(buffer, store, counts, recv, dst)
+     }
+ 
+     pub fn reclaim_written_frame<T, B>(
+@@ -413,6 +429,39 @@ impl Send {
          stream.capacity(self.prioritize.max_buffer_size())
      }
  
@@ -16,25 +383,404 @@ index 4d94869..1cea686 100644
 +    }
 +
 +    // FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
-+    // under the streams lock. Once h2 moves DATA from `pending_send` into the codec
-+    // (debiting `send_flow`), `buffered_send_data` drops to 0 even if the codec
++    // under the streams lock, and whether one of the stream's DATA frames is
++    // still being written by the codec. Once h2 moves DATA from `pending_send`
++    // into the codec (debiting `send_flow`), `buffered_send_data` drops to 0 even if the codec
 +    // chains the last frame under transport backpressure. Queued DATA is blocked on
 +    // flow control only while `buffered_send_data > 0 && assigned_send_window == 0`.
-+    pub fn queued_send_state(&self, stream: &mut store::Ptr) -> (usize, WindowSize) {
++    pub fn queued_send_state(&self, stream: &mut store::Ptr) -> (usize, WindowSize, bool) {
 +        (
 +            stream.buffered_send_data,
 +            stream.send_flow.available().as_size(),
++            self.prioritize.is_in_flight(stream.key()),
 +        )
++    }
++
++    // FERRUM PATCH 003: see `Prioritize::request_stall_check_after_in_flight`.
++    pub fn request_stall_check_after_in_flight(&mut self) {
++        self.prioritize.request_stall_check_after_in_flight();
++    }
++
++    // FERRUM PATCH 003: see `Prioritize::stall_check`.
++    pub fn stall_check(&self) -> Arc<StallCheck> {
++        self.prioritize.stall_check()
 +    }
 +
      pub fn poll_reset(
          &self,
          cx: &Context,
+@@ -535,6 +584,9 @@ impl Send {
+                     tracing::trace!("decrementing all windows; dec={}", dec);
+ 
+                     let mut total_reclaimed = 0;
++                    // FERRUM PATCH 003: whether that leaves DATA already queued
++                    // without window to cover it.
++                    let mut uncovered = false;
+                     store.try_for_each(|mut stream| {
+                         let stream = &mut *stream;
+ 
+@@ -590,6 +642,8 @@ impl Send {
+                             stream.send_flow
+                         );
+ 
++                        uncovered |= stream.is_send_uncovered();
++
+                         // TODO: Should this notify the producer when the capacity
+                         // of a stream is reduced? Maybe it should if the capacity
+                         // is reduced to zero, allowing the producer to stop work.
+@@ -597,6 +651,12 @@ impl Send {
+                         Ok::<_, proto::Error>(())
+                     })?;
+ 
++                    // FERRUM PATCH 003: no producer is woken for this, so tell
++                    // the connection.
++                    if uncovered {
++                        self.prioritize.request_stall_check();
++                    }
++
+                     self.prioritize
+                         .assign_connection_capacity(total_reclaimed, store, counts);
+                 }
+diff --git a/src/proto/streams/state.rs b/src/proto/streams/state.rs
+index d0009a5..438cf14 100644
+--- a/src/proto/streams/state.rs
++++ b/src/proto/streams/state.rs
+@@ -389,6 +389,12 @@ impl State {
+         }
+     }
+ 
++    /// FERRUM PATCH 003: whether this endpoint has ended its half while the
++    /// peer still sends.
++    pub fn is_early_response(&self) -> bool {
++        self.is_send_closed() && self.is_recv_streaming()
++    }
++
+     pub fn is_send_streaming(&self) -> bool {
+         matches!(
+             self.inner,
+diff --git a/src/proto/streams/store.rs b/src/proto/streams/store.rs
+index 8d904ea..702f8a9 100644
+--- a/src/proto/streams/store.rs
++++ b/src/proto/streams/store.rs
+@@ -127,6 +127,11 @@ impl Store {
+     }
+ 
+     #[allow(clippy::blocks_in_conditions)]
++    #[cfg(test)]
++    pub fn len_for_test(&self) -> usize {
++        self.slab.len()
++    }
++
+     pub(crate) fn for_each<F>(&mut self, mut f: F)
+     where
+         F: FnMut(Ptr),
+@@ -401,7 +406,7 @@ impl<'a> Ptr<'a> {
+     /// Remove the stream from the store
+     pub fn remove(self) -> StreamId {
+         // The stream must have been unlinked before this point
+-        debug_assert!(!self.store.ids.contains_key(&self.key.stream_id));
++        debug_assert!(!self.is_linked());
+ 
+         // Remove the stream state
+         let stream = self.store.slab.remove(self.key.index.0 as usize);
+@@ -413,9 +418,19 @@ impl<'a> Ptr<'a> {
+     ///
+     /// This will effectively remove the stream as far as the H2 protocol is
+     /// concerned.
++    ///
++    /// FERRUM PATCH 003: a stream that is already unlinked can come here again,
++    /// and a late frame may have given its id a new entry by then. That one
++    /// stays.
+     pub fn unlink(&mut self) {
+-        let id = self.key.stream_id;
+-        self.store.ids.swap_remove(&id);
++        if self.is_linked() {
++            let id = self.key.stream_id;
++            self.store.ids.swap_remove(&id);
++        }
++    }
++
++    fn is_linked(&self) -> bool {
++        self.store.ids.get(&self.key.stream_id) == Some(&self.key.index)
+     }
+ }
+ 
+@@ -472,3 +487,32 @@ impl<'a> VacantEntry<'a> {
+         Key { index, stream_id }
+     }
+ }
++
++#[cfg(test)]
++mod ferrum_assigned_capacity_store_tests {
++    use super::*;
++
++    /// A late frame for a forgotten stream gives its id a new entry, while the
++    /// old one can still wait in a queue. Cleaning up the old one must leave the
++    /// new one known.
++    #[test]
++    fn a_stale_entry_does_not_unlink_the_new_one_with_its_id() {
++        let id = StreamId::from(1);
++        let mut store = Store::new();
++        let mut old = store.insert(id, Stream::new(id, 0, 0));
++        old.unlink();
++        let old = old.key();
++        let new = store.insert(id, Stream::new(id, 0, 0)).key();
++
++        let mut stale = store.resolve(old);
++        stale.unlink();
++        stale.remove();
++        assert_eq!(store.find_mut(&id).map(|stream| stream.key()), Some(new));
++        assert_eq!(store.len_for_test(), 1);
++
++        // With the `unstable` feature, a store must be empty when dropped.
++        let mut new = store.resolve(new);
++        new.unlink();
++        new.remove();
++    }
++}
+diff --git a/src/proto/streams/stream.rs b/src/proto/streams/stream.rs
+index ff18745..5540696 100644
+--- a/src/proto/streams/stream.rs
++++ b/src/proto/streams/stream.rs
+@@ -48,6 +48,14 @@ pub(super) struct Stream {
+     /// TODO: Technically this could be greater than the window size...
+     pub buffered_send_data: usize,
+ 
++    /// FERRUM PATCH 003: when `Send::reset_stalled_sends` first found this
++    /// stream's queued DATA with no assigned window. Cleared as soon as the
++    /// stream is assigned any.
++    pub send_stalled_since: Option<Instant>,
++
++    /// FERRUM PATCH 003: `Send::reset_stalled_sends` skips this stream.
++    pub send_stall_exempt: bool,
++
+     /// Task tracking additional send capacity (i.e. window updates).
+     send_task: Option<Waker>,
+ 
+@@ -170,6 +178,8 @@ impl Stream {
+             send_flow,
+             requested_send_capacity: 0,
+             buffered_send_data: 0,
++            send_stalled_since: None,
++            send_stall_exempt: false,
+             send_task: None,
+             pending_send: buffer::Deque::new(),
+             is_pending_send_capacity: false,
+@@ -250,6 +260,17 @@ impl Stream {
+             self.buffered_send_data == 0
+     }
+ 
++    /// FERRUM PATCH 003: whether only the `NO_ERROR` reset of an early response
++    /// is left to send. No handle is left, all frames of the response went to
++    /// the codec, and the client has not ended the request.
++    pub fn owes_early_reset(&self, peer: peer::Dyn) -> bool {
++        peer.is_server()
++            && self.is_canceled_interest()
++            && self.state.is_early_response()
++            && self.pending_send.is_empty()
++            && self.buffered_send_data == 0
++    }
++
+     /// Returns true if the stream is no longer in use
+     pub fn is_released(&self) -> bool {
+         // The stream is closed and fully flushed
+@@ -279,12 +300,20 @@ impl Stream {
+         available.min(max_buffer_size).saturating_sub(buffered) as WindowSize
+     }
+ 
++    /// FERRUM PATCH 003: whether DATA is queued that no assigned window covers.
++    pub fn is_send_uncovered(&self) -> bool {
++        !self.send_stall_exempt
++            && self.buffered_send_data > self.send_flow.available().as_size() as usize
++    }
++
+     pub fn assign_capacity(&mut self, capacity: WindowSize, max_buffer_size: usize) {
+         let prev_capacity = self.capacity(max_buffer_size);
+         debug_assert!(capacity > 0);
+         // TODO: proper error handling
+         let _res = self.send_flow.assign_capacity(capacity);
+         debug_assert!(_res.is_ok());
++        // FERRUM PATCH 003: any new window ends a stall.
++        self.send_stalled_since = None;
+ 
+         tracing::trace!(
+             "  assigned capacity to stream; available={}; buffered={}; id={:?}; max_buffer_size={} prev={}",
 diff --git a/src/proto/streams/streams.rs b/src/proto/streams/streams.rs
-index b10a610..44b73fe 100644
+index b10a610..6c13d55 100644
 --- a/src/proto/streams/streams.rs
 +++ b/src/proto/streams/streams.rs
-@@ -1422,6 +1422,100 @@ impl<B> StreamRef<B> {
+@@ -1,3 +1,4 @@
++use super::prioritize::StallCheck;
+ use super::recv::RecvHeaderBlockError;
+ use super::store::{self, Entry, Resolve, Store};
+ use super::{Buffer, BufferStatus, Config, Counts, Prioritized, Recv, Send, Stream, StreamId};
+@@ -13,6 +14,7 @@ use std::task::{Context, Poll, Waker};
+ use tokio::io::AsyncWrite;
+ 
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ use std::{fmt, io};
+ 
+ #[derive(Debug)]
+@@ -34,6 +36,9 @@ where
+     /// been shown to be necessary.
+     send_buffer: Arc<SendBuffer<B>>,
+ 
++    /// FERRUM PATCH 003: see `StallCheck`.
++    stall_check: Arc<StallCheck>,
++
+     _p: ::std::marker::PhantomData<P>,
+ }
+ 
+@@ -121,9 +126,13 @@ where
+     pub fn new(config: Config) -> Self {
+         let peer = P::r#dyn();
+ 
++        let inner = Inner::new(peer, config);
++        let stall_check = inner.lock().unwrap().actions.send.stall_check();
++
+         Streams {
+-            inner: Inner::new(peer, config),
++            inner,
+             send_buffer: Arc::new(SendBuffer::new()),
++            stall_check,
+             _p: ::std::marker::PhantomData,
+         }
+     }
+@@ -196,7 +205,14 @@ where
+     {
+         loop {
+             // Make any required socket progress before taking stream locks.
+-            ready!(dst.poll_ready(cx))?;
++            match dst.poll_ready(cx)? {
++                Poll::Ready(()) => {}
++                Poll::Pending => {
++                    // FERRUM PATCH 003: a producer can still report a stall.
++                    self.stall_check.register_blocked(cx.waker());
++                    return Poll::Pending;
++                }
++            }
+ 
+             let status = {
+                 let mut me = self.inner.lock().unwrap();
+@@ -259,6 +275,85 @@ where
+         )
+     }
+ 
++    // FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
++    pub fn take_stalled_send_check(&mut self) -> bool {
++        self.stall_check.take()
++    }
++
++    /// The streams, and the received events, that the connection still holds.
++    #[cfg(test)]
++    pub(crate) fn held_for_test(&self) -> (usize, usize) {
++        let me = self.inner.lock().unwrap();
++        (me.store.len_for_test(), me.actions.recv.buffered_for_test())
++    }
++
++    #[cfg(test)]
++    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
++        self.inner.lock().unwrap().counts.stream_counts_for_test()
++    }
++
++    // FERRUM PATCH 003: see `server::Connection::reset_stalled_sends`.
++    pub fn reset_stalled_sends(
++        &mut self,
++        now: Instant,
++        timeout: Duration,
++        reason: Reason,
++    ) -> Option<Instant> {
++        // Never ask for a check in the past or right now: a zero bound still
++        // looks again a moment later.
++        let later = now.checked_add(timeout.max(Duration::from_millis(1)));
++        let mut next: Option<Instant> = None;
++        let mut look_at = |at: Option<Instant>| {
++            if let Some(at) = at {
++                next = Some(next.map_or(at, |next| next.min(at)));
++            }
++        };
++
++        let mut me = self.inner.lock().unwrap();
++        let me = &mut *me;
++        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
++        let send_buffer = &mut *send_buffer;
++        let actions = &mut me.actions;
++        let counts = &mut me.counts;
++
++        me.store.for_each(|mut stream| {
++            let (_, assigned, in_flight) = actions.send.queued_send_state(&mut stream);
++            if !stream.is_send_uncovered() || stream.state.is_reset() {
++                stream.send_stalled_since = None;
++                return;
++            }
++            if assigned > 0 {
++                // Part of the queue can still go out, so this is no stall yet.
++                // h2 tells nobody when that window is used up: look again.
++                stream.send_stalled_since = None;
++                look_at(later);
++                return;
++            }
++            if in_flight {
++                // Bytes of this stream are still on their way to the
++                // transport, so the peer has had no chance to answer them.
++                // Time the stall from when they are out.
++                stream.send_stalled_since = None;
++                actions.send.request_stall_check_after_in_flight();
++                look_at(later);
++                return;
++            }
++            let since = *stream.send_stalled_since.get_or_insert(now);
++            if now.saturating_duration_since(since) < timeout {
++                look_at(since.checked_add(timeout));
++                return;
++            }
++            match actions.send_reset(stream, reason, Initiator::User, counts, send_buffer) {
++                Ok(()) => {}
++                Err(crate::proto::error::GoAway { .. }) => {
++                    unreachable!("Initiator::User should not error sending reset");
++                }
++            }
++        });
++
++        next
++    }
++
+     pub fn apply_local_settings(&mut self, frame: &frame::Settings) -> Result<(), Error> {
+         let mut me = self.inner.lock().unwrap();
+         let me = &mut *me;
+@@ -1003,7 +1098,13 @@ impl Inner {
+         if self
+             .actions
+             .send
+-            .buffer_pending(send_buffer, &mut self.store, &mut self.counts, dst)?
++            .buffer_pending(
++                send_buffer,
++                &mut self.store,
++                &mut self.counts,
++                &mut self.actions.recv,
++                dst,
++            )?
+             == BufferStatus::CodecFull
+         {
+             return Ok(BufferStatus::CodecFull);
+@@ -1113,6 +1214,7 @@ where
+         let Self {
+             inner,
+             send_buffer,
++            stall_check: _,
+             _p,
+         } = self;
+         DynStreams {
+@@ -1170,6 +1272,7 @@ where
+         Streams {
+             inner: self.inner.clone(),
+             send_buffer: self.send_buffer.clone(),
++            stall_check: self.stall_check.clone(),
+             _p: ::std::marker::PhantomData,
+         }
+     }
+@@ -1422,6 +1525,79 @@ impl<B> StreamRef<B> {
          me.actions.send.capacity(&mut stream)
      }
  
@@ -49,7 +795,7 @@ index b10a610..44b73fe 100644
 +    }
 +
 +    // FERRUM PATCH 003: see `SendStream::queued_send_state`.
-+    pub fn queued_send_state(&self) -> (usize, WindowSize) {
++    pub fn queued_send_state(&self) -> (usize, WindowSize, bool) {
 +        let mut me = self.opaque.inner.lock().unwrap();
 +        let me = &mut *me;
 +
@@ -61,8 +807,8 @@ index b10a610..44b73fe 100644
 +    // FERRUM PATCH 003: atomically check under the streams lock whether the
 +    // stream still has zero send capacity — and, when `require_zero_assigned`
 +    // is true, zero assigned flow-control window (both unclaimed and total
-+    // covering queued DATA) plus no reduction in `buffered_send_data` below
-+    // `expected_buffered` — then invoke `before_reset` (so timeout signals are
++    // covering queued DATA) and no DATA frame of it still in the codec, plus no
++    // reduction in `buffered_send_data` below `expected_buffered` — then invoke `before_reset` (so timeout signals are
 +    // published before waking the peer/response task) and issue `RST_STREAM`.
 +    pub fn reset_if_no_capacity(
 +        &mut self,
@@ -79,9 +825,10 @@ index b10a610..44b73fe 100644
 +            return false;
 +        }
 +        let (capacity, unclaimed_assigned) = me.actions.send.capacity_and_assigned(&mut stream);
-+        let (buffered, total_assigned) = me.actions.send.queued_send_state(&mut stream);
++        let (buffered, total_assigned, in_flight) = me.actions.send.queued_send_state(&mut stream);
 +        if capacity > 0
-+            || (require_zero_assigned && (unclaimed_assigned > 0 || total_assigned > 0))
++            || (require_zero_assigned
++                && (unclaimed_assigned > 0 || total_assigned > 0 || in_flight))
 +            || expected_buffered.is_some_and(|exp| buffered < exp)
 +        {
 +            return false;
@@ -101,42 +848,121 @@ index b10a610..44b73fe 100644
 +        }
 +    }
 +
-+    // FERRUM PATCH 003: atomically check under the streams lock whether
-+    // flow-controlled queued DATA is still present without having drained below
-+    // `expected_buffered` and with zero assigned window
-+    // (`buffered_send_data >= expected_buffered && buffered_send_data > 0 && send_flow.available() == 0`)
-+    // before issuing `RST_STREAM`.
-+    pub fn reset_if_queued_stalled(&mut self, reason: Reason, expected_buffered: usize) -> bool {
++    // FERRUM PATCH 003: see `SendStream::exempt_from_stall_resets`.
++    pub fn exempt_from_stall_resets(&mut self) {
 +        let mut me = self.opaque.inner.lock().unwrap();
 +        let me = &mut *me;
 +
 +        let mut stream = me.store.resolve(self.opaque.key);
-+        if stream.state.is_reset() || stream.is_closed() {
-+            return false;
-+        }
-+        let (buffered, assigned) = me.actions.send.queued_send_state(&mut stream);
-+        if buffered == 0 || assigned > 0 || buffered < expected_buffered {
-+            return false;
-+        }
-+        let mut send_buffer = self.send_buffer.inner.lock().unwrap();
-+        let send_buffer = &mut *send_buffer;
-+
-+        match me
-+            .actions
-+            .send_reset(stream, reason, Initiator::User, &mut me.counts, send_buffer)
-+        {
-+            Ok(()) => true,
-+            Err(crate::proto::error::GoAway { .. }) => {
-+                unreachable!();
-+            }
-+        }
++        stream.send_stall_exempt = true;
 +    }
 +
      /// Request to be notified when the stream's capacity increases
      pub fn poll_capacity(&mut self, cx: &Context) -> Poll<Option<Result<WindowSize, UserError>>> {
          let mut me = self.opaque.inner.lock().unwrap();
+@@ -1706,18 +1882,23 @@ fn maybe_cancel(stream: &mut store::Ptr, actions: &mut Actions, counts: &mut Cou
+         // Server is allowed to early respond without fully consuming the client input stream
+         // But per the RFC, must send a RST_STREAM(NO_ERROR) in such cases. https://www.rfc-editor.org/rfc/rfc7540#section-8.1
+         // Some other http2 implementation may interpret other error code as fatal if not respected (i.e: nginx https://trac.nginx.org/nginx/ticket/2376)
+-        let reason = if counts.peer().is_server()
+-            && stream.state.is_send_closed()
+-            && stream.state.is_recv_streaming()
+-        {
+-            Reason::NO_ERROR
+-        } else {
+-            Reason::CANCEL
+-        };
++        //
++        // FERRUM PATCH 003: that reset must follow the whole response, so
++        // `Prioritize::pop_frame` decides on it once it has sent everything else.
++        // Until then this is an ordinary stream that the client may still finish
++        // or reset, and whose DATA may still stall.
++        if counts.peer().is_server() && stream.state.is_early_response() {
++            if stream.owes_early_reset(counts.peer()) {
++                actions
++                    .send
++                    .schedule_early_reset(stream, counts, &mut actions.task);
++            }
++            return;
++        }
+ 
+         actions
+             .send
+-            .schedule_implicit_reset(stream, reason, counts, &mut actions.task);
++            .schedule_implicit_reset(stream, Reason::CANCEL, counts, &mut actions.task);
+         actions.recv.enqueue_reset_expiration(stream, counts);
+     }
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 931661a..5d18425 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -125,7 +125,7 @@ use http::{HeaderMap, Method, Request, Response};
+ use std::future::Future;
+ use std::pin::Pin;
+ use std::task::{Context, Poll};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ use std::{fmt, io};
+ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ use tracing::instrument::{Instrument, Instrumented};
+@@ -520,6 +520,54 @@ where
+         self.connection.poll(cx).map_err(Into::into)
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn held_for_test(&self) -> (usize, usize) {
++        self.connection.held_for_test()
++    }
++
++    #[cfg(test)]
++    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
++        self.connection.stream_counts_for_test()
++    }
++
++    /// FERRUM PATCH 003: whether, since the last call, some stream was left
++    /// with queued DATA that no assigned window covers, or a DATA frame that
++    /// [`reset_stalled_sends`](Self::reset_stalled_sends) was waiting for has
++    /// been written. The owner of the connection then runs that check.
++    ///
++    /// The peer uncovers queued DATA by lowering
++    /// `SETTINGS_INITIAL_WINDOW_SIZE`. h2 wakes no stream task for that, and a
++    /// response whose `SendStream` is gone has none. This reads one flag and
++    /// takes no lock, so it is cheap to call after every poll, and it does not
++    /// wait for a blocked transport.
++    pub fn take_stalled_send_check(&mut self) -> bool {
++        self.connection.take_stalled_send_check()
++    }
++
++    /// FERRUM PATCH 003: reset with `reason` every stream whose queued DATA
++    /// has had no assigned send window for `timeout`, and return when to call
++    /// again, or `None` once window covers all queued DATA.
++    ///
++    /// A stall counts from the first call that finds it, or from the end of
++    /// the stream's DATA frame the codec was still writing then. A call that
++    /// finds some window left asks to look again after `timeout`, so a reset
++    /// can come up to two timeouts after that window is used up. Any window
++    /// assigned to the stream ends the stall. The check and the reset share
++    /// one acquisition of the streams lock, so a `WINDOW_UPDATE` never loses
++    /// to the timeout.
++    ///
++    /// The codec copies small and medium DATA frames into its write buffer
++    /// (about 64 KiB) and is then done with them. Such bytes count as sent here,
++    /// though the transport may still have to take them.
++    pub fn reset_stalled_sends(
++        &mut self,
++        now: Instant,
++        timeout: Duration,
++        reason: Reason,
++    ) -> Option<Instant> {
++        self.connection.reset_stalled_sends(now, timeout, reason)
++    }
++
+     /// Sets the connection to a GOAWAY state.
+     ///
+     /// Does not terminate the connection. Must continue being polled to close
 diff --git a/src/share.rs b/src/share.rs
-index 1019873..fcfa8f6 100644
+index 1019873..8d6f2e7 100644
 --- a/src/share.rs
 +++ b/src/share.rs
 @@ -295,6 +295,61 @@ impl<B: Buf> SendStream<B> {
@@ -155,20 +981,24 @@ index 1019873..fcfa8f6 100644
 +        (capacity as usize, assigned as usize)
 +    }
 +
-+    /// FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
-+    /// under one acquisition of the streams lock. `buffered_send_data` counts bytes
-+    /// still waiting in this stream's flow-controlled `pending_send` queue (excluding
-+    /// bytes already moved into the codec after flow-control debit). Queued DATA is
-+    /// blocked on flow control only when `buffered_send_data > 0 && assigned_send_window == 0`.
-+    pub fn queued_send_state(&self) -> (usize, usize) {
-+        let (buffered, assigned) = self.inner.queued_send_state();
-+        (buffered, assigned as usize)
++    /// FERRUM PATCH 003: atomic snapshot of
++    /// `(buffered_send_data, assigned_send_window, in_flight)` under one
++    /// acquisition of the streams lock. `buffered_send_data` counts bytes still
++    /// waiting in this stream's flow-controlled `pending_send` queue (excluding
++    /// bytes already moved into the codec after flow-control debit), and
++    /// `in_flight` says whether the codec is still writing such bytes. Queued
++    /// DATA is blocked on flow control only when
++    /// `buffered_send_data > 0 && assigned_send_window == 0`.
++    pub fn queued_send_state(&self) -> (usize, usize, bool) {
++        let (buffered, assigned, in_flight) = self.inner.queued_send_state();
++        (buffered, assigned as usize, in_flight)
 +    }
 +
 +    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
 +    /// only if it still has zero send capacity — and, when
 +    /// `require_zero_assigned` is true, zero assigned flow-control window (both
-+    /// unclaimed and total covering queued DATA) plus `buffered_send_data` not
++    /// unclaimed and total covering queued DATA), no DATA frame of it still in
++    /// the codec, plus `buffered_send_data` not
 +    /// reduced below `expected_buffered`. Invokes `before_reset` under the lock
 +    /// right before sending `RST_STREAM` so timeout signals are visible before
 +    /// the reset wakes any response task.
@@ -187,21 +1017,17 @@ index 1019873..fcfa8f6 100644
 +        )
 +    }
 +
-+    /// FERRUM PATCH 003: atomically reset this stream under the streams lock
-+    /// only if flow-controlled queued DATA is still present without having
-+    /// drained below `expected_buffered` and with zero assigned window
-+    /// (`buffered_send_data >= expected_buffered && buffered_send_data > 0 && assigned_send_window == 0`).
-+    /// Returns `true` if the reset was issued and `false` if queued bytes
-+    /// drained or window opened before locking.
-+    pub fn reset_if_queued_stalled(&mut self, reason: Reason, expected_buffered: usize) -> bool {
-+        self.inner
-+            .reset_if_queued_stalled(reason, expected_buffered)
++    /// FERRUM PATCH 003: leave this stream out of
++    /// [`Connection::reset_stalled_sends`](crate::server::Connection::reset_stalled_sends).
++    /// For a stream that carries a tunnel rather than a response body.
++    pub fn exempt_from_stall_resets(&mut self) {
++        self.inner.exempt_from_stall_resets()
 +    }
 +
      /// Requests to be notified when the stream's capacity increases.
      ///
      /// Before calling this, capacity should be requested with
-@@ -604,3 +659,339 @@ impl fmt::Debug for Pong {
+@@ -604,3 +659,888 @@ impl fmt::Debug for Pong {
          fmt.debug_struct("Pong").finish()
      }
  }
@@ -213,7 +1039,7 @@ index 1019873..fcfa8f6 100644
 +    use std::future::{poll_fn, Future};
 +    use std::pin::Pin;
 +    use std::sync::Arc;
-+    use std::time::Duration;
++    use std::time::{Duration, Instant};
 +
 +    /// Polls the client connection until `done` holds, letting other tasks
 +    /// run in between. Bounded by time, never by a fixed poll count.
@@ -300,15 +1126,16 @@ index 1019873..fcfa8f6 100644
 +            .send_data(Bytes::from(vec![b'x'; BUFFERED]), false)
 +            .unwrap();
 +        assert_eq!(stream.capacity_and_assigned(), (0, RESERVED - BUFFERED));
-+        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED));
++        assert_eq!(stream.queued_send_state(), (BUFFERED, RESERVED, false));
 +
 +        // While queued DATA is covered by assigned window (total_assigned > 0),
-+        // neither `reset_if_queued_stalled` nor `reset_if_no_capacity` resets.
-+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, BUFFERED));
++        // `reset_if_no_capacity` does not reset.
 +        let mut hook_ran = false;
-+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, true, Some(BUFFERED), || {
-+            hook_ran = true;
-+        }));
++        assert!(
++            !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(BUFFERED), || {
++                hook_ran = true;
++            })
++        );
 +        assert!(!hook_ran);
 +
 +        drop(stream);
@@ -319,8 +1146,7 @@ index 1019873..fcfa8f6 100644
 +
 +    /// `reset_if_no_capacity` checks total assigned window (including window
 +    /// covering queued DATA) and `expected_buffered`, and runs `before_reset`
-+    /// before issuing `RST_STREAM`; `reset_if_queued_stalled` skips reset if
-+    /// queued bytes shrank below `expected_buffered`.
++    /// before issuing `RST_STREAM`.
 +    #[tokio::test]
 +    async fn atomic_conditional_resets_honor_progress_and_total_assigned_window() {
 +        const WINDOW: usize = 4096;
@@ -369,7 +1195,7 @@ index 1019873..fcfa8f6 100644
 +            .send_data(Bytes::from(vec![b'a'; WINDOW]), false)
 +            .unwrap();
 +        assert_eq!(stream.capacity_and_assigned(), (0, 0));
-+        assert_eq!(stream.queued_send_state(), (WINDOW, WINDOW));
++        assert_eq!(stream.queued_send_state(), (WINDOW, WINDOW, false));
 +        let mut hook_ran = false;
 +        assert!(
 +            !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(WINDOW), || {
@@ -380,18 +1206,14 @@ index 1019873..fcfa8f6 100644
 +        assert!(!hook_ran);
 +
 +        // Drain the first WINDOW bytes and queue more DATA with zero window left.
-+        drive_until(&mut conn, || stream.queued_send_state() == (0, 0)).await;
++        drive_until(&mut conn, || stream.queued_send_state() == (0, 0, false)).await;
 +        stream
 +            .send_data(Bytes::from(vec![b'b'; 512]), false)
 +            .unwrap();
-+        assert_eq!(stream.queued_send_state(), (512, 0));
++        assert_eq!(stream.queued_send_state(), (512, 0, false));
 +
 +        // If the caller observed a larger queue (e.g. 1024 bytes) before a
 +        // partial drain brought it to 512, progress occurred: skip reset.
-+        assert!(
-+            !stream.reset_if_queued_stalled(Reason::CANCEL, 1024),
-+            "shrunk queued_send_data must be treated as progress and skip reset"
-+        );
 +        assert!(
 +            !stream.reset_if_no_capacity(Reason::CANCEL, true, Some(1024), || {
 +                hook_ran = true;
@@ -402,9 +1224,11 @@ index 1019873..fcfa8f6 100644
 +
 +        // With no progress (buffered == 512, assigned == 0), reset fires and
 +        // invokes `before_reset` before sending `RST_STREAM`.
-+        assert!(stream.reset_if_no_capacity(Reason::CANCEL, true, Some(512), || {
-+            hook_ran = true;
-+        }));
++        assert!(
++            stream.reset_if_no_capacity(Reason::CANCEL, true, Some(512), || {
++                hook_ran = true;
++            })
++        );
 +        assert!(hook_ran);
 +
 +        drop(stream);
@@ -459,11 +1283,12 @@ index 1019873..fcfa8f6 100644
 +        assert_eq!(peer_reason, Some(Reason::REFUSED_STREAM));
 +
 +        let mut hook_ran = false;
-+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
-+            hook_ran = true;
-+        }));
++        assert!(
++            !stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
++                hook_ran = true;
++            })
++        );
 +        assert!(!hook_ran);
-+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
 +        assert_eq!(
 +            match stream.poll_reset(&mut Context::from_waker(std::task::Waker::noop())) {
 +                Poll::Ready(Ok(r)) => Some(r),
@@ -502,9 +1327,7 @@ index 1019873..fcfa8f6 100644
 +            matches!(poll_ready_now(&mut client), Poll::Ready(Ok(())))
 +        })
 +        .await;
-+        let request = http::Request::get("https://example.com/")
-+            .body(())
-+            .unwrap();
++        let request = http::Request::get("https://example.com/").body(()).unwrap();
 +        let (mut resp_fut, mut stream) = client.send_request(request, true).unwrap();
 +
 +        let mut got_response = false;
@@ -523,16 +1346,568 @@ index 1019873..fcfa8f6 100644
 +        .await;
 +
 +        let mut hook_ran = false;
-+        assert!(!stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
-+            hook_ran = true;
-+        }));
++        assert!(
++            !stream.reset_if_no_capacity(Reason::CANCEL, false, None, || {
++                hook_ran = true;
++            })
++        );
 +        assert!(!hook_ran);
-+        assert!(!stream.reset_if_queued_stalled(Reason::CANCEL, 0));
 +
 +        drop(stream);
 +        drop(client);
 +        drop(conn);
 +        let _ = server.await;
++    }
++
++    /// The body every `stranded_tail` response queues, and its first window.
++    const TAIL: usize = 4096;
++    const BOUND: Duration = Duration::from_secs(60);
++
++    type ServerConn = crate::server::Connection<tokio::io::DuplexStream, Bytes>;
++    type ClientConn = crate::client::Connection<tokio::io::DuplexStream, Bytes>;
++
++    fn poll_server(server: &mut ServerConn) -> Option<crate::server::SendResponse<Bytes>> {
++        let mut cx = Context::from_waker(std::task::Waker::noop());
++        match server.poll_accept(&mut cx) {
++            Poll::Ready(Some(accepted)) => Some(accepted.unwrap().1),
++            Poll::Ready(None) => panic!("the connection closed"),
++            Poll::Pending => None,
++        }
++    }
++
++    fn poll_client(client: &mut ClientConn) {
++        let mut cx = Context::from_waker(std::task::Waker::noop());
++        assert!(Pin::new(client).poll(&mut cx).is_pending());
++    }
++
++    #[derive(Default)]
++    struct Woken(std::sync::atomic::AtomicBool);
++
++    impl std::task::Wake for Woken {
++        fn wake(self: Arc<Self>) {
++            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
++        }
++    }
++
++    /// The parts of a connection holding one finished response whose DATA is
++    /// still queued, with its `SendStream` gone.
++    struct Stranded {
++        server: ServerConn,
++        client: ClientConn,
++        body: crate::RecvStream,
++        // The client's half of the request, unfinished in an early response.
++        upload: SendStream<Bytes>,
++        // Also keeps the client connection open.
++        requests: crate::client::SendRequest<Bytes>,
++    }
++
++    struct Setup {
++        exempt: bool,
++        /// Whether the client ends its request, or is still uploading when
++        /// the response ends.
++        request_ended: bool,
++        io_size: usize,
++        /// The client's first stream window, and its largest frame.
++        window: usize,
++        server: crate::server::Builder,
++    }
++
++    impl Default for Setup {
++        fn default() -> Self {
++            Setup {
++                exempt: false,
++                request_ended: true,
++                io_size: 1 << 20,
++                window: TAIL,
++                server: crate::server::Builder::new(),
++            }
++        }
++    }
++
++    impl Setup {
++        fn early_response() -> Self {
++            Setup {
++                request_ended: false,
++                ..Setup::default()
++            }
++        }
++    }
++
++    impl Stranded {
++        /// The client lowers its stream window from `TAIL` to zero before the
++        /// server writes any of the queued DATA.
++        async fn new(setup: Setup) -> Self {
++            let (mut stranded, mut stream) = Self::open(setup).await;
++            // Queued while window covers it; the connection then reads the
++            // SETTINGS before it writes the DATA.
++            stream.reserve_capacity(TAIL);
++            assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
++            stream
++                .send_data(Bytes::from(vec![b't'; TAIL]), true)
++                .unwrap();
++            drop(stream);
++            assert!(!stranded.server.take_stalled_send_check());
++            stranded.set_window(0);
++            stranded
++        }
++
++        /// A response whose head the client has, with no DATA queued yet.
++        async fn open(setup: Setup) -> (Self, SendStream<Bytes>) {
++            let (client_io, server_io) = tokio::io::duplex(setup.io_size);
++            let (client, server) = tokio::join!(
++                crate::client::Builder::new()
++                    .initial_window_size(setup.window as u32)
++                    .max_frame_size(setup.window.max(1 << 14) as u32)
++                    .handshake::<_, Bytes>(client_io),
++                setup.server.handshake::<_, Bytes>(server_io),
++            );
++            let (mut requests, mut client) = client.unwrap();
++            let mut server: ServerConn = server.unwrap();
++
++            let request = http::Request::get("https://example.com/").body(()).unwrap();
++            let (response, upload) = requests.send_request(request, setup.request_ended).unwrap();
++            let mut respond = None;
++            for _ in 0..16 {
++                poll_client(&mut client);
++                respond = respond.or(poll_server(&mut server));
++            }
++            let mut stream = respond
++                .expect("the request arrives")
++                .send_response(http::Response::new(()), false)
++                .unwrap();
++            if setup.exempt {
++                stream.exempt_from_stall_resets();
++            }
++            assert!(poll_server(&mut server).is_none());
++            poll_client(&mut client);
++            let body = response.await.unwrap().into_body();
++
++            let stranded = Stranded {
++                server,
++                client,
++                body,
++                upload,
++                requests,
++            };
++            (stranded, stream)
++        }
++
++        fn set_window(&mut self, window: usize) {
++            self.client.set_initial_window_size(window as u32).unwrap();
++            poll_client(&mut self.client);
++            assert!(poll_server(&mut self.server).is_none());
++            // Read what the window let through, and the SETTINGS ACK.
++            poll_client(&mut self.client);
++        }
++
++        fn check(&mut self, now: Instant) -> Option<Instant> {
++            let next = self.server.reset_stalled_sends(now, BOUND, Reason::CANCEL);
++            assert!(poll_server(&mut self.server).is_none());
++            poll_client(&mut self.client);
++            next
++        }
++
++        /// The bytes that arrived since the last call and the reset, if any.
++        fn received(&mut self) -> (usize, Option<Reason>) {
++            let mut cx = Context::from_waker(std::task::Waker::noop());
++            let mut bytes = 0;
++            loop {
++                match self.body.poll_data(&mut cx) {
++                    Poll::Ready(Some(Ok(data))) => bytes += data.len(),
++                    Poll::Ready(Some(Err(err))) => return (bytes, err.reason()),
++                    Poll::Ready(None) | Poll::Pending => return (bytes, None),
++                }
++            }
++        }
++    }
++
++    /// A finished response has no task left to notice that a SETTINGS took
++    /// its window back. The connection reports it once, and resets the stream
++    /// after a whole bound without window, never sooner.
++    #[tokio::test]
++    async fn a_tail_whose_window_was_taken_back_is_reset_after_the_bound() {
++        let mut tail = Stranded::new(Setup::default()).await;
++        assert!(tail.server.take_stalled_send_check());
++        assert!(!tail.server.take_stalled_send_check(), "reported once");
++
++        let start = Instant::now();
++        let due = start + BOUND;
++        assert_eq!(tail.check(start), Some(due));
++        assert_eq!(tail.check(due - Duration::from_millis(1)), Some(due));
++        assert_eq!(tail.received(), (0, None));
++
++        assert_eq!(tail.check(due), None);
++        assert_eq!(tail.received(), (0, Some(Reason::CANCEL)));
++    }
++
++    /// Window that comes back ends the stall, and a later stall is timed from
++    /// its own start.
++    #[tokio::test]
++    async fn window_given_back_ends_the_stall_of_a_tail() {
++        let mut tail = Stranded::new(Setup::default()).await;
++        let start = Instant::now();
++        assert_eq!(tail.check(start), Some(start + BOUND));
++
++        // Window for half the tail, used up at once.
++        tail.set_window(TAIL / 2);
++        let late = start + BOUND * 2;
++        assert_eq!(
++            tail.check(late),
++            Some(late + BOUND),
++            "a new stall, not the end of the first"
++        );
++        assert_eq!(tail.received(), (TAIL / 2, None));
++
++        tail.set_window(TAIL);
++        assert_eq!(tail.check(late + BOUND * 2), None, "nothing is queued");
++        assert_eq!(tail.received(), (TAIL / 2, None));
++    }
++
++    /// Window can be taken back between a producer reading its capacity and
++    /// queueing DATA for it. The SETTINGS then finds nothing to report, so
++    /// queueing the DATA must, and must wake the connection to look.
++    #[tokio::test]
++    async fn data_queued_just_after_its_window_was_taken_back_is_reported() {
++        let (mut tail, mut stream) = Stranded::open(Setup::default()).await;
++        stream.reserve_capacity(TAIL);
++        assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
++        tail.set_window(0);
++        assert!(!tail.server.take_stalled_send_check(), "nothing is queued");
++
++        let woken = Arc::new(Woken::default());
++        let waker = std::task::Waker::from(Arc::clone(&woken));
++        let mut cx = Context::from_waker(&waker);
++        assert!(tail.server.poll_accept(&mut cx).is_pending());
++        stream
++            .send_data(Bytes::from(vec![b't'; TAIL]), true)
++            .unwrap();
++        drop(stream);
++        assert!(woken.0.load(std::sync::atomic::Ordering::SeqCst));
++        assert!(tail.server.poll_accept(&mut cx).is_pending());
++        assert!(tail.server.take_stalled_send_check());
++
++        let start = Instant::now();
++        assert_eq!(tail.check(start), Some(start + BOUND));
++        assert_eq!(tail.check(start + BOUND), None);
++        assert_eq!(tail.received(), (0, Some(Reason::CANCEL)));
++    }
++
++    /// A stream that opted out (a tunnel) is neither reported nor reset.
++    #[tokio::test]
++    async fn an_exempt_stream_is_never_reset_for_a_stall() {
++        let mut tail = Stranded::new(Setup {
++            exempt: true,
++            ..Setup::default()
++        })
++        .await;
++        assert!(!tail.server.take_stalled_send_check());
++        let start = Instant::now();
++        for bounds in 0..3 {
++            assert_eq!(tail.check(start + BOUND * bounds), None);
++        }
++        assert_eq!(tail.received(), (0, None));
++    }
++
++    /// A server may end its response while the client still uploads. h2 then
++    /// owes the client a `NO_ERROR` reset after the queued DATA, and the bound
++    /// must still reach that DATA.
++    #[tokio::test]
++    async fn an_early_response_whose_window_was_taken_back_is_reset_after_the_bound() {
++        let mut tail = Stranded::new(Setup::early_response()).await;
++        assert!(tail.server.take_stalled_send_check());
++        assert_eq!(tail.server.stream_counts_for_test().0, 1);
++
++        let start = Instant::now();
++        assert_eq!(tail.check(start), Some(start + BOUND));
++        assert_eq!(tail.received(), (0, None));
++        assert_eq!(tail.check(start + BOUND), None);
++        assert_eq!(tail.received(), (0, Some(Reason::CANCEL)));
++        assert_eq!(tail.server.stream_counts_for_test().0, 0);
++    }
++
++    /// An early response whose window comes back is delivered whole, and only
++    /// then does a reset tell the client to stop uploading.
++    #[tokio::test]
++    async fn an_early_response_whose_window_returns_ends_with_no_error() {
++        let mut tail = Stranded::new(Setup::early_response()).await;
++        let start = Instant::now();
++        assert_eq!(tail.check(start), Some(start + BOUND));
++        tail.set_window(TAIL);
++        assert_eq!(tail.check(start + BOUND), None);
++        assert_eq!(tail.received().0, TAIL);
++        let mut cx = Context::from_waker(std::task::Waker::noop());
++        assert!(matches!(
++            tail.upload.poll_reset(&mut cx),
++            Poll::Ready(Ok(Reason::NO_ERROR))
++        ));
++        assert_eq!(tail.server.stream_counts_for_test().0, 0);
++    }
++
++    /// The client gives up on an early response whose DATA has no window. The
++    /// stream is in no send queue then, and must still give up its slot.
++    #[tokio::test]
++    async fn a_client_reset_of_a_stranded_early_response_frees_its_slot() {
++        let mut tail = Stranded::new(Setup::early_response()).await;
++        assert_eq!(tail.server.stream_counts_for_test().0, 1);
++        tail.upload.send_reset(Reason::CANCEL);
++        poll_client(&mut tail.client);
++        assert!(poll_server(&mut tail.server).is_none());
++        assert_eq!(tail.server.stream_counts_for_test().0, 0);
++    }
++
++    /// The client finishes its upload before the early response is sent. That
++    /// is a clean end of the stream, with nothing left to reset or remember.
++    #[tokio::test]
++    async fn an_upload_that_ends_before_the_early_response_is_sent_needs_no_reset() {
++        for trailers in [false, true] {
++            let mut tail = Stranded::new(Setup::early_response()).await;
++            if trailers {
++                tail.upload.send_trailers(http::HeaderMap::new()).unwrap();
++            } else {
++                tail.upload.send_data(Bytes::new(), true).unwrap();
++            }
++            tail.set_window(TAIL);
++            assert_eq!(tail.received(), (TAIL, None));
++            assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
++            assert_eq!(tail.server.held_for_test(), (0, 0));
++        }
++    }
++
++    /// The same when the client's connection ends instead of the stream.
++    #[tokio::test]
++    async fn a_closed_connection_leaves_no_stranded_early_response_counted() {
++        let tail = Stranded::new(Setup::early_response()).await;
++        let Stranded {
++            mut server,
++            client,
++            body,
++            upload,
++            requests,
++        } = tail;
++        drop((client, body, upload, requests));
++        let mut cx = Context::from_waker(std::task::Waker::noop());
++        while let Poll::Ready(Some(_)) = server.poll_accept(&mut cx) {}
++        assert_eq!(server.stream_counts_for_test(), (0, 0));
++    }
++
++    /// h2 remembers a stream it reset for a while, in a limited number of
++    /// places. An early response takes one only once its reset is sent, however
++    /// long it waited for window, and then gives it back.
++    #[tokio::test]
++    async fn an_early_response_is_remembered_from_when_its_reset_is_sent() {
++        const MEMORY: Duration = Duration::from_millis(400);
++        let mut server = crate::server::Builder::new();
++        server.reset_stream_duration(MEMORY);
++        let mut tail = Stranded::new(Setup {
++            server,
++            ..Setup::early_response()
++        })
++        .await;
++        std::thread::sleep(MEMORY * 5 / 4);
++        assert!(poll_server(&mut tail.server).is_none());
++        assert_eq!(tail.server.stream_counts_for_test(), (1, 0));
++
++        tail.set_window(TAIL);
++        assert_eq!(tail.server.stream_counts_for_test(), (0, 1));
++        std::thread::sleep(MEMORY * 5 / 4);
++        assert!(poll_server(&mut tail.server).is_none());
++        assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
++    }
++
++    /// The client's request trailers can cross the reset of an early response.
++    /// h2 must still know the stream then, however long the response waited
++    /// for window: trailers for a forgotten stream are a connection error,
++    /// which would take every other stream down too.
++    #[tokio::test]
++    async fn trailers_that_cross_a_late_reset_do_not_break_the_connection() {
++        const MEMORY: Duration = Duration::from_millis(400);
++        let mut server = crate::server::Builder::new();
++        server.reset_stream_duration(MEMORY);
++        let mut tail = Stranded::new(Setup {
++            server,
++            io_size: 4096,
++            ..Setup::early_response()
++        })
++        .await;
++        std::thread::sleep(MEMORY * 5 / 4);
++        assert!(poll_server(&mut tail.server).is_none());
++
++        // The client gives window back and then sends trailers that do not fit
++        // the transport. The server reads the SETTINGS and part of the
++        // trailers, so it sends the DATA and the reset before it has them all.
++        tail.client.set_initial_window_size(TAIL as u32).unwrap();
++        let mut trailers = http::HeaderMap::new();
++        trailers.insert("x-fill", "~".repeat(3000).parse().unwrap());
++        tail.upload.send_trailers(trailers).unwrap();
++        poll_client(&mut tail.client);
++        assert!(poll_server(&mut tail.server).is_none());
++        assert_eq!(
++            tail.server.stream_counts_for_test().0,
++            0,
++            "the reset is sent"
++        );
++        std::thread::sleep(MEMORY / 2);
++        assert!(poll_server(&mut tail.server).is_none());
++        for _ in 0..8 {
++            poll_client(&mut tail.client);
++            assert!(poll_server(&mut tail.server).is_none());
++        }
++
++        let next = http::Request::get("https://example.com/").body(()).unwrap();
++        let _next = tail.requests.send_request(next, true).unwrap();
++        poll_client(&mut tail.client);
++        assert!(
++            poll_server(&mut tail.server).is_some(),
++            "the connection still serves requests"
++        );
++    }
++
++    /// The same while the transport takes the last DATA: h2 has no DATA left to
++    /// send then, only the reset, and must still know the stream.
++    #[tokio::test]
++    async fn trailers_that_arrive_before_a_blocked_reset_do_not_break_the_connection() {
++        const MEMORY: Duration = Duration::from_millis(20);
++        // Too large for the codec to copy, so nothing follows it until the
++        // transport has taken it.
++        const LARGE: usize = 65_535;
++        for (places, late_drop) in [(0, false), (50, false), (0, true)] {
++            let mut server = crate::server::Builder::new();
++            server.reset_stream_duration(MEMORY);
++            server.max_concurrent_reset_streams(places);
++            let (mut tail, mut stream) = Stranded::open(Setup {
++                server,
++                io_size: 4096,
++                window: LARGE,
++                ..Setup::early_response()
++            })
++            .await;
++            stream.reserve_capacity(LARGE);
++            assert_eq!(stream.capacity_and_assigned().1, LARGE);
++            stream
++                .send_data(Bytes::from(vec![b'l'; LARGE]), true)
++                .unwrap();
++            // The handle can go before h2 takes the DATA, or while the codec
++            // still writes it.
++            if late_drop {
++                assert!(poll_server(&mut tail.server).is_none());
++            }
++            drop(stream);
++            assert!(poll_server(&mut tail.server).is_none());
++            std::thread::sleep(MEMORY * 2);
++            assert!(poll_server(&mut tail.server).is_none());
++            assert_eq!(tail.server.stream_counts_for_test(), (1, 0));
++
++            tail.upload.send_trailers(http::HeaderMap::new()).unwrap();
++            for _ in 0..64 {
++                poll_client(&mut tail.client);
++                assert!(poll_server(&mut tail.server).is_none());
++                // The transport stops once a task's turn is used up.
++                tokio::task::yield_now().await;
++            }
++            assert_eq!(tail.received(), (LARGE, None));
++            assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
++            assert_eq!(tail.server.held_for_test(), (0, 0));
++        }
++    }
++
++    /// A finished response can wait for connection window that another stream
++    /// holds. If the client resets it then, h2 must still free it once that
++    /// window comes back: its handle is gone and nothing else will.
++    #[tokio::test]
++    async fn a_reset_response_that_waited_for_connection_window_is_freed() {
++        let (mut tail, mut stream) = Stranded::open(Setup {
++            window: 65_535,
++            ..Setup::early_response()
++        })
++        .await;
++        let other = http::Request::get("https://example.com/").body(()).unwrap();
++        let _other = tail.requests.send_request(other, true).unwrap();
++        poll_client(&mut tail.client);
++        let mut holder = poll_server(&mut tail.server)
++            .expect("the second request arrives")
++            .send_response(http::Response::new(()), false)
++            .unwrap();
++        holder.reserve_capacity(65_535);
++        assert_eq!(holder.capacity_and_assigned().1, 65_535);
++
++        stream
++            .send_data(Bytes::from(vec![b't'; TAIL]), true)
++            .unwrap();
++        drop(stream);
++        assert!(poll_server(&mut tail.server).is_none());
++        tail.upload.send_reset(Reason::CANCEL);
++        poll_client(&mut tail.client);
++        assert!(poll_server(&mut tail.server).is_none());
++        assert_eq!(tail.server.stream_counts_for_test().0, 1);
++
++        holder.reserve_capacity(0);
++        assert!(poll_server(&mut tail.server).is_none());
++        assert_eq!(tail.server.held_for_test().0, 1, "only the other stream");
++    }
++
++    /// The client still learns of an early response's end when h2 has no place
++    /// to remember the reset.
++    #[tokio::test]
++    async fn an_early_response_is_reset_without_a_place_to_remember_it() {
++        let mut server = crate::server::Builder::new();
++        server.max_concurrent_reset_streams(0);
++        let mut tail = Stranded::new(Setup {
++            server,
++            ..Setup::early_response()
++        })
++        .await;
++        tail.set_window(TAIL);
++        assert_eq!(tail.received().0, TAIL);
++        let mut cx = Context::from_waker(std::task::Waker::noop());
++        assert!(matches!(
++            tail.upload.poll_reset(&mut cx),
++            Poll::Ready(Ok(Reason::NO_ERROR))
++        ));
++        assert_eq!(tail.server.stream_counts_for_test(), (0, 0));
++        assert_eq!(tail.server.held_for_test(), (0, 0));
++    }
++
++    /// The report does not wait for the transport: another stream's frames can
++    /// keep the codec busy while DATA is queued without window.
++    #[tokio::test]
++    async fn a_stall_is_reported_while_the_transport_is_blocked() {
++        let (mut tail, mut stream) = Stranded::open(Setup {
++            io_size: 4096,
++            ..Setup::default()
++        })
++        .await;
++        let other = http::Request::get("https://example.com/").body(()).unwrap();
++        let _other = tail.requests.send_request(other, true).unwrap();
++        poll_client(&mut tail.client);
++        let mut other = poll_server(&mut tail.server).expect("the second request arrives");
++        stream.reserve_capacity(TAIL);
++        assert_eq!(stream.capacity_and_assigned(), (TAIL, TAIL));
++        tail.set_window(0);
++
++        // The client stops reading, and the other response's head fills the
++        // codec and the transport.
++        let head = http::Response::builder()
++            .header("x-fill", "~".repeat(16_000))
++            .body(())
++            .unwrap();
++        let _other_stream = other.send_response(head, false).unwrap();
++        let woken = Arc::new(Woken::default());
++        let waker = std::task::Waker::from(Arc::clone(&woken));
++        assert!(tail
++            .server
++            .poll_accept(&mut Context::from_waker(&waker))
++            .is_pending());
++        assert!(!tail.server.take_stalled_send_check());
++
++        assert!(!woken.0.load(std::sync::atomic::Ordering::SeqCst));
++        stream
++            .send_data(Bytes::from(vec![b't'; TAIL]), true)
++            .unwrap();
++        assert!(
++            woken.0.load(std::sync::atomic::Ordering::SeqCst),
++            "the connection is woken although the transport is blocked"
++        );
++        assert!(tail.server.take_stalled_send_check());
 +    }
 +
 +    fn poll_ready_now<B: Buf>(
