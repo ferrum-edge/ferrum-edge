@@ -33,6 +33,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   header yourself, compare it with [the accepted form](docs/tcp_udp_proxy.md#fail-closed-behavior). `UNKNOWN` lines now
   need exactly one space after `PROXY` too; what follows `UNKNOWN` is still ignored. v2 `LOCAL` headers and datagram
   envelopes are handled as before.
+- **BREAKING: `POST /restore` refuses routes that the database cannot store before it deletes anything (issue #8503).** A
+  payload with an exact host and a wildcard host that covers it on the same `listen_path` (`api.example.com` and `*.example.com`)
+  passed validation. The restore then cleared the namespace, failed at the import and had to roll back. It now answers
+  `400` and changes nothing, and `ferrum-edge validate --backup` reports the pair too. A backup of a gateway in file mode
+  can contain such a pair. Standalone MongoDB stored such a payload until now, although the Admin API refuses the pair in
+  every other write. See the [upgrade guide](docs/upgrade_guide.md#restore-refuses-overlapping-hosts-on-one-path-8503).
+- **The rollback of a failed restore puts back routes that already conflicted.** Restore is the way to repair a namespace
+  with conflicting routes. When its import failed, the rollback refused those same routes, so the namespace stayed
+  without proxies until someone recovered it by hand. On MongoDB replica sets a proxy with a reference to a missing
+  upstream had the same effect.
+- **Mesh updates from a control plane that reads several namespaces from a database.** An update that sent only the changes
+  carried the change number of the changed namespace, not the revision of the whole configuration, which is higher. When
+  the change was a VirtualService TCP or TLS route stored in the database, the mesh data plane saw new content at a
+  revision that it already had, refused it and ended the stream. Control planes with the Kubernetes controller and other
+  changes in the database were not affected.
+- **A control plane no longer sends the same changes twice after a failed full reload.** When invalid changes of one
+  namespace led to a full reload and that reload was refused or failed, the control plane did not remember which changes
+  of the other namespaces it had already sent in that poll. It sent them again at the next poll with a higher mesh
+  revision, and at every poll with `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` set to `1`.
+- **The change log is trimmed after fenced deployment changes.** Replacing an API spec or removing a proxy with a token from
+  `GET /deployment-snapshot` added change records on MongoDB but never started the cleanup that every other write starts.
+  PostgreSQL, MySQL and SQLite skipped it when a replaced API spec changed only its document and no resource. In a
+  namespace that is changed only this way, the change log grew without limit.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
 - Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the

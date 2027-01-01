@@ -10,9 +10,10 @@ use ferrum_edge::_test_support::{
     validate_tcp_connection_throttle_attachments,
 };
 use ferrum_edge::config::db_backend::{
-    BatchConfigWriteMode, DatabaseBackend, checked_next_config_topology_epoch,
-    is_incremental_full_reload_required, is_mtls_dns_admission_unavailable,
-    is_mtls_dns_identity_conflict, tcp_connection_throttle_attachment_conflict,
+    BatchConfigWriteMode, DatabaseBackend, PROXY_ROUTE_CONFLICT_ERROR,
+    checked_next_config_topology_epoch, is_incremental_full_reload_required,
+    is_mtls_dns_admission_unavailable, is_mtls_dns_identity_conflict,
+    tcp_connection_throttle_attachment_conflict,
 };
 use ferrum_edge::config::db_loader::{
     DatabaseStore, is_retryable_sql_transaction_conflict, sqlite_code_is_retryable_write_conflict,
@@ -4834,5 +4835,48 @@ async fn failback_deferred_migration_failure_keeps_failover_pool_and_topology() 
     assert!(
         !store.maybe_apply_deferred_migrations().await.unwrap(),
         "the successful failback must have consumed the deferred migrations"
+    );
+}
+
+/// A stored namespace may already hold overlapping routes. The replay after a
+/// failed restore must put those rows back; every other write still refuses
+/// them.
+#[tokio::test]
+async fn rollback_replay_stores_routes_that_already_conflicted() {
+    let (store, _dir) = sqlite_uniqueness_store().await;
+    let guard_owner = store
+        .acquire_mtls_dns_admission_guard("ferrum")
+        .await
+        .unwrap();
+    let on_shared_path = |id: &str, host: &str| {
+        let mut proxy = make_http_proxy(id);
+        proxy.listen_path = Some("/shared".to_string());
+        proxy.hosts = vec![host.to_string()];
+        proxy
+    };
+    let proxies = [
+        on_shared_path("exact", "api.example.com"),
+        on_shared_path("wildcard", "*.example.com"),
+        on_shared_path("twin", "api.example.com"),
+    ];
+    let guarded = BatchConfigWriteMode::GuardedAdmission {
+        guard_owner: guard_owner.clone(),
+    };
+    let refused = store
+        .batch_create_proxies_without_plugins(&proxies, &guarded)
+        .await
+        .expect_err("an ordinary import refuses the overlap");
+    assert!(
+        format!("{refused:#}").contains(PROXY_ROUTE_CONFLICT_ERROR),
+        "{refused:#}"
+    );
+
+    let replay = BatchConfigWriteMode::RestoreRollbackReplay { guard_owner };
+    assert_eq!(
+        store
+            .batch_create_proxies_without_plugins(&proxies, &replay)
+            .await
+            .expect("the replay restores the snapshot as it was"),
+        proxies.len()
     );
 }

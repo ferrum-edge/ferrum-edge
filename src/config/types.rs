@@ -4967,6 +4967,65 @@ impl GatewayConfig {
         }
     }
 
+    /// Same-path proxies that a gateway can serve together but a config
+    /// database refuses to store together.
+    ///
+    /// The router tries exact hosts before wildcard hosts, so
+    /// [`Self::validate_unique_listen_paths`] accepts `api.example.com` next to
+    /// `*.example.com`. The stores compare routes with [`hosts_overlap`] and
+    /// refuse that pair. A writer that clears a namespace before it inserts
+    /// must therefore report it first. Pairs that validation already reports
+    /// are left out.
+    ///
+    /// A mesh model makes validation accept some pairs of equal hosts as well
+    /// (issue #7538), so with one, equal hosts count as reported only when
+    /// validation refuses the config.
+    pub(crate) fn stored_route_conflict_errors(&self) -> Vec<String> {
+        let mut by_path: BTreeMap<(&str, Option<u16>, &str), Vec<&Proxy>> = BTreeMap::new();
+        for proxy in &self.proxies {
+            if let Some(path) = proxy.listen_path.as_deref()
+                && !proxy.effective_scheme().is_stream()
+            {
+                by_path
+                    .entry((proxy.namespace.as_str(), proxy.listen_port, path))
+                    .or_default()
+                    .push(proxy);
+            }
+        }
+        let equal_hosts_reported = self.mesh.is_none()
+            || self
+                .validate_unique_listen_paths_with_cluster_domain(
+                    &crate::config::validation_pipeline::effective_k8s_cluster_domain(),
+                )
+                .is_err();
+        let mut errors = Vec::new();
+        let mut later = Vec::new();
+        for ((_, _, path), group) in &by_path {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut index = RouteHostIndex::new(group, HostOverlapRule::HostOnly);
+            for (i, proxy_a) in group.iter().enumerate() {
+                index.later_candidates(i, &mut later);
+                for proxy_b in later.iter().map(|&j| group[j]) {
+                    if hosts_overlap(&proxy_a.hosts, &proxy_b.hosts)
+                        && !(equal_hosts_reported
+                            && ambiguous_path_host_overlap(&proxy_a.hosts, &proxy_b.hosts))
+                    {
+                        errors.push(format!(
+                            "Overlapping host+listen_path for {:?} in proxy {:?} (conflicts with \
+                             {:?}): a config database does not store two proxies on one `listen_path` \
+                             when their hosts overlap, such as an exact host and a wildcard host \
+                             that covers it",
+                            path, proxy_b.id, proxy_a.id
+                        ));
+                    }
+                }
+            }
+        }
+        errors
+    }
+
     /// Validate that every effective `mtls_auth` instance, and every
     /// proxy/proxy-group-scoped `spiffe_identity` instance, can receive a
     /// verified client certificate on the proxy transport where it will execute.

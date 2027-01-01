@@ -34,6 +34,7 @@ use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
 use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
 use ferrum_edge::grpc::proto::ConfigUpdate;
 use ferrum_edge::modes::mesh::config::{MeshConfig, MeshService};
+use ferrum_edge::modes::mesh::revision::MeshConfigRevision;
 use ferrum_edge::time_compat::UtcTimestamp;
 use tokio::sync::broadcast;
 
@@ -599,6 +600,39 @@ fn k8s_translation(round: usize) -> GatewayConfig {
     let proxy = make_proxy(&format!("gwapi-route-{round}"), "ferrum");
     translation.proxies.push(proxy);
     translation
+}
+
+/// A mesh stream is stamped with the sum of every namespace's change cursor
+/// and advances to the cursor a delta carries. The delta must therefore carry
+/// the published sum: the changed namespace's own cursor is lower, and the data
+/// plane refuses new content at an unchanged revision.
+#[test]
+fn mesh_delta_carries_the_published_mesh_revision() {
+    // A Kubernetes revision is another number space and takes no cursor.
+    for (authority, published, carried) in [("db", 62, 62), ("k8s", 50, 12)] {
+        let (harness, _dp_rx) = PublicationHarness::new(GatewayConfig {
+            mesh_revision: Some(MeshConfigRevision::new(authority, 50)),
+            ..GatewayConfig::default()
+        });
+        let mut mesh_rx = harness.mesh_subscribe();
+        let mut delta = empty_incremental();
+        delta.added_or_modified_proxies = vec![make_proxy("new", "tenant-b")];
+        delta.sequence_cursor = 12;
+        // The round is the highest cursor of all namespaces in the poll.
+        harness.publish_incremental(&HashMap::from([("tenant-b".to_string(), delta)]), 40);
+
+        let revision = harness.config_arc.load().mesh_revision.clone();
+        assert_eq!(
+            revision,
+            Some(MeshConfigRevision::new(authority, published))
+        );
+        match drain(&mut mesh_rx).as_slice() {
+            [MeshConfigBroadcast::Delta { result, .. }] => {
+                assert_eq!(result.sequence_cursor, carried, "{authority}");
+            }
+            events => panic!("expected one mesh delta, got {}", events.len()),
+        }
+    }
 }
 
 #[test]

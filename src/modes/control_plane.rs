@@ -1793,6 +1793,28 @@ pub(crate) fn cas_publish_incremental_partitions_with_cluster_domain(
     }
 }
 
+/// Advance the cursors an incremental publication covers: accepted namespaces,
+/// and namespaces that loaded with no changes at all. A REJECTED namespace is
+/// in `partitions` and not in `accepted`, so it keeps its cursor and the next
+/// poll retries the same rows (#2983).
+///
+/// Nothing moves when no namespace was accepted, because nothing was published.
+fn advance_published_change_sequences(
+    last_change_sequences: &mut HashMap<String, u64>,
+    next_sequences: &HashMap<String, u64>,
+    partitions: &HashMap<String, IncrementalResult>,
+    accepted: &HashMap<String, IncrementalResult>,
+) {
+    if accepted.is_empty() {
+        return;
+    }
+    for (namespace, sequence) in next_sequences {
+        if accepted.contains_key(namespace) || !partitions.contains_key(namespace) {
+            last_change_sequences.insert(namespace.clone(), *sequence);
+        }
+    }
+}
+
 fn merge_refreshed_change_sequences(
     last_change_sequences: &mut HashMap<String, u64>,
     refreshed: HashMap<String, u64>,
@@ -2159,16 +2181,29 @@ pub(crate) fn publish_cp_full_reload(
 ///
 /// Mesh subscribers are not namespace-partitioned, so they receive one merged
 /// delta — never a rejected namespace's rows.
+///
+/// The delta carries the committed snapshot's own mesh sequence. A mesh stream
+/// advances its base to this cursor, and that base was stamped with the sum of
+/// every namespace's cursor (issue #4130). The cursor of the changed namespace
+/// is below that sum when several namespaces exist, so it would leave the
+/// revision unchanged and the data plane would quarantine the new content as
+/// divergent. A Kubernetes-domain revision never takes a change-log cursor.
 fn union_accepted_deltas(
     outcome: &PartitionComposeOutcome,
+    committed_revision: Option<&MeshConfigRevision>,
     sequence_cursor: u64,
     poll_timestamp: crate::time_compat::UtcTimestamp,
 ) -> IncrementalResult {
-    let sequence_cursor = outcome
-        .accepted
-        .values()
-        .map(|delta| delta.sequence_cursor)
-        .max()
+    let sequence_cursor = committed_revision
+        .filter(|revision| !revision.is_kubernetes_authority())
+        .map(|revision| revision.sequence)
+        .or_else(|| {
+            outcome
+                .accepted
+                .values()
+                .map(|delta| delta.sequence_cursor)
+                .max()
+        })
         .unwrap_or(sequence_cursor);
     let mut union = IncrementalResult {
         added_or_modified_proxies: Vec::new(),
@@ -2322,7 +2357,12 @@ pub(crate) fn publish_cp_incremental_with_cluster_domain(
             }
         }
 
-        let mesh_delta = union_accepted_deltas(&outcome, sequence_cursor, poll_timestamp);
+        let mesh_delta = union_accepted_deltas(
+            &outcome,
+            committed_config.mesh_revision.as_ref(),
+            sequence_cursor,
+            poll_timestamp,
+        );
         MeshGrpcServer::broadcast_delta_with_registry(
             mesh_update_tx,
             mesh_delta,
@@ -4270,6 +4310,17 @@ pub async fn run(
                                     poll_slow_threshold_ms,
                                 );
 
+                                // These deltas are live, so their cursors move now. A
+                                // failed escalation reload below leaves this tick
+                                // early, and with an old cursor the next poll would
+                                // publish the same rows again at a higher mesh revision.
+                                advance_published_change_sequences(
+                                    &mut last_change_sequences,
+                                    &next_sequences,
+                                    &partitions,
+                                    &compose.accepted,
+                                );
+
                                 // Warn-only validators (same set as
                                 // `ProxyState::validate_full_config`) run on the
                                 // composed view rather than on a second scratch
@@ -4476,30 +4527,11 @@ pub async fn run(
                                     }
                                 }
 
-                                // Deltas were already emitted with the commit
-                                // above. Advance cursors only for the accepted
-                                // namespaces (#2983).
                                 info!(
                                     "Incremental config update validated and pushed to {} namespace(s) (version={})",
                                     compose.accepted.len(),
                                     sanitize_startup_scalar(&version)
                                 );
-                                // Advance the cursor for accepted namespaces and
-                                // for namespaces that loaded with no changes at
-                                // all. A REJECTED namespace is present in
-                                // `partitions` and absent from `accepted`, so it
-                                // keeps its cursor and the next poll retries the
-                                // same rows (#2983).
-                                for ns in compose.accepted.keys() {
-                                    if let Some(seq) = next_sequences.get(ns) {
-                                        last_change_sequences.insert(ns.clone(), *seq);
-                                    }
-                                }
-                                for (ns, seq) in &next_sequences {
-                                    if !partitions.contains_key(ns) {
-                                        last_change_sequences.insert(ns.clone(), *seq);
-                                    }
-                                }
                                 if compose.rejected.is_empty() {
                                     rejected_delta_tracker.record_accepted();
                                     // Per-tenant isolation can accept every
@@ -5911,6 +5943,63 @@ mod tests {
         let after_recovery = tracker.record_rejection(&sequences);
         assert!(!after_recovery.should_escalate);
         assert_eq!(after_recovery.consecutive, 1);
+    }
+
+    #[test]
+    fn published_deltas_advance_only_the_cursors_they_cover() {
+        let load = |names: &[&str]| -> HashMap<String, IncrementalResult> {
+            names
+                .iter()
+                .map(|name| (name.to_string(), empty_incremental()))
+                .collect()
+        };
+        let cursors = |a, b, c| {
+            HashMap::from([
+                ("tenant-a".to_string(), a),
+                ("tenant-b".to_string(), b),
+                ("tenant-c".to_string(), c),
+            ])
+        };
+        let next = cursors(11, 22, 33);
+        let partitions = load(&["tenant-a", "tenant-b"]);
+
+        // `tenant-a` published, `tenant-b` was rejected, `tenant-c` had no rows.
+        let mut last = cursors(1, 2, 3);
+        advance_published_change_sequences(&mut last, &next, &partitions, &load(&["tenant-a"]));
+        assert_eq!(last, cursors(11, 2, 33));
+
+        let mut last = cursors(1, 2, 3);
+        advance_published_change_sequences(&mut last, &next, &partitions, &load(&[]));
+        assert_eq!(last, cursors(1, 2, 3), "nothing was published");
+    }
+
+    /// An escalation reload that fails leaves the tick early. The accepted
+    /// namespaces of that tick are already published, so their cursors must
+    /// have moved by then.
+    #[test]
+    fn published_cursors_advance_before_the_escalation_reload() {
+        let source = include_str!("control_plane.rs");
+        let test_module = source
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("test module marker");
+        let source = &source[..test_module];
+        let publish = source
+            .find("let compose = publish_cp_incremental(")
+            .expect("incremental publication");
+        let rejected = publish
+            + source[publish..]
+                .find("if !compose.rejected.is_empty() {")
+                .expect("rejection handling");
+        let published = &source[publish..rejected];
+        assert!(published.contains("advance_published_change_sequences("));
+        assert!(!published.contains("continue;"));
+        // The definition and that one call.
+        assert_eq!(
+            source
+                .matches("advance_published_change_sequences(")
+                .count(),
+            2
+        );
     }
 
     #[test]
