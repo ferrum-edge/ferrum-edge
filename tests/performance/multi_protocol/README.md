@@ -677,6 +677,22 @@ or adaptive flags and therefore uses **2 pairs, adaptive off**.
   above the image arm in its two pairs with no flag, each arm agreeing with
   itself across pairs. A comparison with no flags is not thereby proven clean.
 
+#### UDP socket buffers
+
+Hosted `udp` and `udp-dtls` runs set `rmem_default`, `wmem_default`, `rmem_max`
+and `wmem_max` to 4,194,304 bytes before any process starts, so the client, the
+backend and every gateway get the same buffers. `socket_budget.txt` records them.
+
+The kernel default is 212,992 bytes, which holds about 90 datagrams of 1 KB. The
+bench keeps one datagram per client in flight, so 200 clients can overflow the
+gateway's listener or the echo backend. A client that loses a datagram waits out
+its 1 second timeout, and the run then measures about 70 clients. Such samples
+report errors and are excluded from win counts. This happened on a hosted run
+with an Intel Xeon 6975P-C; runs on slower processors had no errors.
+
+On your own Linux machine the script does not change these settings. If a UDP run
+reports errors, compare `RcvbufErrors` in `/proc/net/snmp` before and after it.
+
 #### Window, client and revision inputs (#6038, #6022)
 
 The hosted `benchmark` job is held byte-for-byte by the trusted Cross build
