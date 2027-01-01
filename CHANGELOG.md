@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   about 170. When several plugins of one batch name the same proxy in `proxy_id`, the proxy is recorded once for each
   group of up to 1,000 plugins, instead of once per plugin. What the gateways load does not change. PostgreSQL, MySQL
   and SQLite only.
+- **Large configuration writes to a MongoDB replica set make fewer round trips.** `POST /batch`, a restore, a namespace
+  rename, clearing a namespace and a guarded (`deployment-v1`) change of an API spec deployment now record their changes
+  for the gateways in a few operations. Before, each resource took two operations of its own, one after the other in
+  the same transaction, while the counter that all namespaces share stayed locked. What the gateways load does not
+  change. A standalone MongoDB server is not affected.
 - **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
   connection that receives such bodies now reads several of them at a time,
   into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
