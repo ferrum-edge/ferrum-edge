@@ -41,6 +41,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the copy. It now leaves the body out of the copy, so such a request with a large body needs less memory and CPU time.
   Streamed HTTP/1.1 and HTTP/2 responses did not make this copy before. A streamed gRPC response to an HTTP/2 client
   still copies the body. The log entries do not change.
+- **A load-balanced request copies less of its route.** To dial the selected target, the gateway copied the whole
+  route for each request to an upstream over HTTPS, gRPC, WebSocket or the direct HTTP/1.1 path, with its hosts,
+  labels, plugin list and retry settings. It now copies only what the connection needs. The more hosts and plugins a
+  route has, the more memory allocations each request saves. When a DestinationRule gives the target other connection
+  settings than the route has, such as a timeout or TLS, the route is still copied in full. Routing and connection reuse
+  do not change.
 - **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
   connection that receives such bodies now reads several of them at a time,
   into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is

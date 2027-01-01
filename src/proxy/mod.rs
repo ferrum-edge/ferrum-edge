@@ -44359,7 +44359,7 @@ async fn handle_proxy_request_inner(
         .unwrap_or(proxy.backend_host.as_str());
     let preparation_requires_direct_h2_for_sni = !request_body_prepared
         && reevaluate_response_policy_after_request_body
-        && resolve_backend_connection_proxy_for_target(&proxy, upstream_target.as_deref())
+        && resolve_effective_proxy_for_target(&proxy, upstream_target.as_deref())
             .resolved_tls
             .sni
             .is_some();
@@ -54137,6 +54137,14 @@ pub(crate) fn retry_port_override_dispatch_port(
         .then_some(dispatch_port)
 }
 
+/// [`std::borrow::Cow::to_mut`] for a proxy that is only dialed on.
+fn dial_proxy_mut<'c>(proxy: &'c mut std::borrow::Cow<'_, Proxy>) -> &'c mut Proxy {
+    if let std::borrow::Cow::Borrowed(routed) = *proxy {
+        *proxy = std::borrow::Cow::Owned(routed.clone_for_dial());
+    }
+    proxy.to_mut()
+}
+
 /// Resolve the effective `Proxy` for backend pools that build their key and
 /// dial target from `proxy.backend_host` / `proxy.backend_port`.
 ///
@@ -54147,6 +54155,12 @@ pub(crate) fn retry_port_override_dispatch_port(
 /// those pool-backed paths must bake the concrete target host/port into the
 /// proxy clone or they can reuse/dial a connection for the route template's
 /// original backend.
+///
+/// The result is for dialing only: the fields that [`Proxy::clone_for_dial`]
+/// leaves out may be empty. They are filled when the result is borrowed or a
+/// per-port override already needed a full clone, so a wrong read would fail
+/// on some routes only. Request policy (retries, circuit breaker, plugins,
+/// methods) stays on `proxy`.
 pub(crate) fn resolve_backend_connection_proxy_for_target<'a>(
     proxy: &'a Proxy,
     upstream_target: Option<&UpstreamTarget>,
@@ -54173,14 +54187,13 @@ pub(crate) fn resolve_backend_connection_proxy_for_target<'a>(
             // service-port policy onto that dial port in the per-dispatch clone so
             // targetPort remaps keep the dial address and policy identity distinct
             // without changing the serialized proxy or global projected map.
-            effective
-                .to_mut()
+            dial_proxy_mut(&mut effective)
                 .dispatch_port_overrides
                 .get_or_insert_with(HashMap::new)
                 .insert(target.port, policy_override);
         }
         if effective.backend_host != target.host || effective.backend_port != target.port {
-            let owned = effective.to_mut();
+            let owned = dial_proxy_mut(&mut effective);
             owned.backend_host = target.host.clone();
             owned.backend_port = target.port;
         }
