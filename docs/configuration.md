@@ -335,6 +335,15 @@ validation sweep builds one screening client per reload rather than one per
 plugin config, so a 30k-proxy full reload finishes well inside the time bulk
 provisioning needs to append another saturated batch.
 
+A control plane with `FERRUM_CP_NAMESPACES=*` publishes a full reload only when
+every namespace can be loaded, because its mesh revision covers the whole store.
+If a poll needs a full reload and one namespace cannot be loaded, all namespaces
+keep their previous config until that namespace is repaired. The control plane
+logs an error that names the namespace. With a list of namespaces, only the
+namespace that cannot be loaded keeps its previous config. The same is true for
+`*` when the Kubernetes controller is enabled or
+`FERRUM_MESH_CONFIG_AUTHORITY_ID` is empty.
+
 In database mode, repeated rejected database deltas use bounded backoff and
 low-cardinality metrics. CP mode retries at its next poll. It exports the
 `ferrum_database_delta_*` metrics but never updates them; there,
