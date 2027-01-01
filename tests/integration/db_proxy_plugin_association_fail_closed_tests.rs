@@ -570,7 +570,14 @@ async fn association_with_a_plugin_targeted_at_another_proxy_is_rejected_everywh
         .expect("proxy-2 stays live");
     assert!(second.plugins.is_empty());
 
-    // The rightful owner is unaffected.
+    // The rightful owner is unaffected, live and in the database.
+    let live_owner = live
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == "proxy-1")
+        .expect("proxy-1 stays live");
+    assert_eq!(live_owner.plugins.len(), 1);
+    assert_eq!(live_owner.plugins[0].plugin_config_id, "plugin-1");
     let owner = store
         .get_proxy("ferrum", "proxy-1")
         .await

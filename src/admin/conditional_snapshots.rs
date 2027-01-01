@@ -6,6 +6,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde_json::json;
+use tracing::error;
 
 use super::audit::{self, AuditActor};
 use super::backup::{
@@ -17,7 +18,8 @@ use super::{AdminState, BackupExportPayload, json_response};
 use crate::config::db_backend::{
     ApiSpecDocumentTooLarge, AtomicBatchGraph, BatchConfigWriteMode, ConditionalNamespaceRestore,
     ConditionalNamespaceSnapshot, DatabaseBackend, NamespacePreconditionFailed,
-    NamespaceSnapshotTooLarge, SnapshotDigest, is_namespace_snapshot_too_large,
+    NamespaceSnapshotTooLarge, SnapshotDataIntegrityError, SnapshotDigest,
+    is_namespace_snapshot_too_large,
 };
 use crate::config::types::{Consumer, PluginConfig, Proxy, Upstream, validate_resource_id};
 
@@ -117,6 +119,61 @@ fn store_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
     // No raw driver errors: they may contain stored credential material.
     super::warn_persistence_failure_redacted("conditional_namespace_operation");
     unavailable()
+}
+
+/// The stored resource that cannot be decoded, when that is why the store
+/// failed. Any other failure, such as an outage, names none.
+fn undecodable_resource(error: &anyhow::Error) -> Option<&SnapshotDataIntegrityError> {
+    error.chain().find_map(|cause| cause.downcast_ref())
+}
+
+/// [`store_error`] for a restore. A stored resource that cannot be decoded gets
+/// the same `500` as without `If-Match`: a retry does not repair it, so it must
+/// not look like an outage.
+///
+/// The store decodes the namespace before the first delete, both for the
+/// precondition and again inside the replacement transaction, which rolls back
+/// on this error. So the body's "NOT deleted" holds for both.
+fn restore_error(namespace: &str, error: &anyhow::Error) -> Response<Full<Bytes>> {
+    let Some(integrity_error) = undecodable_resource(error) else {
+        return store_error(error);
+    };
+    error!(
+        namespace = %namespace,
+        "Conditional restore: aborting — a stored resource cannot be decoded; existing config NOT deleted"
+    );
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &super::restore_data_integrity_body(integrity_error),
+    )
+}
+
+/// [`store_error`] for a conditional backup, which names a stored resource that
+/// cannot be decoded as [`restore_error`] does. Every conditional restore needs
+/// the tag from this backup, so this is where a client meets the resource first.
+fn backup_error(namespace: &str, error: &anyhow::Error) -> Response<Full<Bytes>> {
+    let Some(integrity_error) = undecodable_resource(error) else {
+        return store_error(error);
+    };
+    error!(
+        namespace = %namespace,
+        "Conditional backup: a stored resource cannot be decoded; no namespace ETag issued"
+    );
+    json_response(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        &backup_data_integrity_body(integrity_error),
+    )
+}
+
+/// The `500` body of a conditional backup that a stored resource stops.
+pub(super) fn backup_data_integrity_body(
+    integrity_error: &SnapshotDataIntegrityError,
+) -> serde_json::Value {
+    json!({
+        "error": "Conditional backup aborted: the stored configuration contains a data-integrity error, so no namespace ETag was issued. Repair the identified stored resource before retrying.",
+        "backup_error_details": [super::data_integrity_error_detail(integrity_error)],
+        "failure_class": "data_integrity",
+    })
 }
 
 pub(super) async fn consumer_verification(
@@ -266,7 +323,7 @@ pub(super) async fn backup(
         let snapshot = db
             .load_conditional_namespace_snapshot(namespace)
             .await
-            .map_err(|error| store_error(&error))?;
+            .map_err(|error| backup_error(namespace, &error))?;
         let (body_bytes, tag) =
             serialize_snapshot(state, namespace, &snapshot).map_err(|error| {
                 if is_namespace_snapshot_too_large(&error) {
@@ -305,10 +362,21 @@ pub(super) async fn backup(
             response
         }),
         Err(response) => {
-            let category = if response.status() == StatusCode::BAD_REQUEST {
-                audit::failure_category::VALIDATION_FAILED
-            } else {
-                audit::failure_category::UNAVAILABLE
+            let (category, outcome) = match response.status() {
+                StatusCode::BAD_REQUEST => (
+                    audit::failure_category::VALIDATION_FAILED,
+                    audit::outcome::VALIDATION_FAILED,
+                ),
+                // Recorded like a backup that cannot be serialized: the export
+                // failed although the store answered.
+                StatusCode::INTERNAL_SERVER_ERROR => (
+                    audit::failure_category::UNAVAILABLE,
+                    audit::AuditOutcome::Failure,
+                ),
+                _ => (
+                    audit::failure_category::UNAVAILABLE,
+                    audit::outcome::UNAVAILABLE,
+                ),
             };
             super::audit_backup_failure(
                 state,
@@ -317,11 +385,7 @@ pub(super) async fn backup(
                 request_ctx,
                 resource_filter,
                 category,
-                if response.status() == StatusCode::BAD_REQUEST {
-                    audit::outcome::VALIDATION_FAILED
-                } else {
-                    audit::outcome::UNAVAILABLE
-                },
+                outcome,
             )
             .await;
             Ok(response)
@@ -347,7 +411,7 @@ pub(super) async fn restore(
         .await
     {
         Ok(snapshot) => snapshot,
-        Err(error) => return store_error(&error),
+        Err(error) => return restore_error(namespace, &error),
     };
     let expected = match snapshot.digest() {
         Ok(digest) => digest,
@@ -380,7 +444,7 @@ pub(super) async fn restore(
         namespace_registry,
     };
     if let Err(error) = db.restore_namespace_conditionally(&restore, mode).await {
-        return store_error(&error);
+        return restore_error(namespace, &error);
     }
     let response = json!({"restored": {
         "proxies": payload.proxies.len(),

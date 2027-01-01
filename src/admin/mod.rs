@@ -13220,21 +13220,28 @@ fn restore_recovery_errors(
     errors
 }
 
-/// The `500` body of a restore that stops before any delete because a stored
-/// resource cannot be decoded for the rollback snapshot.
+/// A stored resource that cannot be decoded, as response fields.
 ///
-/// `restore_error_details` repeats the identity in `restore_errors` as fields,
-/// so a client need not parse the text. `resource_id` is left out when it is
-/// unknown. The decode error itself is never sent: it can quote stored values.
-fn restore_data_integrity_body(integrity_error: &SnapshotDataIntegrityError) -> serde_json::Value {
+/// `resource_id` is left out when it is unknown. The decode error itself is
+/// never sent: it can quote stored values.
+fn data_integrity_error_detail(integrity_error: &SnapshotDataIntegrityError) -> serde_json::Value {
     let mut detail = json!({"resource_type": integrity_error.resource_type()});
     if let Some(resource_id) = integrity_error.resource_id() {
         detail["resource_id"] = json!(resource_id);
     }
+    detail
+}
+
+/// The `500` body of a restore, with or without `If-Match`, that stops before
+/// any delete because a stored resource cannot be decoded for the snapshot.
+///
+/// `restore_error_details` repeats the identity in `restore_errors` as fields,
+/// so a client need not parse the text.
+fn restore_data_integrity_body(integrity_error: &SnapshotDataIntegrityError) -> serde_json::Value {
     json!({
         "error": "Restore aborted: the prior configuration contains a data-integrity error and could not be snapshotted for rollback. Existing config was NOT deleted; repair the identified stored resource before retrying.",
         "restore_errors": [integrity_error.to_string()],
-        "restore_error_details": [detail],
+        "restore_error_details": [data_integrity_error_detail(integrity_error)],
         "failure_class": "data_integrity",
     })
 }
@@ -13246,6 +13253,15 @@ pub(crate) fn restore_data_integrity_body_for_test(
     integrity_error: &SnapshotDataIntegrityError,
 ) -> serde_json::Value {
     restore_data_integrity_body(integrity_error)
+}
+
+/// Test-support access to the `500` body of a conditional backup (see
+/// `crate::_test_support`).
+#[doc(hidden)]
+pub(crate) fn conditional_backup_data_integrity_body_for_test(
+    integrity_error: &SnapshotDataIntegrityError,
+) -> serde_json::Value {
+    conditional_snapshots::backup_data_integrity_body(integrity_error)
 }
 
 /// Why an unconditional restore is refused on a store that cannot commit it

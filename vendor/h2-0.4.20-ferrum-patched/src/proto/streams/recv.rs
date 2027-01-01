@@ -413,6 +413,11 @@ impl Recv {
         }
     }
 
+    #[cfg(test)]
+    pub fn buffered_for_test(&self) -> usize {
+        self.buffer.len_for_test()
+    }
+
     /// Transition the stream based on receiving trailers
     pub fn recv_trailers(
         &mut self,
@@ -425,6 +430,13 @@ impl Recv {
         if stream.ensure_content_length_zero().is_err() {
             proto_err!(stream: "recv_trailers: content-length is not zero; stream={:?};",  stream.id);
             return Err(Error::library_reset(stream.id, Reason::PROTOCOL_ERROR));
+        }
+
+        // FERRUM PATCH 003: the body handle is gone, and an early response's
+        // stream can outlive its last handle, so nothing would take these
+        // trailers out of the connection's buffer again.
+        if !stream.is_recv {
+            return Ok(());
         }
 
         let trailers = frame.into_fields();

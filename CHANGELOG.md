@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Small HTTP/2 and gRPC responses cost the gateway less.** Since 1.0.0, each
+  response tracked its own bytes inside the HTTP/2 library, and one that ended
+  before they were written kept its task, set a timer and was woken once more.
+  The connection now does this check, and only after a client takes back
+  flow-control window. `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` still resets a
+  response that waits that long for window.
+
 ### Fixed
 
 - Inbound PROXY protocol: headers that the specification forbids are now refused, and the connection is closed as for any
@@ -18,8 +27,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   header yourself, compare it with [the accepted form](docs/tcp_udp_proxy.md#fail-closed-behavior). `UNKNOWN` lines now
   need exactly one space after `PROXY` too; what follows `UNKNOWN` is still ignored. v2 `LOCAL` headers and datagram
   envelopes are handled as before.
-- SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
-  malformed. It could select a passthrough backend, by its server name or as the default route.
 - **BREAKING: `POST /restore` refuses routes that the database cannot store before it deletes anything (issue #8503).** A
   payload with an exact host and a wildcard host that covers it on the same `listen_path` (`api.example.com` and `*.example.com`)
   passed validation. The restore then cleared the namespace, failed at the import and had to roll back. It now answers
@@ -30,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with conflicting routes. When its import failed, the rollback refused those same routes, so the namespace stayed
   without proxies until someone recovered it by hand. On MongoDB replica sets a proxy with a reference to a missing
   upstream had the same effect.
+- SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
+  malformed. It could select a passthrough backend, by its server name or as the default route.
+- Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
+  same `500` as a restore without `If-Match`, with `failure_class: "data_integrity"` and `restore_error_details`, and
+  deletes nothing. `GET /backup?conditional=true`, which issues the tag for such a restore, also answers `500` then and
+  names the resource in the new field `backup_error_details`. Both answered `503` before, like an unavailable database. If
+  your client retries on `503`, note that a retry does not help here: repair the named resource. An unavailable database
+  still answers `503`. See
+  [Conditional snapshots and restore](docs/admin_backup_restore.md#conditional-snapshots-and-restore).
 
 ## [1.7.0] - 2026-12-31
 

@@ -127,6 +127,11 @@ impl Store {
     }
 
     #[allow(clippy::blocks_in_conditions)]
+    #[cfg(test)]
+    pub fn len_for_test(&self) -> usize {
+        self.slab.len()
+    }
+
     pub(crate) fn for_each<F>(&mut self, mut f: F)
     where
         F: FnMut(Ptr),
@@ -401,7 +406,7 @@ impl<'a> Ptr<'a> {
     /// Remove the stream from the store
     pub fn remove(self) -> StreamId {
         // The stream must have been unlinked before this point
-        debug_assert!(!self.store.ids.contains_key(&self.key.stream_id));
+        debug_assert!(!self.is_linked());
 
         // Remove the stream state
         let stream = self.store.slab.remove(self.key.index.0 as usize);
@@ -413,9 +418,19 @@ impl<'a> Ptr<'a> {
     ///
     /// This will effectively remove the stream as far as the H2 protocol is
     /// concerned.
+    ///
+    /// FERRUM PATCH 003: a stream that is already unlinked can come here again,
+    /// and a late frame may have given its id a new entry by then. That one
+    /// stays.
     pub fn unlink(&mut self) {
-        let id = self.key.stream_id;
-        self.store.ids.swap_remove(&id);
+        if self.is_linked() {
+            let id = self.key.stream_id;
+            self.store.ids.swap_remove(&id);
+        }
+    }
+
+    fn is_linked(&self) -> bool {
+        self.store.ids.get(&self.key.stream_id) == Some(&self.key.index)
     }
 }
 
@@ -470,5 +485,34 @@ impl<'a> VacantEntry<'a> {
         self.ids.insert(index);
 
         Key { index, stream_id }
+    }
+}
+
+#[cfg(test)]
+mod ferrum_assigned_capacity_store_tests {
+    use super::*;
+
+    /// A late frame for a forgotten stream gives its id a new entry, while the
+    /// old one can still wait in a queue. Cleaning up the old one must leave the
+    /// new one known.
+    #[test]
+    fn a_stale_entry_does_not_unlink_the_new_one_with_its_id() {
+        let id = StreamId::from(1);
+        let mut store = Store::new();
+        let mut old = store.insert(id, Stream::new(id, 0, 0));
+        old.unlink();
+        let old = old.key();
+        let new = store.insert(id, Stream::new(id, 0, 0)).key();
+
+        let mut stale = store.resolve(old);
+        stale.unlink();
+        stale.remove();
+        assert_eq!(store.find_mut(&id).map(|stream| stream.key()), Some(new));
+        assert_eq!(store.len_for_test(), 1);
+
+        // With the `unstable` feature, a store must be empty when dropped.
+        let mut new = store.resolve(new);
+        new.unlink();
+        new.remove();
     }
 }

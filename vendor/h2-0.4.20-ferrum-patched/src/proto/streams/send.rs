@@ -1,6 +1,7 @@
+use super::prioritize::StallCheck;
 use super::{
-    store, Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Store,
-    Stream, StreamId, StreamIdOverflow, WindowSize,
+    store, Buffer, BufferStatus, Codec, Config, Counts, Frame, Prioritize, Prioritized, Recv,
+    Store, Stream, StreamId, StreamIdOverflow, WindowSize,
 };
 use crate::codec::UserError;
 use crate::frame::{self, Reason};
@@ -11,6 +12,7 @@ use tokio::io::AsyncWrite;
 
 use std::cmp::Ordering;
 use std::io;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 /// Manages state transitions related to outbound frames.
@@ -294,6 +296,18 @@ impl Send {
         self.prioritize.schedule_send(stream, task);
     }
 
+    /// FERRUM PATCH 003: gives a stream that owes an early reset its turn in
+    /// `Prioritize::pop_frame`, and leaves it open until then.
+    pub fn schedule_early_reset(
+        &mut self,
+        stream: &mut store::Ptr,
+        counts: &mut Counts,
+        task: &mut Option<Waker>,
+    ) {
+        self.prioritize.reclaim_reserved_capacity(stream, counts);
+        self.prioritize.schedule_send(stream, task);
+    }
+
     pub fn send_data<B>(
         &mut self,
         frame: frame::Data<B>,
@@ -349,13 +363,15 @@ impl Send {
         buffer: &mut Buffer<Frame<B>>,
         store: &mut Store,
         counts: &mut Counts,
+        recv: &mut Recv,
         dst: &mut Codec<T, Prioritized<B>>,
     ) -> io::Result<BufferStatus>
     where
         T: AsyncWrite + Unpin,
         B: Buf,
     {
-        self.prioritize.buffer_pending(buffer, store, counts, dst)
+        self.prioritize
+            .buffer_pending(buffer, store, counts, recv, dst)
     }
 
     pub fn reclaim_written_frame<T, B>(
@@ -423,15 +439,27 @@ impl Send {
     }
 
     // FERRUM PATCH 003: atomic snapshot of `(buffered_send_data, assigned_send_window)`
-    // under the streams lock. Once h2 moves DATA from `pending_send` into the codec
-    // (debiting `send_flow`), `buffered_send_data` drops to 0 even if the codec
+    // under the streams lock, and whether one of the stream's DATA frames is
+    // still being written by the codec. Once h2 moves DATA from `pending_send`
+    // into the codec (debiting `send_flow`), `buffered_send_data` drops to 0 even if the codec
     // chains the last frame under transport backpressure. Queued DATA is blocked on
     // flow control only while `buffered_send_data > 0 && assigned_send_window == 0`.
-    pub fn queued_send_state(&self, stream: &mut store::Ptr) -> (usize, WindowSize) {
+    pub fn queued_send_state(&self, stream: &mut store::Ptr) -> (usize, WindowSize, bool) {
         (
             stream.buffered_send_data,
             stream.send_flow.available().as_size(),
+            self.prioritize.is_in_flight(stream.key()),
         )
+    }
+
+    // FERRUM PATCH 003: see `Prioritize::request_stall_check_after_in_flight`.
+    pub fn request_stall_check_after_in_flight(&mut self) {
+        self.prioritize.request_stall_check_after_in_flight();
+    }
+
+    // FERRUM PATCH 003: see `Prioritize::stall_check`.
+    pub fn stall_check(&self) -> Arc<StallCheck> {
+        self.prioritize.stall_check()
     }
 
     pub fn poll_reset(
@@ -556,6 +584,9 @@ impl Send {
                     tracing::trace!("decrementing all windows; dec={}", dec);
 
                     let mut total_reclaimed = 0;
+                    // FERRUM PATCH 003: whether that leaves DATA already queued
+                    // without window to cover it.
+                    let mut uncovered = false;
                     store.try_for_each(|mut stream| {
                         let stream = &mut *stream;
 
@@ -611,12 +642,20 @@ impl Send {
                             stream.send_flow
                         );
 
+                        uncovered |= stream.is_send_uncovered();
+
                         // TODO: Should this notify the producer when the capacity
                         // of a stream is reduced? Maybe it should if the capacity
                         // is reduced to zero, allowing the producer to stop work.
 
                         Ok::<_, proto::Error>(())
                     })?;
+
+                    // FERRUM PATCH 003: no producer is woken for this, so tell
+                    // the connection.
+                    if uncovered {
+                        self.prioritize.request_stall_check();
+                    }
 
                     self.prioritize
                         .assign_connection_capacity(total_reclaimed, store, counts);
