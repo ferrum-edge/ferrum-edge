@@ -112,8 +112,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same `durable` value as before. `GET /consumers/{id}/verification` has `verification_error_details`. A corrupt
   namespace registry record is named with the type `namespace`, also by a restore whose body has `namespace_registry`,
   which reported `failure_class: "connectivity"`. A stored value that the SQL driver itself cannot decode, such as text
-  in SQLite that is not valid UTF-8, now counts as well, on these answers and on every restore and conditional backup; only
-  a registry record and a verified consumer then have an id. An unavailable database still answers `503`. See
+  in SQLite that is not valid UTF-8, now counts as well, on these answers and on every restore and conditional backup. When
+  that fails the whole query, no row gives an id, so only a registry record and a verified consumer have one. An
+  unavailable database still answers `503`. See
   [Undecodable stored resources](docs/deployment_mutations.md#undecodable-stored-resources).
 
 ## [1.7.0] - 2026-12-31
