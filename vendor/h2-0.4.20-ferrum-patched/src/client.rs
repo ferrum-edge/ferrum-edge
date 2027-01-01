@@ -1332,6 +1332,12 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
     B: Buf,
 {
+    /// FERRUM PATCH 005 test hook: whether the codec holds a large read buffer.
+    #[cfg(test)]
+    pub(crate) fn holds_large_read_buf(&self) -> bool {
+        self.inner.holds_large_read_buf()
+    }
+
     /// FERRUM PATCH test hook: the codec's write-buffer state.
     #[cfg(test)]
     pub(crate) fn write_buf_state(&self) -> (usize, bool) {
