@@ -2509,6 +2509,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/NamespaceBoundedGlobalRoute"
+        "500":
+          description: The metrics document could not be rendered.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /metrics/runtime:
     get:

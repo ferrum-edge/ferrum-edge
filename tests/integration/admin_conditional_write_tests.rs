@@ -4445,6 +4445,7 @@ async fn mongo_replica_set_conditional_restore_checks_state_and_lease_in_transac
     .await;
     assert_mongo_orphaned_spec_refused(db.clone(), &raw).await;
     assert_mongo_deployment_raw_preservation(db.clone(), &raw).await;
+    assert_mongo_bulk_change_records(db.as_ref(), &raw).await;
     assert_tls_record_conditional_writes(db.clone()).await;
     let locks = raw.collection::<mongodb::bson::Document>("config_admission_locks");
     assert_restore_renewal_and_fencing(db.clone(), move |namespace, ttl| {
@@ -6288,6 +6289,96 @@ async fn add_hand_added_deployment_association(base: &str, namespace: &str, prox
     )
     .await;
     assert_eq!(updated.status, 200, "{}", updated.body);
+}
+
+/// The replica-set bulk writes reserve their change sequences in one step. The
+/// records must still be one per resource, in write order, on consecutive
+/// sequences that end at the counter, so the next write continues after them.
+async fn assert_mongo_bulk_change_records(db: &dyn DatabaseBackend, raw: &mongodb::Database) {
+    use futures_util::TryStreamExt;
+    use mongodb::bson::{Document, doc};
+
+    let mode = ferrum_edge::config::db_backend::BatchConfigWriteMode::Admission;
+    let namespace = format!("bulk-changes-{}", uuid::Uuid::new_v4().simple());
+    let ids: Vec<String> = (0..25)
+        .rev()
+        .map(|index| format!("up-{index:02}"))
+        .collect();
+    let upstreams: Vec<ferrum_edge::config::types::Upstream> = ids
+        .iter()
+        .map(|id| {
+            serde_json::from_value(json!({
+                "id": id,
+                "namespace": &namespace,
+                "targets": [{"host": "backend.example.com", "port": 8080}]
+            }))
+            .unwrap()
+        })
+        .collect();
+    // This database belongs to the test, so nothing else moves the counter.
+    let counters = raw.collection::<Document>("config_change_counters");
+    let counter = || async {
+        counters
+            .find_one(doc! { "_id": "global" })
+            .await
+            .unwrap()
+            .expect("change counter")
+            .get_i64("sequence")
+            .unwrap()
+    };
+    let before = counter().await;
+    assert_eq!(
+        db.batch_create_upstreams(&upstreams, &mode).await.unwrap(),
+        ids.len()
+    );
+    db.delete_all_resources(&namespace, &mode).await.unwrap();
+
+    let records: Vec<Document> = raw
+        .collection::<Document>("config_changes")
+        .find(doc! { "namespace": &namespace })
+        .sort(doc! { "sequence": 1 })
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let logged = |records: &[Document]| -> Vec<(String, String)> {
+        records
+            .iter()
+            .map(|record| {
+                assert_eq!(record.get_str("resource_type").unwrap(), "upstream");
+                (
+                    record.get_str("operation").unwrap().to_string(),
+                    record.get_str("resource_id").unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(records.len(), 2 * ids.len());
+    let (created, deleted) = records.split_at(ids.len());
+    let expected: Vec<_> = ids
+        .iter()
+        .map(|id| ("upsert".to_string(), id.clone()))
+        .collect();
+    assert_eq!(logged(created), expected);
+    let mut tombstones = logged(deleted);
+    tombstones.sort();
+    let mut expected: Vec<_> = ids
+        .iter()
+        .map(|id| ("delete".to_string(), id.clone()))
+        .collect();
+    expected.sort();
+    assert_eq!(tombstones, expected);
+
+    let sequences: Vec<i64> = records
+        .iter()
+        .map(|record| record.get_i64("sequence").unwrap())
+        .collect();
+    // The first record comes after every sequence a poller can already hold,
+    // and the last one is the counter.
+    let expected: Vec<i64> = (before + 1..=before + 2 * ids.len() as i64).collect();
+    assert_eq!(sequences, expected);
+    assert_eq!(counter().await, *expected.last().unwrap());
 }
 
 /// MongoDB can retain a spec after a partial/out-of-band proxy deletion. SQL's

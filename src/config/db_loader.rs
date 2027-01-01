@@ -541,6 +541,70 @@ fn demote_row_decode_rejection(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+thread_local! {
+    /// Route buckets write transactions read on this thread, so a test can
+    /// prove a bulk insert does not read one per proxy. Thread-local so
+    /// parallel tests cannot perturb the count.
+    static ROUTE_BUCKET_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of route buckets write transactions read on the calling thread since
+/// it started.
+#[doc(hidden)]
+pub fn route_bucket_reads_for_test() -> u64 {
+    ROUTE_BUCKET_READS.with(std::cell::Cell::get)
+}
+
+/// The hosts already routed in one `(namespace, listen_port, listen_path)`
+/// bucket, for a bulk insert that checks many proxies against it.
+///
+/// [`Self::overlaps`] answers what [`crate::config::types::hosts_overlap`]
+/// against each routed proxy in turn would, without walking all of them for a
+/// plain hostname.
+#[derive(Default)]
+struct RouteBucketHosts {
+    /// A routed proxy has no hosts, so it takes every host.
+    catch_all: bool,
+    hosts: HashSet<String>,
+    /// The `*.` entries of `hosts`.
+    wildcards: Vec<String>,
+}
+
+impl RouteBucketHosts {
+    fn add(&mut self, hosts: Vec<String>) {
+        self.catch_all |= hosts.is_empty();
+        for host in hosts {
+            if host.starts_with("*.") && !self.hosts.contains(&host) {
+                self.wildcards.push(host.clone());
+            }
+            self.hosts.insert(host);
+        }
+    }
+
+    fn overlaps(&self, hosts: &[String]) -> bool {
+        use crate::config::types::wildcard_matches;
+
+        if self.catch_all {
+            return true;
+        }
+        if hosts.is_empty() {
+            return !self.hosts.is_empty();
+        }
+        hosts.iter().any(|host| {
+            self.hosts.contains(host)
+                || self
+                    .wildcards
+                    .iter()
+                    .any(|wildcard| wildcard_matches(wildcard, host))
+                || (host.starts_with("*.")
+                    && self
+                        .hosts
+                        .iter()
+                        .any(|routed| wildcard_matches(host, routed)))
+        })
+    }
+}
+
 /// The JSON text columns of one `consumers` row.
 struct ConsumerJsonColumns {
     labels: String,
@@ -1384,6 +1448,7 @@ impl DatabaseStore {
         listen_path: Option<&str>,
         exclude_id: Option<&str>,
     ) -> Result<Vec<AnyRow>, anyhow::Error> {
+        ROUTE_BUCKET_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
         let sql = self.listen_path_candidate_sql(listen_port, listen_path, exclude_id);
         let mut query = sqlx::query(&sql).bind(namespace);
         if let Some(port) = listen_port {
@@ -1411,23 +1476,13 @@ impl DatabaseStore {
         }
 
         for row in rows {
-            // Defense in depth against case-/accent-insensitive collations on
-            // pre-existing MySQL schemas: verify byte-exact path equality before
-            // treating a candidate row as a collision.
-            if let Some(expected_path) = listen_path {
-                let existing_path = optional_utf8_text_column(row, "listen_path")?;
-                if existing_path.as_deref() != Some(expected_path) {
-                    continue;
-                }
+            if !Self::listen_path_row_matches(listen_path, row)? {
+                continue;
             }
             if listen_path.is_some() && hosts.is_empty() {
                 return Ok(false);
             }
-            let existing_hosts_raw = required_utf8_text_column(row, "hosts")?;
-            let existing_hosts: Vec<String> = config_decode::from_json_str(&existing_hosts_raw)
-                .map_err(|error| {
-                    anyhow::anyhow!("failed to parse hosts JSON during uniqueness check: {error}")
-                })?;
+            let existing_hosts = Self::listen_path_row_hosts(row)?;
 
             if crate::config::types::hosts_overlap(hosts, &existing_hosts) {
                 return Ok(false);
@@ -1435,6 +1490,29 @@ impl DatabaseStore {
         }
 
         Ok(true)
+    }
+
+    /// Whether a candidate row really has `listen_path`.
+    ///
+    /// Defense in depth against case-/accent-insensitive collations on
+    /// pre-existing MySQL schemas: verify byte-exact path equality before
+    /// treating a candidate row as a collision.
+    fn listen_path_row_matches(
+        listen_path: Option<&str>,
+        row: &AnyRow,
+    ) -> Result<bool, anyhow::Error> {
+        let Some(expected_path) = listen_path else {
+            return Ok(true);
+        };
+        let existing_path = optional_utf8_text_column(row, "listen_path")?;
+        Ok(existing_path.as_deref() == Some(expected_path))
+    }
+
+    fn listen_path_row_hosts(row: &AnyRow) -> Result<Vec<String>, anyhow::Error> {
+        let hosts = required_utf8_text_column(row, "hosts")?;
+        config_decode::from_json_str(&hosts).map_err(|error| {
+            anyhow::anyhow!("failed to parse hosts JSON during uniqueness check: {error}")
+        })
     }
 
     async fn lock_proxy_route_bucket_tx(
@@ -2036,6 +2114,20 @@ impl DatabaseStore {
             return Ok(());
         }
 
+        self.lock_and_check_route_bucket_tx(tx, proxy, exclude_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Lock the route bucket of a non-stream proxy, refuse the proxy if it
+    /// conflicts with a stored one, and return the bucket's candidate rows.
+    /// The lock is held until the transaction ends.
+    async fn lock_and_check_route_bucket_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        proxy: &Proxy,
+        exclude_id: Option<&str>,
+    ) -> Result<Vec<AnyRow>, anyhow::Error> {
         let listen_path = proxy.listen_path.as_deref();
         self.lock_proxy_route_bucket_tx(tx, &proxy.namespace, listen_path)
             .await?;
@@ -2051,8 +2143,21 @@ impl DatabaseStore {
         if !Self::listen_path_rows_are_unique(listen_path, &proxy.hosts, &rows)? {
             anyhow::bail!(PROXY_ROUTE_CONFLICT_ERROR);
         }
+        Ok(rows)
+    }
 
-        Ok(())
+    /// The hosts that `rows` already route on `listen_path`.
+    fn route_bucket_hosts(
+        listen_path: Option<&str>,
+        rows: &[AnyRow],
+    ) -> Result<RouteBucketHosts, anyhow::Error> {
+        let mut bucket = RouteBucketHosts::default();
+        for row in rows {
+            if Self::listen_path_row_matches(listen_path, row)? {
+                bucket.add(Self::listen_path_row_hosts(row)?);
+            }
+        }
+        Ok(bucket)
     }
 
     async fn delete_consumer_credential_index_tx(
@@ -8276,12 +8381,12 @@ impl DatabaseStore {
             let retained_sequence: i64 = row.try_get("retained_sequence")?;
             let retained_sequence = retained_sequence.max(0) as u64;
             if after_sequence < retained_sequence {
-                anyhow::bail!(
-                    "config change cursor {} for namespace {:?} is behind retained sequence {}",
-                    after_sequence,
-                    namespace,
-                    retained_sequence
-                );
+                return Err(crate::config::db_backend::ChangeLogCursorUnusable::error(
+                    format!(
+                        "config change cursor {after_sequence} for namespace {namespace:?} is behind \
+                     retained sequence {retained_sequence}"
+                    ),
+                ));
             }
         }
         Ok(())
@@ -8329,11 +8434,12 @@ impl DatabaseStore {
                 });
             }
             if changes.len() >= max_rows {
-                anyhow::bail!(
-                    "config change batch for namespace {:?} reached limit {}; forcing full reload",
-                    namespace,
-                    max_rows
-                );
+                return Err(crate::config::db_backend::ChangeLogCursorUnusable::error(
+                    format!(
+                        "config change batch for namespace {namespace:?} reached limit {max_rows}; \
+                     forcing full reload"
+                    ),
+                ));
             }
             if page_len < page_rows {
                 break;
@@ -8563,34 +8669,21 @@ impl DatabaseStore {
         operation: &str,
     ) -> Result<(), anyhow::Error> {
         self.lock_config_change_sequence_tx(tx, namespace).await?;
-        self.insert_config_change_row_tx(tx, namespace, resource_type, resource_id, operation)
-            .await
-    }
-
-    /// Insert one change row WITHOUT taking the namespace change-sequence
-    /// lock.
-    ///
-    /// Only for callers that already hold [`Self::lock_config_change_sequences_tx`]
-    /// for `namespace` in this transaction (the batch insert helpers, whose
-    /// callers lock every item's namespace in sorted order first). Re-taking
-    /// the lock per row cost an upsert plus `SELECT ... FOR UPDATE` (or an
-    /// SQLite `UPDATE`) for every one of up to thousands of rows (issue
-    /// #7209). Everyone else uses [`Self::record_config_change_tx`].
-    async fn insert_config_change_row_tx(
-        &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        namespace: &str,
-        resource_type: &str,
-        resource_id: &str,
-        operation: &str,
-    ) -> Result<(), anyhow::Error> {
         self.insert_config_change_rows_tx(tx, resource_type, operation, &[(namespace, resource_id)])
             .await
     }
 
-    /// [`Self::insert_config_change_row_tx`] for several `(namespace,
-    /// resource_id)` pairs, under the same lock requirement. Rows take their
-    /// sequence in slice order.
+    /// Insert one change row per `(namespace, resource_id)` pair WITHOUT taking
+    /// the namespace change-sequence lock. Rows take their sequence in slice
+    /// order.
+    ///
+    /// Only for callers that already hold [`Self::lock_config_change_sequences_tx`]
+    /// for every namespace in this transaction: the batch insert helpers, whose
+    /// callers lock every item's namespace in sorted order first, and the
+    /// namespace clear and rename. Re-taking the lock per row cost an upsert
+    /// plus `SELECT ... FOR UPDATE` (or an SQLite `UPDATE`) for every one of up
+    /// to thousands of rows (issue #7209). Everyone else uses
+    /// [`Self::record_config_change_tx`].
     async fn insert_config_change_rows_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
@@ -8987,6 +9080,15 @@ impl DatabaseStore {
         Ok(count)
     }
 
+    /// The rows one proxy's route can conflict with share this key.
+    fn route_bucket_key(proxy: &Proxy) -> (&str, Option<u16>, Option<&str>) {
+        (
+            proxy.namespace.as_str(),
+            proxy.listen_port,
+            proxy.listen_path.as_deref(),
+        )
+    }
+
     /// Insert one chunk of proxies into a caller-owned transaction, without
     /// their plugin associations.
     ///
@@ -9005,11 +9107,55 @@ impl DatabaseStore {
     ) -> Result<(), anyhow::Error> {
         let insert_sql = self.q(Self::PROXY_INSERT_SQL);
 
+        // The same decision as `ensure_proxy_route_unique_tx` per proxy, but
+        // each route bucket is locked and read once. Many proxies commonly
+        // share one path and differ by host, and re-reading the bucket for
+        // each of them made a large import quadratic. A bucket's hosts are kept
+        // only while a later proxy of this chunk still needs them, so a chunk
+        // of proxies on distinct paths keeps none.
+        let mut route_buckets: HashMap<_, (usize, Option<RouteBucketHosts>)> = HashMap::new();
         for proxy in proxies {
-            // A replayed snapshot may hold routes that already conflicted.
-            if !mode.replays_snapshot() {
-                self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
-                    .await?;
+            // A replayed snapshot may hold routes that already conflicted, so
+            // its proxies are in no bucket and are not checked.
+            if !mode.replays_snapshot() && !proxy.effective_scheme().is_stream() {
+                route_buckets
+                    .entry(Self::route_bucket_key(proxy))
+                    .or_default()
+                    .0 += 1;
+            }
+        }
+
+        for proxy in proxies {
+            // A stream proxy and a replayed proxy are in no bucket.
+            if let Some((remaining, bucket)) = route_buckets.get_mut(&Self::route_bucket_key(proxy))
+                && !proxy.effective_scheme().is_stream()
+            {
+                *remaining -= 1;
+                match bucket {
+                    Some(hosts) => {
+                        if hosts.overlaps(&proxy.hosts) {
+                            anyhow::bail!(PROXY_ROUTE_CONFLICT_ERROR);
+                        }
+                    }
+                    None => {
+                        let rows = self
+                            .lock_and_check_route_bucket_tx(&mut *tx, proxy, None)
+                            .await?;
+                        if *remaining > 0 {
+                            *bucket = Some(Self::route_bucket_hosts(
+                                proxy.listen_path.as_deref(),
+                                &rows,
+                            )?);
+                        }
+                    }
+                }
+                // Only read again after this proxy's insert succeeded: any
+                // failure below abandons the transaction and this map with it.
+                if *remaining == 0 {
+                    *bucket = None;
+                } else if let Some(hosts) = bucket {
+                    hosts.add(proxy.hosts.clone());
+                }
             }
 
             let circuit_breaker_json = proxy
@@ -9137,18 +9283,14 @@ impl DatabaseStore {
                 .execute(&mut **tx)
                 .await?;
 
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &proxy.namespace,
-                "proxy",
-                &proxy.id,
-                "upsert",
-            )
-            .await?;
             touched_namespaces.insert(proxy.namespace.clone());
         }
-
-        Ok(())
+        let changes: Vec<(&str, &str)> = proxies
+            .iter()
+            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+            .collect();
+        self.insert_config_change_rows_tx(&mut *tx, "proxy", "upsert", &changes)
+            .await
     }
 
     pub async fn batch_attach_proxy_plugins(
@@ -9209,7 +9351,8 @@ impl DatabaseStore {
         let touch_proxy_sql =
             self.q("UPDATE proxies SET updated_at = ? WHERE id = ? AND namespace = ?");
         let mut seen = HashSet::new();
-        let mut touched_proxies: HashSet<(&str, &str)> = HashSet::new();
+        // `(namespace, id)`, ordered so the change log does not depend on hashing.
+        let mut touched_proxies: BTreeSet<(&str, &str)> = BTreeSet::new();
         for proxy in proxies {
             for assoc in &proxy.plugins {
                 // Proxy and plugin-config ids are unique per namespace only, so
@@ -9237,22 +9380,23 @@ impl DatabaseStore {
                     .bind(&assoc.plugin_config_id)
                     .execute(&mut **tx)
                     .await?;
-                touched_proxies.insert((proxy.id.as_str(), proxy.namespace.as_str()));
+                touched_proxies.insert((proxy.namespace.as_str(), proxy.id.as_str()));
                 touched_namespaces.insert(proxy.namespace.clone());
             }
         }
         if !touched_proxies.is_empty() {
             let touch_ts = crate::time_compat::UtcTimestamp::now().to_rfc3339();
-            for (proxy_id, namespace) in touched_proxies {
+            for (namespace, proxy_id) in &touched_proxies {
                 sqlx::query(&touch_proxy_sql)
                     .bind(&touch_ts)
-                    .bind(proxy_id)
-                    .bind(namespace)
+                    .bind(*proxy_id)
+                    .bind(*namespace)
                     .execute(&mut **tx)
                     .await?;
-                self.insert_config_change_row_tx(&mut *tx, namespace, "proxy", proxy_id, "upsert")
-                    .await?;
             }
+            let changes: Vec<(&str, &str)> = touched_proxies.into_iter().collect();
+            self.insert_config_change_rows_tx(&mut *tx, "proxy", "upsert", &changes)
+                .await?;
         }
         Ok(())
     }
@@ -9483,6 +9627,9 @@ impl DatabaseStore {
             "INSERT INTO proxy_plugins (namespace, proxy_id, plugin_config_id) VALUES (?, ?, ?)",
         );
 
+        // Each proxy that gains an association, once, in first-seen order.
+        let mut attached_proxies: Vec<(&str, &str)> = Vec::new();
+        let mut attached_proxies_seen: HashSet<(&str, &str)> = HashSet::new();
         for pc in configs {
             let config_json = serde_json::to_string(&pc.config)?;
             let scope_str = match pc.scope {
@@ -9513,27 +9660,20 @@ impl DatabaseStore {
                     .bind(&pc.id)
                     .execute(&mut **tx)
                     .await?;
-                self.insert_config_change_row_tx(
-                    &mut *tx,
-                    &pc.namespace,
-                    "proxy",
-                    proxy_id,
-                    "upsert",
-                )
-                .await?;
+                if attached_proxies_seen.insert((pc.namespace.as_str(), proxy_id)) {
+                    attached_proxies.push((pc.namespace.as_str(), proxy_id));
+                }
             }
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &pc.namespace,
-                "plugin_config",
-                &pc.id,
-                "upsert",
-            )
-            .await?;
             touched_namespaces.insert(pc.namespace.clone());
         }
-
-        Ok(())
+        self.insert_config_change_rows_tx(&mut *tx, "proxy", "upsert", &attached_proxies)
+            .await?;
+        let changes: Vec<(&str, &str)> = configs
+            .iter()
+            .map(|pc| (pc.namespace.as_str(), pc.id.as_str()))
+            .collect();
+        self.insert_config_change_rows_tx(&mut *tx, "plugin_config", "upsert", &changes)
+            .await
     }
 
     /// Batch-create multiple upstreams, chunked into transactions of
@@ -9643,18 +9783,14 @@ impl DatabaseStore {
                 .bind(upstream.updated_at.to_rfc3339())
                 .execute(&mut **tx)
                 .await?;
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &upstream.namespace,
-                "upstream",
-                &upstream.id,
-                "upsert",
-            )
-            .await?;
             touched_namespaces.insert(upstream.namespace.clone());
         }
-
-        Ok(())
+        let changes: Vec<(&str, &str)> = upstreams
+            .iter()
+            .map(|upstream| (upstream.namespace.as_str(), upstream.id.as_str()))
+            .collect();
+        self.insert_config_change_rows_tx(&mut *tx, "upstream", "upsert", &changes)
+            .await
     }
 
     /// Persist an entire validated batch graph in one transaction.
@@ -10134,20 +10270,15 @@ impl DatabaseStore {
         // Every row below is in this one namespace: take its change-sequence
         // lock once instead of once per deleted resource (issue #7209).
         self.lock_config_change_sequence_tx(tx, namespace).await?;
-        for id in proxy_ids {
-            self.insert_config_change_row_tx(tx, namespace, "proxy", &id, "delete")
-                .await?;
-        }
-        for id in plugin_config_ids {
-            self.insert_config_change_row_tx(tx, namespace, "plugin_config", &id, "delete")
-                .await?;
-        }
-        for id in consumer_ids {
-            self.insert_config_change_row_tx(tx, namespace, "consumer", &id, "delete")
-                .await?;
-        }
-        for id in upstream_ids {
-            self.insert_config_change_row_tx(tx, namespace, "upstream", &id, "delete")
+        for (resource_type, ids) in [
+            ("proxy", &proxy_ids),
+            ("plugin_config", &plugin_config_ids),
+            ("consumer", &consumer_ids),
+            ("upstream", &upstream_ids),
+        ] {
+            let changes: Vec<(&str, &str)> =
+                ids.iter().map(|id| (namespace, id.as_str())).collect();
+            self.insert_config_change_rows_tx(tx, resource_type, "delete", &changes)
                 .await?;
         }
         self.compact_config_changes_tx(tx, namespace).await?;
@@ -11552,6 +11683,7 @@ impl DatabaseStore {
         // an `upsert` under the new one. Historical `config_changes` rows and
         // the old name's `config_change_retention` floor stay put — the
         // tombstones we just wrote live under the old name and still need it.
+        // The caller holds the change-sequence locks of both names.
         for (resource_type, table) in [
             ("proxy", "proxies"),
             ("consumer", "consumers"),
@@ -11562,10 +11694,10 @@ impl DatabaseStore {
             let ids = self
                 .select_resource_ids_tx(tx, table, new_name, None, false)
                 .await?;
-            for id in ids {
-                self.record_config_change_tx(tx, current_name, resource_type, &id, "delete")
-                    .await?;
-                self.record_config_change_tx(tx, new_name, resource_type, &id, "upsert")
+            for (namespace, operation) in [(current_name, "delete"), (new_name, "upsert")] {
+                let changes: Vec<(&str, &str)> =
+                    ids.iter().map(|id| (namespace, id.as_str())).collect();
+                self.insert_config_change_rows_tx(tx, resource_type, operation, &changes)
                     .await?;
             }
         }

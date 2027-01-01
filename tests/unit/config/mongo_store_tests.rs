@@ -881,7 +881,7 @@ fn hand_written_config_change_docs_reserve_the_sequence_from_the_counter() {
     for marker in [
         "        async fn next_config_change_sequence(&self)",
         "        async fn reserve_config_change_sequences(",
-        "        async fn next_config_change_sequence_in_session(",
+        "        async fn reserve_config_change_sequences_in_session(",
     ] {
         let allocator = mongo_fn_body(marker);
         assert!(
@@ -3360,4 +3360,69 @@ fn every_change_recording_transaction_compacts_after_its_commit() {
     }
     assert!(transactions > 20, "found only {transactions} transactions");
     assert_eq!(without_compaction, NO_CHANGE_RECORDS);
+}
+
+/// The change-record counter is one document for the whole deployment, and a
+/// transaction that touched it keeps it write-locked. Every bulk write must
+/// reserve its sequences in one update per resource kind, never per resource.
+#[test]
+fn transactional_bulk_writes_record_their_changes_in_batches() {
+    let recorder = mongo_fn_body("        async fn record_config_changes_batch_in_session(");
+    assert_eq!(recorder.matches(".await?").count(), 2, "{recorder}");
+    assert!(
+        recorder.contains("reserve_config_change_sequences_in_session(session, changes.len())")
+    );
+    assert!(recorder.contains(".insert_many(docs)"));
+    // One reservation for all, and documents built one chunk at a time.
+    assert!(
+        recorder.find("reserve_config_change_sequences_in_session(")
+            < recorder.find("in changes.chunks(MONGO_CHANGE_RECORD_CHUNK_SIZE)")
+    );
+
+    // A trust bundle and an unchanged deployment are one record each and keep
+    // the single form.
+    for (marker, batches, singles) in [
+        (
+            "        async fn write_atomic_batch_graph_in_session(",
+            4,
+            1,
+        ),
+        (
+            "        async fn attach_proxy_scoped_plugin_configs_in_session(",
+            1,
+            0,
+        ),
+        ("        async fn mutate_deployment_in_session(", 1, 1),
+        (
+            "        async fn rename_namespace_documents_in_session(",
+            2,
+            2,
+        ),
+        (
+            "        async fn delete_all_namespace_resources_in_session(",
+            1,
+            0,
+        ),
+        (
+            "        async fn batch_create_proxies_without_plugins(",
+            1,
+            0,
+        ),
+        ("        async fn batch_create_consumers(", 1, 0),
+        ("        async fn batch_create_plugin_configs(", 1, 0),
+        ("        async fn batch_create_upstreams(", 1, 0),
+    ] {
+        let body = mongo_fn_body(marker);
+        assert_eq!(
+            body.matches("record_config_changes_batch_in_session(")
+                .count(),
+            batches,
+            "{marker}"
+        );
+        assert_eq!(
+            body.matches("record_config_change_in_session(").count(),
+            singles,
+            "{marker}"
+        );
+    }
 }

@@ -15,6 +15,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The connection now does this check, and only after a client takes back
   flow-control window. `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` still resets a
   response that waits that long for window.
+- **Large configuration writes send fewer statements to a SQL database.** `POST /batch`, a restore, a namespace rename
+  and clearing a namespace now record their changes for the gateways in groups of up to 180 rows. Before, most resources
+  cost two or more extra statements: clearing a namespace of 30,000 resources sent about 60,000 of them and now sends
+  about 170. When several plugins of one batch name the same proxy in `proxy_id`, the proxy is recorded once for each
+  group of up to 1,000 plugins, instead of once per plugin. What the gateways load does not change. PostgreSQL, MySQL
+  and SQLite only.
+- **Large configuration writes to a MongoDB replica set make fewer round trips.** `POST /batch`, a restore, a namespace
+  rename, clearing a namespace and a guarded (`deployment-v1`) change of an API spec deployment now record their changes
+  for the gateways in a few operations. Before, each resource took two operations of its own, one after the other in
+  the same transaction, while the counter that all namespaces share stayed locked. What the gateways load does not
+  change. A standalone MongoDB server is not affected.
+- **Importing many proxies on one path is faster on a SQL database.** In the write transaction of `POST /batch` and of a
+  restore, each new proxy was checked for a route conflict by reading all proxies on the same port and path again, so
+  1,000 proxies on `/` with different hosts read about 500,000 rows. Each port and path is now read once for every 1,000
+  proxies. The rules for a conflict do not change. `POST /batch` also checks each proxy before the transaction when its
+  path is already in use, and that check is as slow as before.
+- **A control plane copies its configuration once less for each update.** When a poll applied only the changes, the
+  control plane made two full copies of the configuration of all namespaces before it published it. It now makes one, so
+  such an update needs less CPU time and less memory at its peak. When the changes of one namespace are refused, the
+  control plane still copies the configuration again for each changed namespace. Updates that need a full reload, such as
+  a consumer with an `hmac_auth` or `jwt` credential, stay as they were. What data planes receive does not change.
+- **Most access log entries no longer copy the request body first.** When a plugin reads the request body as text, as
+  the AI plugins do, the gateway kept that text with the request, copied it for the log entry and then removed it from
+  the copy. It now leaves the body out of the copy, so such a request with a large body needs less memory and CPU time.
+  Streamed HTTP/1.1 and HTTP/2 responses did not make this copy before. A streamed gRPC response to an HTTP/2 client
+  still copies the body. The log entries do not change.
+- **A load-balanced request copies less of its route.** To dial the selected target, the gateway copied the whole
+  route for each request to an upstream over HTTPS, gRPC, WebSocket or the direct HTTP/1.1 path, with its hosts,
+  labels, plugin list and retry settings. It now copies only what the connection needs. The more hosts and plugins a
+  route has, the more memory allocations each request saves. When a DestinationRule gives the target other connection
+  settings than the route has, such as a timeout or TLS, the route is still copied in full. Routing and connection reuse
+  do not change.
 - **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
   connection that receives such bodies now reads several of them at a time,
   into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
@@ -56,6 +88,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GET /deployment-snapshot` added change records on MongoDB but never started the cleanup that every other write starts.
   PostgreSQL, MySQL and SQLite skipped it when a replaced API spec changed only its document and no resource. In a
   namespace that is changed only this way, the change log grew without limit.
+- **A control plane that serves several namespaces no longer keeps one of them on its old configuration.** When a
+  namespace had 100,000 or more unread changes, or its position in the change log was already removed, the control
+  plane must load the full configuration. It did not when another namespace could still be read: it tried the same read
+  again at each poll, so data planes of that namespace got no changes until some other event forced a full load. This
+  applies to SQL databases and to MongoDB.
+- **A Prometheus scrape no longer runs on a thread that serves requests.** `GET /metrics` built its answer on such a
+  thread, so a gateway with many metric series could delay requests during a scrape, and scrapes at the same time
+  blocked more of these threads. It now builds the answer on a separate thread, as `GET /charges` does. At most four
+  scrapes are built at once, and more of them wait. The metrics do not change.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
 - Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
