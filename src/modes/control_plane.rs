@@ -13,6 +13,7 @@
 
 use arc_swap::ArcSwap;
 use futures_util::StreamExt;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -1329,12 +1330,15 @@ fn restore_namespace_last_known_good(
 ///
 /// A namespace without an accepted cursor contributes nothing: this process
 /// never published content for it.
-fn full_load_snapshot_sequences(
+fn full_load_snapshot_sequences<'a>(
     namespaces: &[String],
     previous: &HashMap<String, u64>,
-    refreshed: &HashMap<String, u64>,
-) -> HashMap<String, u64> {
-    namespaces
+    refreshed: &'a HashMap<String, u64>,
+) -> Cow<'a, HashMap<String, u64>> {
+    if namespaces.iter().all(|ns| refreshed.contains_key(ns)) {
+        return Cow::Borrowed(refreshed);
+    }
+    let sequences = namespaces
         .iter()
         .filter_map(|namespace| {
             refreshed
@@ -1342,7 +1346,8 @@ fn full_load_snapshot_sequences(
                 .or_else(|| previous.get(namespace))
                 .map(|sequence| (namespace.clone(), *sequence))
         })
-        .collect()
+        .collect();
+    Cow::Owned(sequences)
 }
 
 /// Load every namespace in scope and stamp the combined snapshot with its mesh
