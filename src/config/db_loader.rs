@@ -12313,6 +12313,8 @@ impl DatabaseStore {
                     "upsert",
                 )
                 .await?;
+                self.compact_config_changes_tx(&mut tx, &spec.namespace)
+                    .await?;
                 self.renew_pinned_restore_lease_tx(&mut tx, &spec.namespace, &precondition.lease)
                     .await?;
             }

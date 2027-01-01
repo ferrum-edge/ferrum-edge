@@ -171,6 +171,10 @@ mod inner {
     const MONGO_MIGRATION_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
     const MONGO_MIGRATION_LEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
     const CONFIG_ADMISSION_LEASE_DURATION_MILLIS: i64 = 120_000;
+    /// Longest change-log cleanup after a fenced deployment change. Well below
+    /// [`CONFIG_ADMISSION_LEASE_DURATION_MILLIS`], because the caller releases
+    /// its namespace lease only afterwards.
+    const DEPLOYMENT_COMPACTION_TIMEOUT: Duration = Duration::from_secs(30);
     /// Documents per `insert_many` inside one atomic batch transaction. Bounds
     /// individual command payloads well under the 16 MB BSON limit; it does
     /// **not** bound durability, because every chunk shares one transaction.
@@ -8411,6 +8415,22 @@ mod inner {
             // The transaction is confirmed committed. Cleanup cannot reclassify
             // that durable result as a failed or uncertain mutation.
             Self::release_mtls_dns_admission_leases_after_commit(&mut mtls_leases).await;
+            // The caller still holds the namespace lease, which nothing renews
+            // any more. A long backlog must not outlast it, or the committed
+            // change would be reported as one whose cleanup failed. The gate is
+            // not marked when the pass is cut off, so the next write retries.
+            if tokio::time::timeout(
+                DEPLOYMENT_COMPACTION_TIMEOUT,
+                self.compact_config_changes_best_effort(precondition.namespace),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    "MongoDB config change compaction timed out for namespace {} after a deployment change",
+                    crate::startup::sanitize_startup_scalar(precondition.namespace)
+                );
+            }
             Ok(())
         }
 

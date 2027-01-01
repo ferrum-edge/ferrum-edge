@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace led to a full reload and that reload was refused or failed, the control plane did not remember which changes
   of the other namespaces it had already sent in that poll. It sent them again at the next poll with a higher mesh
   revision, and at every poll with `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` set to `1`.
+- **The change log is trimmed after fenced deployment changes.** Replacing an API spec or removing a proxy with a token from
+  `GET /deployment-snapshot` added change records on MongoDB but never started the cleanup that every other write starts.
+  PostgreSQL, MySQL and SQLite skipped it when a replaced API spec changed only its document and no resource. In a
+  namespace that is changed only this way, the change log grew without limit.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
 - Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
