@@ -3504,6 +3504,23 @@ fn nw_udp_destination_route(ip: &str, port: u16, service: &str) -> NodeWaypointU
     )
 }
 
+/// Whether this host can start a shared same-port NodeWaypoint UDP listener.
+///
+/// Destination routing needs the `IP_PKTINFO` cmsg, which the gateway supports
+/// only on Linux; elsewhere the listener deliberately refuses to start. This is
+/// a target check rather than a probe so that a Linux host which loses the
+/// capability fails these tests instead of skipping them.
+fn shared_nw_udp_listener_supported(test: &str) -> bool {
+    let supported = cfg!(target_os = "linux");
+    if !supported {
+        eprintln!(
+            "skipping {test}: a shared NodeWaypoint UDP listener needs IP_PKTINFO, which is \
+             Linux-only"
+        );
+    }
+    supported
+}
+
 fn config_with_same_port_nw_udp(port: u16, services: &[(&str, &str)]) -> GatewayConfig {
     let proxies = services
         .iter()
@@ -3714,6 +3731,11 @@ async fn node_waypoint_udp_headless_bind_publishes_serving_without_clusterip_tup
 /// (`node_waypoint.udp.same_port_demux_retract_a_keeps_b`).
 #[tokio::test]
 async fn node_waypoint_udp_retract_a_keeps_shared_listener_and_b_route() {
+    if !shared_nw_udp_listener_supported(
+        "node_waypoint_udp_retract_a_keeps_shared_listener_and_b_route",
+    ) {
+        return;
+    }
     let mut started = None;
     let mut last_failures = Vec::new();
     for _ in 0..8 {
@@ -3867,6 +3889,11 @@ async fn node_waypoint_udp_retract_a_keeps_shared_listener_and_b_route() {
 
 #[tokio::test]
 async fn node_waypoint_udp_headless_survivor_returns_to_individual_listener() {
+    if !shared_nw_udp_listener_supported(
+        "node_waypoint_udp_headless_survivor_returns_to_individual_listener",
+    ) {
+        return;
+    }
     let probe = tokio::net::UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("udp probe");
@@ -3944,6 +3971,13 @@ async fn node_waypoint_udp_shared_rebind_clears_every_member_failure() {
         2,
         "both member-scoped failures must remain durable until rebind"
     );
+    // Reporting the failure is host-independent; only the rebind needs Linux.
+    if !shared_nw_udp_listener_supported(
+        "the rebind half of node_waypoint_udp_shared_rebind_clears_every_member_failure",
+    ) {
+        manager.shutdown_all().await;
+        return;
+    }
 
     drop(blocker);
     let failures = manager.reconcile().await;
