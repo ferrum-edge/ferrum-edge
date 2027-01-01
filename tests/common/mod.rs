@@ -114,6 +114,7 @@ pub mod proxy_group_cleanup;
 pub mod redis_resp;
 pub mod scheduled_scaling;
 pub mod trusted_projected_gateway;
+pub mod undecodable_repair;
 pub mod workload_api_socket_paths;
 
 pub use crate::scaffolding::port_registry;

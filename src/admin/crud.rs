@@ -23,10 +23,11 @@ use crate::config::config_pattern;
 use crate::config::db_backend::{
     BatchConfigWriteMode, DatabaseBackend, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE,
     PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
-    is_mtls_dns_admission_unavailable, is_mtls_dns_identity_conflict,
+    UndecodableTarget, is_mtls_dns_admission_unavailable, is_mtls_dns_identity_conflict,
     mark_mtls_dns_admission_unavailable, mtls_dns_identity_conflict,
-    plugin_association_precondition_failed, tcp_connection_throttle_attachment_conflict,
-    validate_api_spec_proxy_plugin_association, validate_api_spec_restore_inputs,
+    plugin_association_precondition_failed, repairs_undecodable_target,
+    tcp_connection_throttle_attachment_conflict, validate_api_spec_proxy_plugin_association,
+    validate_api_spec_restore_inputs, without_undecodable_target,
 };
 use crate::config::db_loader::{is_proxy_plugin_association_load_error, is_row_decode_rejection};
 use crate::config::gateway_trust::GatewayTrustBundleRecord;
@@ -2254,7 +2255,12 @@ pub(crate) async fn plugin_graph_admission_candidate(
     // Global plugin scope is global within one runtime namespace. CP snapshots
     // are filtered before broadcast and file/database modes load one namespace,
     // so cross-namespace plugins must never create false admission conflicts.
-    if let Some(scope) = PolicyGraphScope::for_write(proxies, plugins, removed_plugin_id) {
+    //
+    // A repair does not see the damaged resource in the neighborhood, so it
+    // cannot tell whether that was a global plugin config: it uses the full graph.
+    if let Some(scope) = PolicyGraphScope::for_write(proxies, plugins, removed_plugin_id)
+        && !repairs_undecodable_target(namespace)
+    {
         let neighborhood = db
             .load_namespace_policy_neighborhood(namespace, &scope)
             .await?;
@@ -2939,6 +2945,8 @@ pub(crate) trait AdminResource:
     Send + Sync + Serialize + DeserializeOwned + Clone + Sized + 'static
 {
     const RESOURCE_NAME: &'static str;
+    /// The type of this resource in decode errors and in [`UndecodableTarget`].
+    const STORED_TYPE: &'static str;
     const RESOURCE_LABEL: &'static str;
     const VALIDATION_ERROR_LABEL: &'static str;
     const NOT_FOUND_MESSAGE: &'static str;
@@ -4466,6 +4474,7 @@ impl AdminResource for Upstream {
     }
 
     const RESOURCE_NAME: &'static str = "upstream";
+    const STORED_TYPE: &'static str = "upstream";
     const RESOURCE_LABEL: &'static str = "Upstream";
     const VALIDATION_ERROR_LABEL: &'static str = "upstream fields";
     const NOT_FOUND_MESSAGE: &'static str = "Upstream not found";
@@ -4723,6 +4732,7 @@ impl AdminResource for GatewayTrustBundleRecord {
     type ListFilter = ();
 
     const RESOURCE_NAME: &'static str = "gateway trust bundle";
+    const STORED_TYPE: &'static str = "gateway_trust_bundle";
     const RESOURCE_LABEL: &'static str = "Gateway trust bundle";
     const VALIDATION_ERROR_LABEL: &'static str = "gateway trust bundle fields";
     const NOT_FOUND_MESSAGE: &'static str = "Gateway trust bundle not found";
@@ -4936,6 +4946,7 @@ impl AdminResource for PluginConfig {
     }
 
     const RESOURCE_NAME: &'static str = "plugin config";
+    const STORED_TYPE: &'static str = "plugin_config";
     const RESOURCE_LABEL: &'static str = "Plugin config";
     const VALIDATION_ERROR_LABEL: &'static str = "plugin config fields";
     const NOT_FOUND_MESSAGE: &'static str = "Plugin config not found";
@@ -5591,6 +5602,7 @@ impl AdminResource for Proxy {
     }
 
     const RESOURCE_NAME: &'static str = "proxy";
+    const STORED_TYPE: &'static str = "proxy";
     const RESOURCE_LABEL: &'static str = "Proxy";
     const VALIDATION_ERROR_LABEL: &'static str = "proxy fields";
     const NOT_FOUND_MESSAGE: &'static str = "Proxy not found";
@@ -6357,6 +6369,7 @@ impl AdminResource for Consumer {
     }
 
     const RESOURCE_NAME: &'static str = "consumer";
+    const STORED_TYPE: &'static str = "consumer";
     const RESOURCE_LABEL: &'static str = "Consumer";
     const VALIDATION_ERROR_LABEL: &'static str = "consumer fields";
     const NOT_FOUND_MESSAGE: &'static str = "Consumer not found";
@@ -6948,37 +6961,52 @@ async fn handle_write<R: AdminResource>(
         WriteAction::Create => None,
         WriteAction::Update { id } => Some(id),
     };
-    match R::check_uniqueness(db, namespace, &resource, exclude_id).await {
-        Ok(Some(message)) => {
-            return Ok(super::json_response(
-                StatusCode::CONFLICT,
-                &json!({"error": message}),
-            ));
+    let admission = async {
+        match R::check_uniqueness(db, namespace, &resource, exclude_id).await {
+            Ok(Some(message)) => {
+                return Err(super::json_response(
+                    StatusCode::CONFLICT,
+                    &json!({"error": message}),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(R::map_precheck_db_error(&error)),
         }
-        Ok(None) => {}
-        Err(error) => return Ok(R::map_precheck_db_error(&error)),
-    }
 
-    if let Err(error) = R::after_validate(
-        db,
-        state,
-        namespace,
-        &resource,
-        existing.as_ref(),
-        &validation_ctx,
-    )
-    .await
-    {
-        return Ok(map_after_validate_error::<R>(error));
-    }
+        R::after_validate(
+            db,
+            state,
+            namespace,
+            &resource,
+            existing.as_ref(),
+            &validation_ctx,
+        )
+        .await
+        .map_err(map_after_validate_error::<R>)?;
 
-    // Caller-supplied state precondition, still under the admission lease
-    // this write commits under (forge-ops #569).
-    if matches!(action, WriteAction::Update { .. })
-        && let Err(error) =
-            R::check_update_precondition(db, namespace, &resource, &update_query).await
-    {
-        return Ok(map_after_validate_error::<R>(error));
+        // Caller-supplied state precondition, still under the admission lease
+        // this write commits under (forge-ops #569).
+        if matches!(action, WriteAction::Update { .. }) {
+            R::check_update_precondition(db, namespace, &resource, &update_query)
+                .await
+                .map_err(map_after_validate_error::<R>)?;
+        }
+        Ok(())
+    };
+    let admitted = if undecodable_update_repair {
+        // The checks read the namespace, and the damaged resource that this
+        // PUT replaces must not fail them (issue #8520).
+        let target = UndecodableTarget {
+            resource_type: R::STORED_TYPE,
+            namespace: namespace.to_string(),
+            id: resource.id().to_string(),
+        };
+        without_undecodable_target(target, admission).await
+    } else {
+        admission.await
+    };
+    if let Err(response) = admitted {
+        return Ok(response);
     }
 
     if let Err(error) = resource.prepare_for_write() {

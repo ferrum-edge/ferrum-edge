@@ -385,9 +385,9 @@ paths:
         database, control-plane, file, or mesh mode, a
         full config load/reload rejected while the previous generation keeps
         serving — `config_rejected: true`. In database/CP, rejection is by the
-        runtime-config validation contract or by typed SQL row decoding while the
-        backend is reachable, and the admin API stays writable as the in-band
-        repair path, gated on any deferred schema migration applying first; in
+        runtime-config validation contract or because a stored row or document
+        cannot be decoded while the backend is reachable, and the admin API
+        stays writable as the in-band repair path, gated on any deferred schema migration applying first; in
         file mode the admin API stays read-only and operators repair by fixing
         the file and reloading. In mesh mode the flag additionally covers the
         localized `file` and `stock_xds` mesh policy sources: a SIGHUP reload
@@ -18601,9 +18601,8 @@ components:
             only.
             Present and `true` when the latest **full** config load/reload was
             rejected: in database/CP, by the runtime-config validation contract
-            (a reachable backend served a semantically-invalid snapshot) or by
-            typed SQL row decoding (a reachable backend served an undecodable
-            row); in file mode, when a SIGHUP candidate fails read, parse,
+            (a reachable backend served a semantically-invalid snapshot) or
+            because a stored row or document cannot be decoded; in file mode, when a SIGHUP candidate fails read, parse,
             validation, or apply; in mesh mode, when a localized `file` or
             `stock_xds` mesh policy reload candidate fails read, parse,
             validation, config-revision-gate admission, or proxy apply. The

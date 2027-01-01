@@ -30,7 +30,7 @@ use crate::config::db_backend::{
     route_key_groups,
 };
 use crate::config::db_backend::{
-    ConsumerQuarantineTracker, consumer_change_requires_authoritative_reload,
+    ConsumerQuarantineTracker, consumer_change_requires_authoritative_reload, undecodable_target_id,
 };
 use crate::config::deployment_mutation::{
     DeploymentGraphInvalid, DeploymentPrecondition, DeploymentSnapshot,
@@ -4204,6 +4204,7 @@ impl DatabaseStore {
         // Load proxies in chunks to avoid unbounded SELECT * at scale.
         let mut proxies = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("proxy", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -4227,6 +4228,10 @@ impl DatabaseStore {
                     purpose.map_row_error("proxy", None, anyhow::Error::new(error))
                 })?;
                 let plugins = plugins_by_proxy.remove(&id).unwrap_or_default();
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 let proxy = row_to_proxy(&row, id.clone(), plugins)
                     .map_err(|error| purpose.map_row_error("proxy", Some(id.clone()), error))?;
                 proxies.push(proxy);
@@ -4261,6 +4266,7 @@ impl DatabaseStore {
         let start = Instant::now();
         let mut consumers = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("consumer", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -4283,6 +4289,10 @@ impl DatabaseStore {
                 let id: String = row.try_get("id").map_err(|error| {
                     purpose.map_row_error("consumer", None, anyhow::Error::new(error))
                 })?;
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 consumers.push(
                     row_to_consumer(&row).map_err(|error| {
                         purpose.map_row_error("consumer", Some(id.clone()), error)
@@ -4308,6 +4318,7 @@ impl DatabaseStore {
         let start = Instant::now();
         let mut configs = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("plugin_config", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -4330,6 +4341,10 @@ impl DatabaseStore {
                 let id: String = row.try_get("id").map_err(|error| {
                     purpose.map_row_error("plugin_config", None, anyhow::Error::new(error))
                 })?;
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 configs.push(row_to_plugin_config(&row).map_err(|error| {
                     purpose.map_row_error("plugin_config", Some(id.clone()), error)
                 })?);
@@ -5871,6 +5886,7 @@ impl DatabaseStore {
         let start = Instant::now();
         let mut upstreams = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("upstream", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -5893,6 +5909,10 @@ impl DatabaseStore {
                 let id: String = row.try_get("id").map_err(|error| {
                     purpose.map_row_error("upstream", None, anyhow::Error::new(error))
                 })?;
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 upstreams.push(
                     row_to_upstream(&row).map_err(|error| {
                         purpose.map_row_error("upstream", Some(id.clone()), error)
@@ -6773,8 +6793,12 @@ impl DatabaseStore {
             )
             .await?;
 
+        let repaired_id = undecodable_target_id("plugin_config", namespace);
         let mut configs = Vec::new();
         for row in rows {
+            if repaired_id.is_some() && row.try_get::<String, _>("id").ok() == repaired_id {
+                continue;
+            }
             configs.push(row_to_plugin_config(&row)?);
         }
 

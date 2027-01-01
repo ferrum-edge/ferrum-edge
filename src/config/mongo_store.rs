@@ -67,12 +67,14 @@ mod inner {
         NamespaceResourceCounts, NamespaceSnapshotTooLarge, NamespacedResourceId,
         PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
         ProxyDeleteAtomicityUnsupported, RevisionedListRead, RouteKey, SnapshotDataIntegrityError,
-        SnapshotDigest, SortOrder, TcpConnectionThrottleAttachmentConflict, UniqueValue,
-        is_namespace_snapshot_too_large, route_key_groups, store_revision_token,
+        SnapshotDigest, SortOrder, TcpConnectionThrottleAttachmentConflict, UndecodableTarget,
+        UniqueValue, is_namespace_snapshot_too_large, repairs_undecodable_target, route_key_groups,
+        store_revision_token, undecodable_target_id, without_undecodable_target,
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
-        format_consumer_identity_conflict, mark_row_decode_rejection, proxy_route_key_hash,
+        format_consumer_identity_conflict, is_row_decode_rejection, mark_row_decode_rejection,
+        proxy_route_key_hash,
     };
     use crate::config::deployment_mutation::{
         DeploymentGraphInvalid, DeploymentPrecondition, DeploymentSnapshot,
@@ -99,7 +101,8 @@ mod inner {
     use async_trait::async_trait;
     use dashmap::DashMap;
     use mongodb::bson::{
-        Binary, Bson, DateTime as BsonDateTime, Document, doc, spec::BinarySubtype,
+        Binary, Bson, DateTime as BsonDateTime, Document, RawBsonRef, RawDocument, RawDocumentBuf,
+        doc, spec::BinarySubtype,
     };
     use mongodb::change_stream::ChangeStream;
     use mongodb::change_stream::event::{ChangeStreamEvent, OperationType, ResumeToken};
@@ -3219,6 +3222,64 @@ mod inner {
             .await
         }
 
+        /// Run the admission check of a write that replaces or deletes the
+        /// stored resource `id`.
+        ///
+        /// When the check fails because the stored configuration cannot be
+        /// decoded, and that very resource is damaged, the write is its repair.
+        /// The check then runs again without the resource; any other damaged
+        /// resource still fails it.
+        async fn check_write_admission<C, R>(
+            &self,
+            resource_type: &'static str,
+            namespace: &str,
+            id: &str,
+            check: C,
+        ) -> Result<(), anyhow::Error>
+        where
+            C: Fn() -> R,
+            R: Future<Output = Result<(), anyhow::Error>>,
+        {
+            match check().await {
+                Err(error)
+                    if error.is::<SnapshotDataIntegrityError>()
+                        && self
+                            .stored_document_is_undecodable(resource_type, namespace, id)
+                            .await? =>
+                {
+                    let target = UndecodableTarget {
+                        resource_type,
+                        namespace: namespace.to_string(),
+                        id: id.to_string(),
+                    };
+                    without_undecodable_target(target, check()).await
+                }
+                result => result,
+            }
+        }
+
+        async fn stored_document_is_undecodable(
+            &self,
+            resource_type: &str,
+            namespace: &str,
+            id: &str,
+        ) -> Result<bool, anyhow::Error> {
+            let stored = match resource_type {
+                "proxy" => self
+                    .get_proxy_on(&self.connection(), namespace, id)
+                    .await
+                    .map(drop),
+                "consumer" => self.get_consumer(namespace, id).await.map(drop),
+                "plugin_config" => self.get_plugin_config(namespace, id).await.map(drop),
+                _ => return Ok(false),
+            };
+            match stored {
+                Ok(()) => Ok(false),
+                Err(error) if is_row_decode_rejection(&error) => Ok(true),
+                Err(error) => Err(error),
+            }
+        }
+
         async fn validate_mtls_dns_repair_delete_candidate<F>(
             &self,
             namespace: &str,
@@ -3288,11 +3349,14 @@ mod inner {
 
             let mut candidate =
                 <Self as DatabaseBackend>::load_namespace_snapshot(self, namespace).await?;
-            let prior_conflicts = if allow_existing_conflicts {
-                candidate.mtls_dns_identity_conflicts()
-            } else {
-                Default::default()
-            };
+            // What a damaged resource contributed is unknown, so its repair gets
+            // the strictest baseline, as in the SQL store.
+            let prior_conflicts =
+                if allow_existing_conflicts && !repairs_undecodable_target(namespace) {
+                    candidate.mtls_dns_identity_conflicts()
+                } else {
+                    Default::default()
+                };
             mutate(&mut candidate);
             candidate.normalize_fields();
             if allow_existing_conflicts
@@ -3356,6 +3420,7 @@ mod inner {
                 "namespace": namespace,
                 "plugin_name": { "$in": guarded_admission_policy_plugin_names() },
             };
+            let filter = without_repaired_document(filter, "plugin_config", namespace);
             // One config at a time: the namespace can hold thousands of them.
             let mut stored = self.plugin_configs().find(filter).await?;
             while stored.advance().await? {
@@ -3495,6 +3560,7 @@ mod inner {
                 let loaded = async {
                     let proxies = self
                         .find_proxies_opt_session(
+                            namespace,
                             proxy_filter,
                             Some((connection.as_ref(), &mut session)),
                             true,
@@ -3502,6 +3568,7 @@ mod inner {
                         .await?;
                     let plugin_configs = self
                         .find_plugin_configs_opt_session(
+                            namespace,
                             plugin_filter(&proxies),
                             Some((connection.as_ref(), &mut session)),
                             true,
@@ -3523,10 +3590,10 @@ mod inner {
                 }
             } else {
                 let proxies = self
-                    .find_proxies_opt_session(proxy_filter, None, true)
+                    .find_proxies_opt_session(namespace, proxy_filter, None, true)
                     .await?;
                 let plugin_configs = self
-                    .find_plugin_configs_opt_session(plugin_filter(&proxies), None, true)
+                    .find_plugin_configs_opt_session(namespace, plugin_filter(&proxies), None, true)
                     .await?;
                 (proxies, plugin_configs)
             };
@@ -4147,25 +4214,23 @@ mod inner {
             id: &str,
         ) -> Result<Option<Proxy>, anyhow::Error> {
             let start = std::time::Instant::now();
-            let result = self
-                .collection_on(connection, "proxies")
-                .find_one(doc! {
+            let stored = find_stored_document(
+                &self.collection_on(connection, "proxies"),
+                doc! {
                     "_id": namespaced_doc_id(namespace, id),
                     "namespace": namespace,
-                })
-                .await?;
+                },
+                None,
+            )
+            .await?;
             self.check_slow_query("get_proxy", start);
-            match result {
-                // Mark decode failures like SQL `row_to_proxy` so admin DELETE
-                // can take the undecodable-row repair path. That path still
-                // runs `delete_proxy`, whose standalone ownership preflight
-                // reads raw BSON and refuses malformed `api_spec_id` stamps
-                // with `501` before any graph mutation.
-                Some(doc) => Ok(Some(doc_to_proxy(doc).map_err(|error| {
-                    mark_row_decode_rejection("proxy", Some(id.to_string()), error)
-                })?)),
-                None => Ok(None),
-            }
+            // A repair by admin DELETE still runs `delete_proxy`, whose
+            // standalone ownership preflight reads raw BSON and refuses
+            // malformed `api_spec_id` stamps with `501` before any graph
+            // mutation.
+            stored
+                .map(|stored| decode_stored_document(&stored, "proxy", id, doc_to_proxy))
+                .transpose()
         }
 
         async fn list_proxies_filtered_on(
@@ -4183,6 +4248,7 @@ mod inner {
                 list_query::PROXY_SEARCH_FIELDS,
                 Some(list_query::PROXY_HOSTS_FIELD),
             );
+            let ns_filter = without_repaired_document(ns_filter, "proxy", namespace);
             let proxies = self.collection_on(connection, "proxies");
             let total = proxies.count_documents(ns_filter.clone()).await? as i64;
             let options = FindOptions::builder()
@@ -4215,6 +4281,7 @@ mod inner {
                 list_query::CONSUMER_SEARCH_FIELDS,
                 None,
             );
+            let ns_filter = without_repaired_document(ns_filter, "consumer", namespace);
             let consumers = self.collection_on(connection, "consumers");
             let total = consumers.count_documents(ns_filter.clone()).await? as i64;
             let options = FindOptions::builder()
@@ -4251,6 +4318,7 @@ mod inner {
             if let Some(proxy_id) = proxy_id {
                 ns_filter.insert("proxy_id", proxy_id);
             }
+            let ns_filter = without_repaired_document(ns_filter, "plugin_config", namespace);
             let plugin_configs = self.collection_on(connection, "plugin_configs");
             let total = plugin_configs.count_documents(ns_filter.clone()).await? as i64;
             let options = FindOptions::builder()
@@ -4283,6 +4351,7 @@ mod inner {
                 list_query::UPSTREAM_SEARCH_FIELDS,
                 None,
             );
+            let ns_filter = without_repaired_document(ns_filter, "upstream", namespace);
             let upstreams = self.collection_on(connection, "upstreams");
             let total = upstreams.count_documents(ns_filter.clone()).await? as i64;
             let options = FindOptions::builder()
@@ -4906,46 +4975,43 @@ mod inner {
         ) -> Result<bool, anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(&pc.namespace).await?;
-            self.validate_plugin_graph_admission_candidate(&pc.namespace, [pc], |candidate| {
-                if let Some(existing) = candidate
-                    .plugin_configs
-                    .iter_mut()
-                    .find(|existing| existing.id == pc.id)
-                {
-                    *existing = pc.clone();
-                }
-                apply_proxy_association_to_candidate(candidate, pc);
+            self.check_write_admission("plugin_config", &pc.namespace, &pc.id, || {
+                self.validate_plugin_graph_admission_candidate(
+                    &pc.namespace,
+                    [pc],
+                    move |candidate| {
+                        overlay_updated_resource(
+                            &mut candidate.plugin_configs,
+                            pc,
+                            "plugin_config",
+                            &pc.namespace,
+                            |existing| existing.id == pc.id,
+                        );
+                        apply_proxy_association_to_candidate(candidate, pc);
+                    },
+                )
             })
             .await?;
             // Preserve api_spec_id by carrying it into the replacement document.
             // Returning an error is safer than silently detaching spec ownership.
             let mut doc = plugin_config_to_doc(pc)?;
-            let existing_doc = self
-                .plugin_configs()
-                .find_one(doc! {
+            let existing_doc = find_stored_document(
+                &self.plugin_configs(),
+                doc! {
                     "_id": namespaced_doc_id(&pc.namespace, &pc.id),
                     "namespace": &pc.namespace,
-                })
-                .await?;
-            if existing_doc.is_none() {
+                },
+                None,
+            )
+            .await?;
+            let Some(existing_doc) = existing_doc else {
                 // No document in this namespace — phantom update, no
                 // config-change record (DB-M4).
                 mtls_lease.release().await?;
                 self.check_slow_query("update_plugin_config", start);
                 return Ok(false);
-            }
-            let existing_spec_id = match existing_doc.as_ref().and_then(|d| d.get("api_spec_id")) {
-                Some(Bson::String(s)) if !s.is_empty() => Some(s.clone()),
-                Some(Bson::Null) | None => None,
-                Some(other) => {
-                    anyhow::bail!(
-                        "plugin_config {} has non-string api_spec_id ownership tag: {:?}",
-                        pc.id,
-                        other
-                    );
-                }
             };
-            if let Some(sid) = existing_spec_id {
+            if let Some(sid) = stored_api_spec_owner(&existing_doc, "plugin_config", &pc.id)? {
                 doc.insert("api_spec_id", sid);
             }
             // The junction reconciliation is planned before the mutation so the
@@ -5118,23 +5184,26 @@ mod inner {
         ) -> Result<bool, anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(namespace).await?;
-            self.validate_plugin_graph_repair_delete_candidate(namespace, |candidate| {
-                candidate.plugin_configs.retain(|plugin| plugin.id != id);
-                for proxy in &mut candidate.proxies {
-                    proxy
-                        .plugins
-                        .retain(|association| association.plugin_config_id != id);
-                }
+            self.check_write_admission("plugin_config", namespace, id, || {
+                self.validate_plugin_graph_repair_delete_candidate(namespace, move |candidate| {
+                    candidate.plugin_configs.retain(|plugin| plugin.id != id);
+                    for proxy in &mut candidate.proxies {
+                        proxy
+                            .plugins
+                            .retain(|association| association.plugin_config_id != id);
+                    }
+                })
             })
             .await?;
-            let existing = self
-                .plugin_configs()
-                .find_one(doc! {
+            let stored = document_exists(
+                &self.plugin_configs(),
+                doc! {
                     "_id": namespaced_doc_id(namespace, id),
                     "namespace": namespace,
-                })
-                .await?;
-            if existing.is_none() {
+                },
+            )
+            .await?;
+            if !stored {
                 // No document in this namespace — nothing to delete, and no
                 // proxy associations to pull.
                 mtls_lease.release().await?;
@@ -5920,20 +5989,12 @@ mod inner {
             namespace: &str,
             resource_type: &str,
             resource_id: &str,
-            previous_doc: Option<Document>,
+            previous_doc: RawDocumentBuf,
             _change_error: &anyhow::Error,
         ) -> bool {
-            let Some(previous_doc) = previous_doc else {
-                warn!(
-                    "MongoDB standalone {} update for id {} failed to record config_changes, \
-                     but no previous document was available to restore (details withheld)",
-                    resource_type,
-                    crate::startup::sanitize_startup_scalar(resource_id)
-                );
-                return false;
-            };
             match self
                 .collection(collection_name)
+                .clone_with_type::<RawDocumentBuf>()
                 .replace_one(
                     doc! { "_id": namespaced_doc_id(namespace, resource_id) },
                     previous_doc,
@@ -6328,6 +6389,56 @@ mod inner {
                 }
             }
             Ok(None)
+        }
+
+        /// What an update or a delete must know about the stored consumer.
+        ///
+        /// A consumer that cannot be decoded still holds its reservations in
+        /// `consumer_identity_index`. They are the identity values to release,
+        /// and they stand in for a username that the document no longer shows.
+        async fn stored_consumer_identity(
+            &self,
+            namespace: &str,
+            id: &str,
+            stored: &RawDocument,
+            session: Option<&mut ClientSession>,
+        ) -> mongodb::error::Result<StoredConsumerIdentity> {
+            if let Ok(consumer) = decode_stored_document(stored, "consumer", id, doc_to_consumer) {
+                return Ok(StoredConsumerIdentity {
+                    identity_values: consumer_identity_values(&consumer),
+                    usernames: vec![consumer.username],
+                });
+            }
+            let index = self.consumer_identity_index();
+            let find = index
+                .find(doc! { "namespace": namespace, "consumer_id": id })
+                .projection(doc! { "_id": 0, "identity_value": 1 });
+            let mut identity_values = Vec::new();
+            if let Some(session) = session {
+                let mut cursor = find.session(&mut *session).await?;
+                while cursor.advance(&mut *session).await? {
+                    let doc = cursor.deserialize_current()?;
+                    identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
+                }
+            } else {
+                let mut cursor = find.await?;
+                while cursor.advance().await? {
+                    let doc = cursor.deserialize_current()?;
+                    identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
+                }
+            }
+            let usernames = match stored.get_str("username") {
+                Ok(username) => vec![username.to_string()],
+                Err(_) => identity_values
+                    .iter()
+                    .filter(|value| *value != id)
+                    .cloned()
+                    .collect(),
+            };
+            Ok(StoredConsumerIdentity {
+                usernames,
+                identity_values,
+            })
         }
 
         /// First `access_control` plugin config in `namespace` whose config
@@ -7603,14 +7714,16 @@ mod inner {
             &self,
             namespace: &str,
             id: &str,
-        ) -> Result<Option<Document>, anyhow::Error> {
-            let proxy_doc = self
-                .proxies()
-                .find_one(doc! {
+        ) -> Result<Option<RawDocumentBuf>, anyhow::Error> {
+            let proxy_doc = find_stored_document(
+                &self.proxies(),
+                doc! {
                     "_id": namespaced_doc_id(namespace, id),
                     "namespace": namespace,
-                })
-                .await?;
+                },
+                None,
+            )
+            .await?;
             let Some(proxy_doc) = proxy_doc else {
                 return Ok(None);
             };
@@ -7624,7 +7737,7 @@ mod inner {
             // including malformed/non-string BSON, is an ownership or
             // corruption signal and must keep the destructive standalone path
             // closed.
-            let has_api_spec_stamp = proxy_doc.contains_key("api_spec_id");
+            let has_api_spec_stamp = !matches!(proxy_doc.get("api_spec_id"), Ok(None));
             if has_api_spec_owner || has_api_spec_stamp {
                 return Err(anyhow::Error::new(
                     Self::atomic_proxy_delete_standalone_refusal(),
@@ -9836,9 +9949,13 @@ mod inner {
                 .await?;
             let mut record = None;
             while cursor.advance(&mut *session).await? {
-                let parsed =
-                    Self::document_to_namespace_record(Some(name), cursor.deserialize_current()?)
-                        .map_err(mongodb::error::Error::custom)?;
+                // `advance` fetched the document, so this can only fail because
+                // its content is not valid BSON.
+                let parsed = cursor
+                    .deserialize_current()
+                    .map_err(|_| NamespaceRegistryCorrupt::field("document"))
+                    .and_then(|doc| Self::document_to_namespace_record(Some(name), doc))
+                    .map_err(mongodb::error::Error::custom)?;
                 if record.replace(parsed).is_some() {
                     return Err(mongodb::error::Error::custom(
                         NamespaceRegistryCorrupt::field("identity"),
@@ -10518,18 +10635,114 @@ mod inner {
     }
 
     /// Bare ids of the plugin configs a stored proxy document associates.
-    fn associated_plugin_config_ids(proxy_doc: &Document) -> Vec<String> {
+    fn associated_plugin_config_ids(proxy_doc: &RawDocument) -> Vec<String> {
         proxy_doc
             .get_array("plugins")
             .map(|associations| {
                 associations
-                    .iter()
-                    .filter_map(|association| association.as_document())
+                    .into_iter()
+                    .filter_map(|association| association.ok()?.as_document())
                     .filter_map(|association| association.get_str("plugin_config_id").ok())
                     .map(str::to_string)
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Read one stored document as bytes.
+    ///
+    /// The driver decodes a document while it fetches it, so content that is not
+    /// valid BSON, such as a string that is not UTF-8, fails a typed `find_one`
+    /// like a lost connection does. This read succeeds then, so every error it
+    /// returns is a failed read and never a damaged document.
+    async fn find_stored_document(
+        collection: &Collection<Document>,
+        filter: Document,
+        session: Option<&mut ClientSession>,
+    ) -> mongodb::error::Result<Option<RawDocumentBuf>> {
+        let collection = collection.clone_with_type::<RawDocumentBuf>();
+        let find = collection.find_one(filter);
+        match session {
+            Some(session) => find.session(session).await,
+            None => find.await,
+        }
+    }
+
+    /// Decode a document that [`find_stored_document`] read for `id`.
+    ///
+    /// A failure proves that the stored document is damaged, so it has the
+    /// marker that lets an admin PUT or DELETE repair it, like an undecodable
+    /// SQL row (issue #2997).
+    fn decode_stored_document<T>(
+        stored: &RawDocument,
+        resource_type: &'static str,
+        id: &str,
+        decode: fn(Document) -> Result<T, anyhow::Error>,
+    ) -> Result<T, anyhow::Error> {
+        mongodb::bson::from_slice::<Document>(stored.as_bytes())
+            .map_err(anyhow::Error::new)
+            .and_then(decode)
+            .map_err(|error| mark_row_decode_rejection(resource_type, Some(id.to_string()), error))
+    }
+
+    /// The API spec that owns a stored document. A tag that cannot be read is an
+    /// error, because a replacement without it would silently take the resource
+    /// away from its spec.
+    fn stored_api_spec_owner(
+        stored: &RawDocument,
+        resource_type: &str,
+        id: &str,
+    ) -> Result<Option<String>, anyhow::Error> {
+        match stored.get("api_spec_id") {
+            Ok(None | Some(RawBsonRef::Null)) => Ok(None),
+            Ok(Some(RawBsonRef::String(owner))) if !owner.is_empty() => Ok(Some(owner.to_string())),
+            Ok(Some(other)) => anyhow::bail!(
+                "{resource_type} {id} has non-string api_spec_id ownership tag: {other:?}"
+            ),
+            Err(_) => {
+                anyhow::bail!("{resource_type} {id} has an unreadable api_spec_id ownership tag")
+            }
+        }
+    }
+
+    /// See [`MongoStore::stored_consumer_identity`].
+    struct StoredConsumerIdentity {
+        /// The username. Several values if the document does not show it and any
+        /// of them could be the username.
+        usernames: Vec<String>,
+        /// The values reserved for the consumer: id, username and custom id.
+        identity_values: Vec<String>,
+    }
+
+    /// Leave the resource that the current admin write repairs out of a load of
+    /// `resource_type`; see [`without_undecodable_target`].
+    fn without_repaired_document(
+        mut filter: Document,
+        resource_type: &str,
+        namespace: &str,
+    ) -> Document {
+        if let Some(id) = undecodable_target_id(resource_type, namespace) {
+            let other = doc! { "_id": { "$ne": namespaced_doc_id(namespace, &id) } };
+            filter = doc! { "$and": [filter, other] };
+        }
+        filter
+    }
+
+    /// Put an updated resource into an admission candidate in place of the
+    /// stored one. The candidate of a repair has no stored one
+    /// ([`without_undecodable_target`]), so there it is added.
+    fn overlay_updated_resource<T: Clone>(
+        stored: &mut Vec<T>,
+        updated: &T,
+        resource_type: &str,
+        namespace: &str,
+        is_same: impl Fn(&T) -> bool,
+    ) {
+        if let Some(existing) = stored.iter_mut().find(|item| is_same(item)) {
+            *existing = updated.clone();
+        } else if undecodable_target_id(resource_type, namespace).is_some() {
+            stored.push(updated.clone());
+        }
     }
 
     /// MongoDB filter document for an admin list query: the namespace, the
@@ -10725,7 +10938,12 @@ mod inner {
         identity_value: &str,
         owner_id: &str,
     ) -> Result<String, anyhow::Error> {
-        let existing = store.get_consumer(namespace, owner_id).await?;
+        let existing = match store.get_consumer(namespace, owner_id).await {
+            // The reservation already proves the conflict. The owner only adds
+            // the name of the field, so it need not be decodable.
+            Err(error) if is_row_decode_rejection(&error) => None,
+            existing => existing?,
+        };
         let Some(existing) = existing else {
             return Ok(format!(
                 "Consumer identity {:?} conflicts with consumer {:?}",
@@ -11022,7 +11240,10 @@ mod inner {
                 error,
             ))
         } else {
-            error
+            // A poll loop keeps admin writes open for this, so that a PUT or
+            // DELETE can repair the document. Without the marker it would count
+            // as a database outage, and every repair would answer 503.
+            mark_row_decode_rejection(resource_type, resource_id, error)
         }
     }
 
@@ -13124,14 +13345,20 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease(&proxy.namespace)
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&proxy.namespace, [], |candidate| {
-                if let Some(existing) = candidate
-                    .proxies
-                    .iter_mut()
-                    .find(|existing| existing.id == proxy.id)
-                {
-                    *existing = proxy.clone();
-                }
+            self.check_write_admission("proxy", &proxy.namespace, &proxy.id, || {
+                self.validate_plugin_graph_admission_candidate(
+                    &proxy.namespace,
+                    [],
+                    move |candidate| {
+                        overlay_updated_resource(
+                            &mut candidate.proxies,
+                            proxy,
+                            "proxy",
+                            &proxy.namespace,
+                            |existing| existing.id == proxy.id,
+                        );
+                    },
+                )
             })
             .await?;
             // Preserve api_spec_id: the incoming Proxy from the admin CRUD
@@ -13160,14 +13387,15 @@ mod inner {
                                 // Establish target existence before admission
                                 // guards so a concurrent delete surfaces as a
                                 // no-match update, not a route conflict.
-                                let Some(previous_doc) = this
-                                    .proxies()
-                                    .find_one(doc! {
+                                let Some(previous_doc) = find_stored_document(
+                                    &this.proxies(),
+                                    doc! {
                                         "_id": namespaced_doc_id(namespace.as_str(), id),
                                         "namespace": namespace.as_str(),
-                                    })
-                                    .session(&mut *s)
-                                    .await?
+                                    },
+                                    Some(&mut *s),
+                                )
+                                .await?
                                 else {
                                     return Ok((false, Vec::<(String, String)>::new()));
                                 };
@@ -13267,13 +13495,15 @@ mod inner {
             // post-write reconciliation. This narrows the TOCTOU windows to
             // convergent post-write repair; full serialization requires
             // FERRUM_MONGO_REPLICA_SET.
-            let previous_doc = self
-                .proxies()
-                .find_one(doc! {
+            let previous_doc = find_stored_document(
+                &self.proxies(),
+                doc! {
                     "_id": namespaced_doc_id(&proxy.namespace, &proxy.id),
                     "namespace": &proxy.namespace,
-                })
-                .await?;
+                },
+                None,
+            )
+            .await?;
             let Some(previous_doc) = previous_doc else {
                 return Ok(false);
             };
@@ -13333,6 +13563,7 @@ mod inner {
                 {
                     if let Err(_error) = self
                         .proxies()
+                        .clone_with_type::<RawDocumentBuf>()
                         .replace_one(
                             doc! {
                                 "_id": namespaced_doc_id(&proxy.namespace, &proxy.id),
@@ -13358,6 +13589,7 @@ mod inner {
             {
                 if let Err(_error) = self
                     .proxies()
+                    .clone_with_type::<RawDocumentBuf>()
                     .replace_one(
                         doc! {
                             "_id": namespaced_doc_id(&proxy.namespace, &proxy.id),
@@ -13387,7 +13619,7 @@ mod inner {
                     &proxy.namespace,
                     "proxy",
                     &proxy.id,
-                    Some(previous_doc),
+                    previous_doc,
                     &err,
                 )
                 .await;
@@ -13430,11 +13662,13 @@ mod inner {
                 return Ok(false);
             }
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(namespace).await?;
-            self.validate_plugin_graph_repair_delete_candidate(namespace, |candidate| {
-                candidate.proxies.retain(|proxy| proxy.id != id);
-                candidate
-                    .plugin_configs
-                    .retain(|plugin| plugin.proxy_id.as_deref() != Some(id));
+            self.check_write_admission("proxy", namespace, id, || {
+                self.validate_plugin_graph_repair_delete_candidate(namespace, move |candidate| {
+                    candidate.proxies.retain(|proxy| proxy.id != id);
+                    candidate
+                        .plugin_configs
+                        .retain(|plugin| plugin.proxy_id.as_deref() != Some(id));
+                })
             })
             .await?;
             let deleted = mtls_lease
@@ -13461,14 +13695,15 @@ mod inner {
                                 // Capture upstream_id before deleting the proxy.
                                 // Namespace-predicated so a cross-namespace admin
                                 // call can never delete another namespace's proxy.
-                                let proxy_doc = this
-                                    .proxies()
-                                    .find_one(mongodb::bson::doc! {
+                                let proxy_doc = find_stored_document(
+                                    &this.proxies(),
+                                    mongodb::bson::doc! {
                                         "_id": namespaced_doc_id(namespace.as_str(), id.as_str()),
                                         "namespace": namespace.as_str(),
-                                    })
-                                    .session(&mut *s)
-                                    .await?;
+                                    },
+                                    Some(&mut *s),
+                                )
+                                .await?;
                                 let Some(proxy_doc) = proxy_doc else {
                                     return Ok((
                                         false,
@@ -14069,14 +14304,16 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease_for_mode(&consumer.namespace, mode)
                 .await?;
-            self.validate_mtls_dns_candidate(&consumer.namespace, |candidate| {
-                if let Some(existing) = candidate
-                    .consumers
-                    .iter_mut()
-                    .find(|existing| existing.id == consumer.id)
-                {
-                    *existing = consumer.clone();
-                }
+            self.check_write_admission("consumer", &consumer.namespace, &consumer.id, || {
+                self.validate_mtls_dns_candidate(&consumer.namespace, move |candidate| {
+                    overlay_updated_resource(
+                        &mut candidate.consumers,
+                        consumer,
+                        "consumer",
+                        &consumer.namespace,
+                        |existing| existing.id == consumer.id,
+                    );
+                })
             })
             .await?;
             let doc = consumer_to_doc(consumer)?;
@@ -14114,29 +14351,37 @@ mod inner {
                                             // Read the previous consumer in-session to diff
                                             // the identity keyspace (id ∪ username ∪
                                             // custom_id).
-                                            let previous = this
-                                                .consumers()
-                                                .find_one(doc! { "_id": composite_id.as_str() })
-                                                .session(&mut *s)
-                                                .await?;
+                                            let previous = find_stored_document(
+                                                &this.consumers(),
+                                                doc! { "_id": composite_id.as_str() },
+                                                Some(&mut *s),
+                                            )
+                                            .await?;
                                             let Some(previous) = previous else {
                                                 // Phantom update: no writes performed, no
                                                 // config-change record (DB-M4).
                                                 return Ok(false);
                                             };
-                                            let previous_consumer = doc_to_consumer(previous)
-                                                .map_err(|e| {
-                                                    mongodb::error::Error::custom(e.to_string())
-                                                })?;
+                                            let previous = this
+                                                .stored_consumer_identity(
+                                                    namespace,
+                                                    id,
+                                                    &previous,
+                                                    Some(&mut *s),
+                                                )
+                                                .await?;
                                             // A rename detaches every byte-for-byte
                                             // `access_control` entry naming the old
                                             // username; refuse it while one does.
-                                            if previous_consumer.username != *username
-                                                && let Some(plugin) = this
+                                            for old_username in &previous.usernames {
+                                                if old_username == username {
+                                                    continue;
+                                                }
+                                                if let Some(plugin) = this
                                                     .find_access_control_consumer_ref_opt_session(
                                                         Some(&mut *s),
                                                         namespace.as_str(),
-                                                        &previous_consumer.username,
+                                                        old_username,
                                                         crate::plugins::access_control::config_names_consumer_username,
                                                     )
                                                     .await
@@ -14145,16 +14390,18 @@ mod inner {
                                                             error.to_string(),
                                                         )
                                                     })?
-                                            {
-                                                return Err(mongodb::error::Error::custom(format!(
-                                                    "Consumer {:?} is referenced by \
-                                                     access_control plugin_config {:?} and \
-                                                     cannot be renamed",
-                                                    id, plugin.id
-                                                )));
+                                                {
+                                                    return Err(mongodb::error::Error::custom(
+                                                        format!(
+                                                            "Consumer {:?} is referenced by \
+                                                             access_control plugin_config {:?} and \
+                                                             cannot be renamed",
+                                                            id, plugin.id
+                                                        ),
+                                                    ));
+                                                }
                                             }
-                                            let old_values =
-                                                consumer_identity_values(&previous_consumer);
+                                            let old_values = previous.identity_values;
                                             let replace_result = this
                                                 .consumers()
                                                 .replace_one(
@@ -14213,34 +14460,47 @@ mod inner {
                         }
                         matched
                     } else {
-                        let previous_doc = self
-                            .consumers()
-                            .find_one(doc! { "_id": &composite_id })
-                            .await?;
+                        let previous_doc = find_stored_document(
+                            &self.consumers(),
+                            doc! { "_id": &composite_id },
+                            None,
+                        )
+                        .await?;
                         let Some(previous_doc) = previous_doc else {
                             return Ok(false);
                         };
-                        let previous_consumer = doc_to_consumer(previous_doc.clone())?;
+                        let previous = self
+                            .stored_consumer_identity(
+                                &consumer.namespace,
+                                &consumer.id,
+                                &previous_doc,
+                                None,
+                            )
+                            .await?;
                         // A rename detaches every byte-for-byte `access_control`
                         // entry naming the old username; refuse it while one does.
-                        if previous_consumer.username != consumer.username
-                            && let Some(plugin) = self
+                        for old_username in &previous.usernames {
+                            if *old_username == consumer.username {
+                                continue;
+                            }
+                            if let Some(plugin) = self
                                 .find_access_control_consumer_ref_opt_session(
                                     None,
                                     &consumer.namespace,
-                                    &previous_consumer.username,
+                                    old_username,
                                     crate::plugins::access_control::config_names_consumer_username,
                                 )
                                 .await?
-                        {
-                            anyhow::bail!(
-                                "Consumer {:?} is referenced by access_control plugin_config {:?} \
-                                 and cannot be renamed",
-                                consumer.id,
-                                plugin.id
-                            );
+                            {
+                                anyhow::bail!(
+                                    "Consumer {:?} is referenced by access_control plugin_config \
+                                     {:?} and cannot be renamed",
+                                    consumer.id,
+                                    plugin.id
+                                );
+                            }
                         }
-                        let old_values = consumer_identity_values(&previous_consumer);
+                        let old_values = previous.identity_values;
                         let added: Vec<String> = new_identity_values
                             .iter()
                             .filter(|value| !old_values.contains(value))
@@ -14309,7 +14569,7 @@ mod inner {
                                     &consumer.namespace,
                                     "consumer",
                                     &consumer.id,
-                                    Some(previous_doc),
+                                    previous_doc,
                                     &err,
                                 )
                                 .await;
@@ -14345,8 +14605,10 @@ mod inner {
         async fn delete_consumer(&self, namespace: &str, id: &str) -> Result<bool, anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(namespace).await?;
-            self.validate_mtls_dns_repair_delete_candidate(namespace, |candidate| {
-                candidate.consumers.retain(|consumer| consumer.id != id);
+            self.check_write_admission("consumer", namespace, id, || {
+                self.validate_mtls_dns_repair_delete_candidate(namespace, move |candidate| {
+                    candidate.consumers.retain(|consumer| consumer.id != id);
+                })
             })
             .await?;
             let composite_id = consumer_doc_id(namespace, id);
@@ -14361,38 +14623,43 @@ mod inner {
                                 (self, id.to_string(), namespace.to_string(), composite_id),
                                 |s, (this, id, namespace, composite_id)| {
                                     Box::pin(async move {
-                                        let consumer_doc = this
-                                            .consumers()
-                                            .find_one(doc! { "_id": composite_id.as_str() })
-                                            .session(&mut *s)
-                                            .await?;
+                                        let consumer_doc = find_stored_document(
+                                            &this.consumers(),
+                                            doc! { "_id": composite_id.as_str() },
+                                            Some(&mut *s),
+                                        )
+                                        .await?;
                                         let Some(consumer_doc) = consumer_doc else {
                                             return Ok(false);
                                         };
-                                        let username = consumer_doc
-                                            .get_str("username")
-                                            .map_err(|error| {
-                                                mongodb::error::Error::custom(format!(
-                                                    "consumer {:?} is missing username: {}",
-                                                    id, error
-                                                ))
-                                            })?
-                                            .to_string();
-                                        if let Some(plugin) = this
-                                            .find_access_control_consumer_ref_opt_session(
+                                        let stored = this
+                                            .stored_consumer_identity(
+                                                namespace,
+                                                id,
+                                                &consumer_doc,
                                                 Some(&mut *s),
-                                                namespace.as_str(),
-                                                &username,
-                                                access_control_plugin_allows_consumer,
                                             )
-                                            .await
-                                            .map_err(anyhow_to_mongo_error)?
-                                        {
-                                            return Err(mongodb::error::Error::custom(format!(
-                                                "Consumer {:?} is referenced by access_control \
-                                                 plugin_config {:?} and cannot be deleted",
-                                                id, plugin.id
-                                            )));
+                                            .await?;
+                                        for username in &stored.usernames {
+                                            if let Some(plugin) = this
+                                                .find_access_control_consumer_ref_opt_session(
+                                                    Some(&mut *s),
+                                                    namespace.as_str(),
+                                                    username,
+                                                    access_control_plugin_allows_consumer,
+                                                )
+                                                .await
+                                                .map_err(anyhow_to_mongo_error)?
+                                            {
+                                                return Err(mongodb::error::Error::custom(
+                                                    format!(
+                                                        "Consumer {:?} is referenced by \
+                                                         access_control plugin_config {:?} and \
+                                                         cannot be deleted",
+                                                        id, plugin.id
+                                                    ),
+                                                ));
+                                            }
                                         }
                                         let result = this
                                             .consumers()
@@ -14431,31 +14698,35 @@ mod inner {
                         deleted
                     } else {
                         // Standalone pre-checks (best-effort, no transaction).
-                        let existing = self
-                            .consumers()
-                            .find_one(doc! { "_id": &composite_id })
-                            .await?;
+                        let existing = find_stored_document(
+                            &self.consumers(),
+                            doc! { "_id": &composite_id },
+                            None,
+                        )
+                        .await?;
                         let Some(existing) = existing else {
                             return Ok(false);
                         };
-                        let username = existing.get_str("username").map_err(|error| {
-                            anyhow::anyhow!("consumer {:?} is missing username: {}", id, error)
-                        })?;
-                        if let Some(plugin) = self
-                            .find_access_control_consumer_ref_opt_session(
-                                None,
-                                namespace,
-                                username,
-                                access_control_plugin_allows_consumer,
-                            )
-                            .await?
-                        {
-                            anyhow::bail!(
-                                "Consumer {:?} is referenced by access_control plugin_config {:?} \
-                                 and cannot be deleted",
-                                id,
-                                plugin.id
-                            );
+                        let stored = self
+                            .stored_consumer_identity(namespace, id, &existing, None)
+                            .await?;
+                        for username in &stored.usernames {
+                            if let Some(plugin) = self
+                                .find_access_control_consumer_ref_opt_session(
+                                    None,
+                                    namespace,
+                                    username,
+                                    access_control_plugin_allows_consumer,
+                                )
+                                .await?
+                            {
+                                anyhow::bail!(
+                                    "Consumer {:?} is referenced by access_control plugin_config \
+                                     {:?} and cannot be deleted",
+                                    id,
+                                    plugin.id
+                                );
+                            }
                         }
                         let result = self
                             .consumers()
@@ -14501,17 +14772,15 @@ mod inner {
             id: &str,
         ) -> Result<Option<Consumer>, anyhow::Error> {
             let start = std::time::Instant::now();
-            let result = self
-                .consumers()
-                .find_one(doc! { "_id": consumer_doc_id(namespace, id) })
-                .await?;
+            let stored = find_stored_document(
+                &self.consumers(),
+                doc! { "_id": consumer_doc_id(namespace, id) },
+                None,
+            )
+            .await?;
             self.check_slow_query("get_consumer", start);
-            result
-                .map(|doc| {
-                    doc_to_consumer(doc).map_err(|error| {
-                        map_snapshot_document_error(true, "consumer", Some(id.to_string()), error)
-                    })
-                })
+            stored
+                .map(|stored| decode_stored_document(&stored, "consumer", id, doc_to_consumer))
                 .transpose()
         }
 
@@ -14724,18 +14993,21 @@ mod inner {
             id: &str,
         ) -> Result<Option<PluginConfig>, anyhow::Error> {
             let start = std::time::Instant::now();
-            let result = self
-                .plugin_configs()
-                .find_one(doc! {
+            let stored = find_stored_document(
+                &self.plugin_configs(),
+                doc! {
                     "_id": namespaced_doc_id(namespace, id),
                     "namespace": namespace,
-                })
-                .await?;
+                },
+                None,
+            )
+            .await?;
             self.check_slow_query("get_plugin_config", start);
-            match result {
-                Some(doc) => Ok(Some(doc_to_plugin_config(doc)?)),
-                None => Ok(None),
-            }
+            stored
+                .map(|stored| {
+                    decode_stored_document(&stored, "plugin_config", id, doc_to_plugin_config)
+                })
+                .transpose()
         }
 
         async fn get_plugin_configs_by_ids(
@@ -14866,32 +15138,30 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease(&upstream.namespace)
                 .await?;
-            let existing_doc = self
-                .upstreams()
-                .find_one(doc! {
+            let existing_doc = find_stored_document(
+                &self.upstreams(),
+                doc! {
                     "_id": namespaced_doc_id(&upstream.namespace, &upstream.id),
                     "namespace": &upstream.namespace,
-                })
-                .await?;
-            if existing_doc.is_none() {
+                },
+                None,
+            )
+            .await?;
+            let Some(existing_doc) = existing_doc else {
                 // No document in this namespace — phantom update, no
                 // config-change record (DB-M4).
                 mtls_lease.release().await?;
                 self.check_slow_query("update_upstream", start);
                 return Ok(false);
-            }
-            let existing_spec_id = match existing_doc.as_ref().and_then(|d| d.get("api_spec_id")) {
-                Some(Bson::String(s)) if !s.is_empty() => Some(s.clone()),
-                Some(Bson::Null) | None => None,
-                Some(other) => {
-                    mtls_lease.release().await?;
-                    anyhow::bail!(
-                        "upstream {} has non-string api_spec_id ownership tag: {:?}",
-                        upstream.id,
-                        other
-                    );
-                }
             };
+            let existing_spec_id =
+                match stored_api_spec_owner(&existing_doc, "upstream", &upstream.id) {
+                    Ok(owner) => owner,
+                    Err(error) => {
+                        mtls_lease.release().await?;
+                        return Err(error);
+                    }
+                };
             if let Some(sid) = existing_spec_id {
                 doc.insert("api_spec_id", sid);
             }
@@ -15117,13 +15387,15 @@ mod inner {
                 // does not disclose another namespace's relationships.
                 // Capture the document now so a post-delete re-check can
                 // restore it.
-                let existing = self
-                    .upstreams()
-                    .find_one(doc! {
+                let existing = find_stored_document(
+                    &self.upstreams(),
+                    doc! {
                         "_id": namespaced_doc_id(namespace, id),
                         "namespace": namespace,
-                    })
-                    .await?;
+                    },
+                    None,
+                )
+                .await?;
                 let Some(existing) = existing else {
                     self.check_slow_query("delete_upstream", start);
                     return Ok(false);
@@ -15174,7 +15446,8 @@ mod inner {
                     .count_documents(doc! { "upstream_id": id, "namespace": namespace })
                     .await?;
                 if proxy_refs_after > 0 {
-                    if let Err(err) = self.upstreams().insert_one(existing).await {
+                    let upstreams = self.upstreams().clone_with_type::<RawDocumentBuf>();
+                    if let Err(err) = upstreams.insert_one(existing).await {
                         return Err(anyhow::Error::new(err).context(format!(
                             "MongoDB standalone delete_upstream could not restore {:?} after a \
                              late proxy reference",
@@ -15204,18 +15477,19 @@ mod inner {
             id: &str,
         ) -> Result<Option<Upstream>, anyhow::Error> {
             let start = std::time::Instant::now();
-            let result = self
-                .upstreams()
-                .find_one(doc! {
+            let stored = find_stored_document(
+                &self.upstreams(),
+                doc! {
                     "_id": namespaced_doc_id(namespace, id),
                     "namespace": namespace,
-                })
-                .await?;
+                },
+                None,
+            )
+            .await?;
             self.check_slow_query("get_upstream", start);
-            match result {
-                Some(doc) => Ok(Some(doc_to_upstream(doc)?)),
-                None => Ok(None),
-            }
+            stored
+                .map(|stored| decode_stored_document(&stored, "upstream", id, doc_to_upstream))
+                .transpose()
         }
 
         async fn get_upstreams_by_ids(
@@ -17720,8 +17994,10 @@ mod inner {
                 .await?;
             let mut record = None;
             while cursor.advance().await? {
-                let parsed =
-                    Self::document_to_namespace_record(Some(name), cursor.deserialize_current()?)?;
+                let parsed = cursor
+                    .deserialize_current()
+                    .map_err(|_| NamespaceRegistryCorrupt::field("document"))
+                    .and_then(|doc| Self::document_to_namespace_record(Some(name), doc))?;
                 if record.replace(parsed).is_some() {
                     return Err(anyhow::Error::new(NamespaceRegistryCorrupt::field(
                         "identity",
@@ -18566,18 +18842,25 @@ mod inner {
             let mut previous_plugin_ids: Vec<String> = Vec::new();
             let proxy_to_persist: std::borrow::Cow<'_, crate::admin::api_specs::ExtractedBundle> = {
                 // 2. Existing proxy doc (may be absent on first replace or orphaned).
-                let existing_proxy_doc = self
-                    .proxies()
-                    .find_one(doc! {
+                let existing_proxy_doc = find_stored_document(
+                    &self.proxies(),
+                    doc! {
                         "_id": namespaced_doc_id(&spec.namespace, &spec.proxy_id),
                         "namespace": &spec.namespace,
-                    })
-                    .await?;
+                    },
+                    None,
+                )
+                .await?;
 
                 if let Some(existing_doc) = existing_proxy_doc {
                     previous_plugin_ids = associated_plugin_config_ids(&existing_doc);
                     // 3. Manual associations = existing plugins not in spec-owned set.
-                    let existing_proxy = doc_to_proxy(existing_doc)?;
+                    let existing_proxy = decode_stored_document(
+                        &existing_doc,
+                        "proxy",
+                        &spec.proxy_id,
+                        doc_to_proxy,
+                    )?;
                     let new_spec_plugin_ids: std::collections::HashSet<&str> = bundle
                         .proxy
                         .plugins
@@ -19914,17 +20197,17 @@ mod inner {
                                     .await?;
                                 let mut previous_plugin_ids = Vec::new();
                                 if let Some(pid) = proxy_id.as_deref() {
-                                    previous_plugin_ids = this
-                                        .proxies()
-                                        .find_one(doc! {
+                                    previous_plugin_ids = find_stored_document(
+                                        &this.proxies(),
+                                        doc! {
                                             "_id": namespaced_doc_id(namespace.as_str(), pid),
                                             "namespace": namespace.as_str(),
-                                        })
-                                        .session(&mut *s)
-                                        .await?
-                                        .as_ref()
-                                        .map(associated_plugin_config_ids)
-                                        .unwrap_or_default();
+                                        },
+                                        Some(&mut *s),
+                                    )
+                                    .await?
+                                    .map(|proxy| associated_plugin_config_ids(&proxy))
+                                    .unwrap_or_default();
                                     this.plugin_configs()
                                         .delete_many(doc! {
                                             "proxy_id": pid,
@@ -20026,16 +20309,17 @@ mod inner {
                 // replica set (see FERRUM_MONGO_REPLICA_SET).
                 let mut previous_plugin_ids = Vec::new();
                 if let Some(ref pid) = proxy_id {
-                    previous_plugin_ids = self
-                        .proxies()
-                        .find_one(doc! {
+                    previous_plugin_ids = find_stored_document(
+                        &self.proxies(),
+                        doc! {
                             "_id": namespaced_doc_id(namespace, pid),
                             "namespace": namespace,
-                        })
-                        .await?
-                        .as_ref()
-                        .map(associated_plugin_config_ids)
-                        .unwrap_or_default();
+                        },
+                        None,
+                    )
+                    .await?
+                    .map(|proxy| associated_plugin_config_ids(&proxy))
+                    .unwrap_or_default();
                     self.proxies()
                         .delete_one(doc! {
                             "_id": namespaced_doc_id(namespace, pid),
@@ -20478,7 +20762,8 @@ mod inner {
             session: Option<(&MongoConnectionBundle, &mut ClientSession)>,
             snapshot: bool,
         ) -> Result<Vec<Proxy>, anyhow::Error> {
-            self.find_proxies_opt_session(doc! { "namespace": namespace }, session, snapshot)
+            let filter = doc! { "namespace": namespace };
+            self.find_proxies_opt_session(namespace, filter, session, snapshot)
                 .await
         }
 
@@ -20486,10 +20771,12 @@ mod inner {
         /// namespace predicate.
         async fn find_proxies_opt_session(
             &self,
+            namespace: &str,
             filter: Document,
             session: Option<(&MongoConnectionBundle, &mut ClientSession)>,
             snapshot: bool,
         ) -> Result<Vec<Proxy>, anyhow::Error> {
+            let filter = without_repaired_document(filter, "proxy", namespace);
             let mut proxies = Vec::new();
 
             if let Some((connection, s)) = session {
@@ -20523,7 +20810,8 @@ mod inner {
             session: Option<(&MongoConnectionBundle, &mut ClientSession)>,
             snapshot: bool,
         ) -> Result<Vec<Consumer>, anyhow::Error> {
-            let filter = doc! { "namespace": namespace };
+            let filter =
+                without_repaired_document(doc! { "namespace": namespace }, "consumer", namespace);
             let mut consumers = Vec::new();
 
             // Sort by `_id` (which is `"{namespace}:{id}"`) so MongoDB uses
@@ -20577,7 +20865,8 @@ mod inner {
             session: Option<(&MongoConnectionBundle, &mut ClientSession)>,
             snapshot: bool,
         ) -> Result<Vec<PluginConfig>, anyhow::Error> {
-            self.find_plugin_configs_opt_session(doc! { "namespace": namespace }, session, snapshot)
+            let filter = doc! { "namespace": namespace };
+            self.find_plugin_configs_opt_session(namespace, filter, session, snapshot)
                 .await
         }
 
@@ -20585,10 +20874,12 @@ mod inner {
         /// carry the namespace predicate.
         async fn find_plugin_configs_opt_session(
             &self,
+            namespace: &str,
             filter: Document,
             session: Option<(&MongoConnectionBundle, &mut ClientSession)>,
             snapshot: bool,
         ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+            let filter = without_repaired_document(filter, "plugin_config", namespace);
             let mut plugin_configs = Vec::new();
 
             if let Some((connection, s)) = session {
@@ -20636,7 +20927,8 @@ mod inner {
             session: Option<(&MongoConnectionBundle, &mut ClientSession)>,
             snapshot: bool,
         ) -> Result<Vec<Upstream>, anyhow::Error> {
-            let filter = doc! { "namespace": namespace };
+            let filter =
+                without_repaired_document(doc! { "namespace": namespace }, "upstream", namespace);
             let mut upstreams = Vec::new();
 
             if let Some((connection, s)) = session {

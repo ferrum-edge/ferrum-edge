@@ -237,7 +237,8 @@ They answer `500`, issue no token and apply nothing:
 ```
 
 `resource_id` is absent when it is unknown, and the decode error itself is never
-returned. A retry does not help until the resource is repaired. The repair
+returned. A retry does not help until the resource is
+[repaired](admin_api.md#repairing-a-stored-resource-that-cannot-be-decoded). The repair
 changes the namespace, so a token from before it can be stale (`412`). Releases
 up to 1.7.0 answered `503` here, like an unavailable database.
 

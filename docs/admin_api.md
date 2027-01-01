@@ -564,7 +564,7 @@ authenticated `/health` and `/metrics` expose the process-static bounded phase
 and reason needed for node-local repair while HBONE/TCP control remains
 diagnosable.
 
-In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or by typed SQL row decoding** (a reachable backend served an undecodable row — e.g. malformed JSON in a column) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows (backup bootstrap is not eligible), matching the non-transient decode policy.
+In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or because a stored row or document cannot be decoded** (a reachable backend served damaged data — e.g. malformed JSON in a SQL column or invalid BSON in MongoDB; see [Repairing a stored resource](#repairing-a-stored-resource-that-cannot-be-decoded)) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows and documents (backup bootstrap is not eligible), matching the non-transient decode policy.
 
 While `admin_writes_enabled` is false because a database poll failed, every config-database mutation (CRUD, API specs, `POST /batch`, `POST /restore`) is refused before its handler runs with `503 {"error": "Database is currently unavailable — admin API is temporarily read-only", "failure_class": "connectivity"}`. Nothing was written; retry once a poll succeeds. `failure_class` is the same retryable class restore uses for its own connectivity aborts ([admin_backup_restore.md](admin_backup_restore.md)).
 
@@ -991,6 +991,26 @@ pauses admin writes fleet-wide. Nodes without
 a store (file and data-plane modes) check only their own configuration, and
 no node can see another process's environment, so a record named only by
 another gateway's `FERRUM_*` TLS settings is not protected by this check.
+
+## Repairing a stored resource that cannot be decoded
+
+A direct change in the database can leave a proxy, consumer, upstream or plugin
+config that the gateway cannot decode: malformed JSON in a SQL column, a field of
+the wrong type, or a MongoDB document that is not valid BSON. The gateway then
+keeps its last good configuration and reports `config_rejected`, and answers that
+need the resource return an error, in most cases one that names it.
+
+Repair it with an ordinary `PUT` or `DELETE` of its id. Neither needs the damaged
+content: the `PUT` body replaces the resource completely, and the checks before
+the write ignore the stored version. A plugin config needs its
+[`expected_proxy_ids`](#plugin-config-association-precondition-expected_proxy_ids),
+as for every write.
+
+- Every other resource is still read. With a policy that is checked against the
+  whole namespace, such as `mtls_auth` with `cert_field: san_dns`, a second
+  damaged resource blocks the repair of the first, and also the removal of the
+  policy. Then repair all but one of them in the database.
+- A damaged MongoDB namespace record has to be repaired in the database.
 
 ## Cached-config read fallback
 

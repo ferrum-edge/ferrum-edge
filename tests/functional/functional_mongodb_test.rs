@@ -2357,6 +2357,171 @@ async fn assert_store_delete_expected_enforced(url: &str, replica_set: Option<&s
     observer.drop().await.unwrap();
 }
 
+/// How a stored document becomes undecodable.
+#[derive(Clone, Copy, Debug)]
+enum StoredDamage {
+    /// Valid BSON that is not a valid resource.
+    Shape,
+    /// A string that is not UTF-8, so the document itself is not valid BSON.
+    Bytes,
+}
+
+async fn damage_stored_document(
+    observer: &MongoDatabase,
+    namespace: &str,
+    table: &str,
+    id: &str,
+    damage: StoredDamage,
+) {
+    use mongodb::bson::RawDocumentBuf;
+
+    let filter = doc! { "_id": mongo_doc_id(namespace, id) };
+    let replaced = match damage {
+        StoredDamage::Shape => {
+            let field = match table {
+                "proxies" => "hosts",
+                "consumers" => "credentials",
+                "upstreams" => "targets",
+                _ => "scope",
+            };
+            let update = doc! { "$set": { field: "damaged" } };
+            let documents = observer.collection::<Document>(table);
+            documents.update_one(filter, update).await
+        }
+        StoredDamage::Bytes => {
+            let documents = observer.collection::<RawDocumentBuf>(table);
+            let stored = documents
+                .find_one(filter.clone())
+                .await
+                .expect("read the stored bytes")
+                .expect("the document to damage");
+            // The username is the value that a repair needs the most.
+            let value: &[u8] = match table {
+                "proxies" => b"backend.example.com\0",
+                "consumers" => b"user-",
+                "upstreams" => b"a.example.com\0",
+                _ => b"cors\0",
+            };
+            let mut bytes = stored.into_bytes();
+            let at = bytes
+                .windows(value.len())
+                .position(|window| window == value)
+                .expect("the value to damage");
+            bytes[at] = 0xff;
+            let damaged = RawDocumentBuf::from_bytes(bytes).expect("the length is unchanged");
+            documents.replace_one(filter, damaged).await
+        }
+    }
+    .expect("damage a stored document");
+    assert_eq!(replaced.modified_count, 1, "{table} {id}");
+}
+
+/// Issues #8519 and #8520 through the real binary. Its poll loop meets the
+/// damage too, and must not close the Admin API that repairs it.
+async fn assert_undecodable_documents_are_repaired(
+    url: &str,
+    replica_set: Option<&str>,
+    damage: StoredDamage,
+) {
+    use crate::common::undecodable_repair::{RepairApi, assert_undecodable_resources_are_repaired};
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use reqwest::Method;
+
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    let mut harness = MongoTestHarness::new().await.expect("Create harness");
+    harness
+        .start_gateway_on_database(url, replica_set, observer.name())
+        .await
+        .expect("Start gateway");
+    let api = RepairApi {
+        base_url: harness.admin_base_url.clone(),
+        token: harness.generate_token().expect("token"),
+        namespace: "ferrum".to_string(),
+    };
+
+    let proxy = json!({"id": "polled", "listen_path": "/polled",
+        "backend_host": "backend.example.com", "backend_port": 8080});
+    let (status, reply) = api.call(Method::POST, "/proxies", Some(&proxy)).await;
+    assert_eq!(status, 201, "{reply}");
+    // A poll reads only changed documents. So the proxy is written again right
+    // before each damage, until a poll comes after both.
+    let mut polled = expected_ids_proxy("polled", &[]);
+    polled["backend_host"] = proxy["backend_host"].clone();
+    let polled = serde_json::from_value(polled).expect("proxy fixture");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(store.update_proxy(&polled).await.expect("write the proxy"));
+        damage_stored_document(&observer, "ferrum", "proxies", "polled", damage).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (_, health) = api.call(Method::GET, "/health", None).await;
+        if health["config_rejected"] == true {
+            assert_eq!(health["admin_writes_enabled"], true, "{health}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no poll rejected the damaged document: {health}"
+        );
+    }
+    let (status, reply) = api.call(Method::PUT, "/proxies/polled", Some(&proxy)).await;
+    assert_eq!(
+        status, 200,
+        "a rejected poll must not block the repair: {reply}"
+    );
+
+    assert_undecodable_resources_are_repaired(&api, "repair", |table, id| {
+        let observer = &observer;
+        async move { damage_stored_document(observer, "ferrum", table, &id, damage).await }
+    })
+    .await;
+    drop(harness);
+    observer.drop().await.expect("drop per-run database");
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_repairs_undecodable_documents() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    tokio::join!(
+        assert_undecodable_documents_are_repaired(&url, None, StoredDamage::Shape),
+        assert_undecodable_documents_are_repaired(&url, None, StoredDamage::Bytes),
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_replica_set_repairs_undecodable_documents() {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    ) {
+        return;
+    }
+    tokio::join!(
+        assert_undecodable_documents_are_repaired(&url, Some(&replica_set), StoredDamage::Shape),
+        assert_undecodable_documents_are_repaired(&url, Some(&replica_set), StoredDamage::Bytes),
+    );
+}
+
 /// The admission recheck inside a write reads the whole policy graph only when
 /// a stored or written plugin config needs it. Every refusal must survive that,
 /// and a write that needs no graph must not decode one.
