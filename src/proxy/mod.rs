@@ -6055,7 +6055,7 @@ pub(crate) fn effective_request_body_limit_for_protocol(
 pub(crate) fn redact_request_body_from_log_metadata<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
 ) {
-    metadata.remove("request_body");
+    metadata.remove(crate::plugins::REQUEST_BODY_METADATA_KEY);
     metadata.remove(ORIGINAL_RESPONSE_METADATA_STAMPED_KEY);
     metadata.remove(ORIGINAL_RESPONSE_CONTENT_TYPE_METADATA_KEY);
     metadata.remove(ORIGINAL_RESPONSE_CONTENT_LENGTH_METADATA_KEY);
@@ -6085,7 +6085,10 @@ pub(crate) fn redact_request_body_from_log_metadata<MS: std::hash::BuildHasher>(
 }
 
 pub(crate) fn clone_log_metadata(ctx: &RequestContext) -> crate::plugins::MetadataMap {
-    project_log_metadata(ctx, ctx.metadata.clone())
+    project_log_metadata(
+        ctx,
+        crate::plugins::clone_metadata_without_request_body(&ctx.metadata),
+    )
 }
 
 /// [`clone_log_metadata`] for a context whose own metadata map nothing reads
@@ -78513,6 +78516,22 @@ mod tests {
         );
 
         let metadata = clone_log_metadata(&ctx);
+
+        // The body is left out of the copy itself, not copied and then removed.
+        let copied = crate::plugins::clone_metadata_without_request_body(&ctx.metadata);
+        assert!(!copied.contains_key("request_body"));
+        assert_eq!(copied.len(), ctx.metadata.len() - 1);
+        assert!(
+            copied
+                .iter()
+                .all(|(key, value)| ctx.metadata.get(key) == Some(value))
+        );
+        let mut without_body = ctx.metadata.clone();
+        without_body.remove("request_body");
+        assert_eq!(
+            crate::plugins::clone_metadata_without_request_body(&without_body),
+            without_body
+        );
 
         assert!(!metadata.contains_key("request_body"));
         assert!(!metadata.contains_key("waf.rule_hits"));
