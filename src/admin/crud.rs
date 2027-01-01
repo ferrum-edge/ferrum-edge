@@ -30,7 +30,7 @@ use crate::config::db_backend::{
     validate_api_spec_restore_inputs, without_undecodable_target,
 };
 use crate::config::db_loader::{
-    is_proxy_plugin_association_load_error, is_row_decode_rejection, is_transient_database_error,
+    is_proxy_plugin_association_load_error, is_row_decode_rejection, is_undecodable_resource_error,
 };
 use crate::config::gateway_trust::GatewayTrustBundleRecord;
 use crate::config::policy_graph_scope::{PolicyGraphScope, requires_full_policy_graph};
@@ -102,17 +102,19 @@ pub(crate) fn process_global_frontend_conflict(
     )
 }
 
-/// Whether the running configuration has this stream proxy on `port` already, so
-/// that this process, and not another one, holds the port.
+/// Whether this process, and not another one, holds `port` for this stream
+/// proxy: the running configuration has it there, and its listener did not fail.
 fn running_proxy_listens_on(state: &AdminState, proxy: &Proxy, port: u16) -> bool {
     state.proxy_state.as_ref().is_some_and(|proxy_state| {
         let epoch = proxy_state.request_epoch.load();
+        let failures = proxy_state.stream_listener_manager.stream_bind_failures();
         epoch.config().proxies.iter().any(|running| {
             running.namespace == proxy.namespace
                 && running.id == proxy.id
                 && running.listen_port == Some(port)
+                && running.dispatch_kind.is_stream()
                 && running.dispatch_kind.is_udp() == proxy.dispatch_kind.is_udp()
-        })
+        }) && !failures.iter().any(|failure| failure.listen_port == port)
     })
 }
 
@@ -2066,6 +2068,23 @@ async fn validate_spiffe_identity_candidate(
         .load_namespace_snapshot(namespace)
         .await
         .map_err(AfterValidateError::Db)?;
+    overlay_plugin_write(db, namespace, &mut config, plugin)
+        .await
+        .map_err(AfterValidateError::Db)?;
+    config
+        .validate_mtls_auth_compatibility()
+        .map_err(AfterValidateError::BadRequest)
+}
+
+/// Apply a plugin config write to `config`. The Admin API appends a proxy-scoped
+/// write's association in the same transaction (issue #4611), so the proxy gets
+/// it here too.
+async fn overlay_plugin_write(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    config: &mut GatewayConfig,
+    plugin: &PluginConfig,
+) -> DbResult<()> {
     if let Some(existing) = config
         .plugin_configs
         .iter_mut()
@@ -2075,21 +2094,14 @@ async fn validate_spiffe_identity_candidate(
     } else {
         config.plugin_configs.push(plugin.clone());
     }
-    // The Admin API appends a proxy-scoped write's association in the same
-    // transaction (issue #4611), so judge the graph that write produces.
-    for proxy in plugin_attach_proxy_candidates(db, namespace, plugin)
-        .await
-        .map_err(AfterValidateError::Db)?
-    {
+    for proxy in plugin_attach_proxy_candidates(db, namespace, plugin).await? {
         if let Some(existing) = config.proxies.iter_mut().find(|item| item.id == proxy.id) {
             *existing = proxy;
         } else {
             config.proxies.push(proxy);
         }
     }
-    config
-        .validate_mtls_auth_compatibility()
-        .map_err(AfterValidateError::BadRequest)
+    Ok(())
 }
 
 async fn validate_mtls_auth_candidate(
@@ -2125,15 +2137,9 @@ async fn validate_mtls_auth_candidate(
         }
     }
     if let Some(plugin) = plugin {
-        if let Some(existing) = config
-            .plugin_configs
-            .iter_mut()
-            .find(|item| item.id == plugin.id)
-        {
-            *existing = plugin.clone();
-        } else {
-            config.plugin_configs.push(plugin.clone());
-        }
+        overlay_plugin_write(db, namespace, &mut config, plugin)
+            .await
+            .map_err(AfterValidateError::Db)?;
     }
     if let Some(removed_plugin_id) = removed_plugin_id {
         config
@@ -2574,9 +2580,10 @@ async fn validate_direct_api_spec_proxy_delete_restore_ownership(
 
 /// Validate the post-mutation named log-schema graph for one namespace.
 ///
-/// The authoritative snapshot is overlaid exactly as plugin CRUD/batch
+/// The authoritative policy graph is overlaid exactly as plugin CRUD/batch
 /// persistence will change it, then definitions and referrers are validated in
-/// an isolated registry bracket. No live registry state participates.
+/// an isolated registry bracket. No live registry state participates. Only
+/// plugin configs take part, so a damaged consumer or upstream is no obstacle.
 pub(crate) async fn validate_transaction_log_schema_candidates(
     db: &dyn DatabaseBackend,
     state: &AdminState,
@@ -2585,7 +2592,7 @@ pub(crate) async fn validate_transaction_log_schema_candidates(
     removed_plugin_id: Option<&str>,
 ) -> Result<(), AfterValidateError> {
     let mut candidate = db
-        .load_namespace_snapshot(namespace)
+        .load_namespace_policy_graph(namespace)
         .await
         .map_err(AfterValidateError::Db)?;
 
@@ -5585,7 +5592,8 @@ impl AdminResource for PluginConfig {
 /// reference, or an `mtls_auth` policy. So the checks that depend on the type
 /// of a removed config all apply. A check that cannot run because yet another
 /// stored resource is damaged is left out: the gateway cannot load the namespace
-/// anyway until that one is repaired too.
+/// anyway until that one is repaired too. The replacement has to be valid by
+/// itself in any case, or it would block the repair of the other one.
 async fn validate_undecodable_plugin_repair(
     db: &dyn DatabaseBackend,
     state: &AdminState,
@@ -5597,7 +5605,7 @@ async fn validate_undecodable_plugin_repair(
     let removed = replacement.is_none().then_some(id);
     let written = replacement.map_or(&[][..], std::slice::from_ref);
     let unless_damaged = |check: &str, result| match result {
-        Err(AfterValidateError::Db(error)) if !is_transient_database_error(&error) => {
+        Err(AfterValidateError::Db(error)) if is_undecodable_resource_error(&error) => {
             tracing::warn!(
                 "Repairing a plugin config without a check of {check} in its namespace: {}",
                 crate::startup::sanitize_startup_cause(&error, &[])
@@ -5606,6 +5614,20 @@ async fn validate_undecodable_plugin_repair(
         }
         result => result,
     };
+    if let Some(plugin) = replacement
+        && crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+    {
+        // The schema that it names is part of the graph check below.
+        let mut alone = plugin.clone();
+        if let Some(config) = alone.config.as_object_mut() {
+            config.remove("schema_ref");
+        }
+        validate_plugin_config_definition(state, &alone)
+            .await
+            .map_err(|error| {
+                AfterValidateError::BadRequest(vec![format!("Invalid plugin config: {error}")])
+            })?;
+    }
     unless_damaged(
         "mTLS identities",
         validate_mtls_auth_candidate(db, namespace, None, replacement, removed).await,

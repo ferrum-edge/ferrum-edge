@@ -120,6 +120,7 @@ pub async fn assert_undecodable_resources_are_repaired<D, F>(
     assert_repairs_keep_references(api, label, &damage).await;
     assert_spec_owned_proxy_is_repaired(api, label, &damage).await;
     assert_damaged_plugin_configs_are_repaired_in_turn(api, label, &damage).await;
+    assert_plugin_repairs_are_checked_beside_other_damage(api, label, &damage).await;
 
     let policy = format!("{label}-san-dns");
     for guarded in [false, true] {
@@ -181,11 +182,11 @@ where
     let logger = json!({"id": format!("{label}-logger"), "plugin_name": "stdout_logging",
         "scope": "global", "config": {"schema_ref": "audit"}});
     let unrelated = json!({"id": schema["id"], "plugin_name": "cors", "scope": "global",
-        "enabled": true, "config": {}});
+        "enabled": true, "config": {"allowed_origins": ["https://a.example.com"]}});
     let mut kept_schema = schema.clone();
     kept_schema["enabled"] = json!(true);
 
-    for (table, path, query, stored, referrer, replaced, kept, refusal) in [
+    for (table, path, query, stored, referrer, replaced, kept, refusal, reason) in [
         (
             "consumers",
             "/consumers",
@@ -195,6 +196,7 @@ where
             json!({"id": named, "username": format!("{named}-new")}),
             &member,
             409,
+            "access_control",
         ),
         (
             "plugin_configs",
@@ -205,6 +207,7 @@ where
             unrelated,
             &kept_schema,
             400,
+            "unknown schema",
         ),
     ] {
         api.create(path, stored).await;
@@ -220,6 +223,9 @@ where
         ] {
             let (status, reply) = api.call(method.clone(), &target, body).await;
             assert_eq!(status, expected, "{method} {target} {body:?}: {reply}");
+            if status == refusal {
+                assert!(reply.to_string().contains(reason), "{method}: {reply}");
+            }
         }
 
         let referrer = referrer["id"].as_str().expect("id");
@@ -242,7 +248,7 @@ async fn assert_damaged_plugin_configs_are_repaired_in_turn<D, F>(
     D: Fn(&'static str, String) -> F,
     F: Future<Output = ()>,
 {
-    let stored = [
+    let mut stored = [
         (
             "cors",
             json!({"allowed_origins": ["https://a.example.com"]}),
@@ -260,22 +266,27 @@ async fn assert_damaged_plugin_configs_are_repaired_in_turn<D, F>(
     for plugin in &stored {
         damage("plugin_configs", plugin["id"].as_str().expect("id").into()).await;
     }
+    stored[0]["config"] = json!({"allowed_origins": ["https://b.example.com"]});
     // A gateway that meets the other damaged ones cannot apply the write yet.
     for (plugin, method) in stored
         .iter()
         .zip([Method::PUT, Method::DELETE, Method::PUT])
     {
-        let path = format!(
-            "/plugins/config/{}{NO_PROXIES}",
-            plugin["id"].as_str().expect("id")
-        );
-        let path = format!("{path}&apply=async");
+        let resource = format!("/plugins/config/{}", plugin["id"].as_str().expect("id"));
+        let path = format!("{resource}{NO_PROXIES}&apply=async");
         let body = (method == Method::PUT).then_some(plugin);
         let (status, reply) = api.call(method.clone(), &path, body).await;
         assert!(
             (200..300).contains(&status),
             "{method} {path}: {status} {reply}"
         );
+        let (status, reply) = api.call(Method::GET, &resource, None).await;
+        if method == Method::PUT {
+            assert_eq!(status, 200, "{resource}: {reply}");
+            assert_eq!(reply["config"], plugin["config"], "{resource}");
+        } else {
+            assert_eq!(status, 404, "{resource}: {reply}");
+        }
     }
     for plugin in [&stored[0], &stored[2]] {
         let path = format!(
@@ -285,6 +296,113 @@ async fn assert_damaged_plugin_configs_are_repaired_in_turn<D, F>(
         let (status, reply) = api.call(Method::DELETE, &path, None).await;
         assert_eq!(status, 204, "DELETE {path}: {reply}");
     }
+}
+
+/// Other damage leaves out only the checks that have to read it, and a check
+/// that runs sees the graph as the repair leaves it.
+async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
+    api: &RepairApi,
+    label: &str,
+    damage: &D,
+) where
+    D: Fn(&'static str, String) -> F,
+    F: Future<Output = ()>,
+{
+    let global = |name: &str, plugin: &str, config: Value| {
+        json!({"id": format!("{label}-{name}"), "plugin_name": plugin, "scope": "global",
+            "enabled": true, "config": config})
+    };
+    let id = |resource: &Value| resource["id"].as_str().expect("id").to_string();
+    let target = |plugin: &Value| {
+        format!(
+            "/plugins/config/{}{NO_PROXIES}&apply=async",
+            plugin["id"].as_str().expect("id")
+        )
+    };
+    let refused = async |method: Method, path: String, body: Option<&Value>, reason: &str| {
+        let (status, reply) = api.call(method.clone(), &path, body).await;
+        assert_eq!(status, 400, "{method} {path} {body:?}: {reply}");
+        assert!(reply.to_string().contains(reason), "{method}: {reply}");
+    };
+    let accepted = async |method: Method, path: String, body: Option<&Value>| {
+        let (status, reply) = api.call(method.clone(), &path, body).await;
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {reply}"
+        );
+    };
+
+    // The references to a log schema are in the plugin configs, so a damaged
+    // upstream does not hide them.
+    let schema = global(
+        "used-schema",
+        "transaction_log_schema",
+        json!({"schemas": {"used": {"summary_type": "both"}}}),
+    );
+    let logger = global(
+        "schema-user",
+        "stdout_logging",
+        json!({"schema_ref": "used"}),
+    );
+    let cors = json!({"allowed_origins": ["https://a.example.com"]});
+    let upstream = json!({"id": format!("{label}-bystander"),
+        "targets": [{"host": "a.example.com", "port": 8080}]});
+    api.create("/plugins/config", &schema).await;
+    api.create("/plugins/config", &logger).await;
+    api.create("/upstreams", &upstream).await;
+    damage("plugin_configs", id(&schema)).await;
+    damage("upstreams", id(&upstream)).await;
+    let other = global("used-schema", "cors", cors.clone());
+    refused(Method::PUT, target(&schema), Some(&other), "unknown schema").await;
+    refused(Method::DELETE, target(&schema), None, "unknown schema").await;
+    accepted(Method::PUT, target(&schema), Some(&schema)).await;
+    let bystander = format!("/upstreams/{}?apply=async", id(&upstream));
+    accepted(Method::DELETE, bystander, None).await;
+    accepted(Method::DELETE, target(&logger), None).await;
+    accepted(Method::DELETE, target(&schema), None).await;
+
+    // A definition that is invalid by itself is refused although the graph
+    // cannot be read, because it would then block the repair of the other one.
+    let (first, second) = (
+        global("first-cors", "cors", cors.clone()),
+        global("second-cors", "correlation_id", json!({})),
+    );
+    for plugin in [&first, &second] {
+        api.create("/plugins/config", plugin).await;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("find a free port")
+        .port();
+    let plaintext = json!({"id": format!("{label}-plaintext"), "backend_scheme": "tcp",
+        "backend_host": "backend.example.com", "backend_port": 9000, "listen_port": port});
+    api.create("/proxies", &plaintext).await;
+    for plugin in [&first, &second] {
+        damage("plugin_configs", id(plugin)).await;
+    }
+    let empty = global("first-cors", "transaction_log_schema", json!({}));
+    refused(
+        Method::PUT,
+        target(&first),
+        Some(&empty),
+        "`schemas` is required",
+    )
+    .await;
+    accepted(Method::DELETE, target(&second), None).await;
+
+    // The repair attaches the plugin config to its proxy.
+    let mtls = json!({"id": first["id"], "plugin_name": "mtls_auth", "scope": "proxy",
+        "proxy_id": plaintext["id"], "enabled": true, "config": {"cert_field": "subject_cn"}});
+    refused(
+        Method::PUT,
+        target(&first),
+        Some(&mtls),
+        "cannot use `mtls_auth`",
+    )
+    .await;
+    accepted(Method::DELETE, target(&first), None).await;
+    let plaintext = format!("/proxies/{}", id(&plaintext));
+    accepted(Method::DELETE, plaintext, None).await;
 }
 
 /// A proxy that an API spec owns keeps its owner, and with it the right to use

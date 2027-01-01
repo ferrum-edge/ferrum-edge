@@ -123,6 +123,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   write no longer fail because of the resource that is being repaired. This also applies to the SQL databases, where the
   repair failed when a plugin config with a policy such as `mtls_auth` with `san_dns` needed the whole namespace. See
   [Repairing a stored resource](docs/admin_api.md#repairing-a-stored-resource-that-cannot-be-decoded).
+- **A proxy-scoped `mtls_auth` is refused on a stream proxy without TLS termination.** `POST` and `PUT /plugins/config`
+  did not see that the write attaches the plugin config to its proxy. They stored it, and the gateways then refused the
+  whole configuration. The answer is now `400`, as when the proxy is written last.
 - **MongoDB: invalid BSON in a namespace record or a verified consumer is named (issue #8519).** The conditional backup
   and restore, the deployment answers and `GET /consumers/{id}/verification` answered an unnamed `503` for it, like an
   unavailable database. They now answer `500` with `failure_class: "data_integrity"` and the type and id.

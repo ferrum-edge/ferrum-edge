@@ -1007,26 +1007,30 @@ the write ignore the stored version. A plugin config needs its
 as for every write.
 
 - The write is refused, as for an intact resource, if something still refers to
-  what it takes away: an `access_control` that names the consumer, or a plugin
-  config that uses a log schema.
+  what it takes away: a plugin config that uses a log schema, or an
+  `access_control` that names the consumer. For a `DELETE`, only its
+  `allowed_consumers` counts. For a `PUT` with another `username`, its
+  `disallowed_consumers` counts too.
 - Other resources are still read where a check needs them. With a policy that is
   checked against the whole namespace, such as `mtls_auth` with
   `cert_field: san_dns`, two damaged consumers block each other's repair and the
-  removal of the policy. Then repair one of them in the database.
-- If yet another resource is damaged, the repair of a plugin config goes on
-  without the checks that need to read it, and the gateway logs a warning for
-  each (`Repairing a plugin config without a check of ...`). Something may then
+  removal of the policy, and so do two damaged plugin configs. Then repair one of
+  them in the database.
+- Without such a policy, the repair of a plugin config goes on beside another
+  damaged resource. It leaves out the checks that need to read that one, and the
+  gateway logs a warning for each
+  (`Repairing a plugin config without a check of ...`). Something may then
   still refer to what the repair took away, such as a log schema. So look after
   the last repair whether the gateway still reports `config_rejected`.
 - Until the last damaged resource is repaired, a repair can answer `503` with
   `"applied": false`. It is stored then, but the gateway cannot load the
   configuration yet.
 - On MongoDB, some damage has to be repaired in the database: a namespace record
-  or a gateway trust bundle that cannot be decoded, a document whose `_id` is not
-  `<namespace>:<id>`, and an ownership tag (`api_spec_id`) that is an empty
-  string or neither a string nor `null`.
-  The write never guesses an owner, so that it cannot take a resource away from
-  its API spec.
+  or a gateway trust bundle that cannot be decoded, and a document whose `_id` is
+  not `<namespace>:<id>`.
+- On MongoDB, an upstream or plugin config whose ownership tag (`api_spec_id`) is
+  an empty string, or neither a string nor `null`, can only be deleted. A `PUT`
+  is refused, because it would take the resource away from its API spec.
 
 ## Cached-config read fallback
 

@@ -512,6 +512,21 @@ pub(crate) fn is_undecodable_sql_value(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Returns `true` when a read failed because of what the store holds: a stored
+/// resource or plugin association that cannot be decoded. An outage, a refused
+/// query or a failed task is not one.
+pub(crate) fn is_undecodable_resource_error(error: &anyhow::Error) -> bool {
+    is_row_decode_rejection(error)
+        || is_undecodable_sql_value(error)
+        || error.chain().any(|cause| {
+            cause.is::<SnapshotDataIntegrityError>()
+                || cause.is::<UndecodableAdmissionRow>()
+                || cause
+                    .downcast_ref::<ProxyPluginAssociationLoadError>()
+                    .is_some_and(|error| error.source.is_none())
+        })
+}
+
 /// Attach a [`RowDecodeRejection`] marker of a SQL row unless one is already
 /// present.
 ///
@@ -555,6 +570,19 @@ fn mark_decode_rejection(
     }
 }
 
+/// The decode reason of a row that a synchronous admission check met, without
+/// the poll-loop meaning of [`RowDecodeRejection`].
+#[derive(Debug)]
+struct UndecodableAdmissionRow(String);
+
+impl std::fmt::Display for UndecodableAdmissionRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UndecodableAdmissionRow {}
+
 /// Drop a [`RowDecodeRejection`] marker, preserving the actionable decode
 /// reason. Used by synchronous admission validation so admin-write failures
 /// are not classified as poll-loop repairable rejections.
@@ -563,7 +591,7 @@ fn demote_row_decode_rejection(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     match error.downcast::<RowDecodeRejection>() {
-        Ok(rejection) => anyhow::Error::msg(rejection.reason),
+        Ok(rejection) => anyhow::Error::new(UndecodableAdmissionRow(rejection.reason)),
         Err(error) => error,
     }
 }
@@ -16992,7 +17020,7 @@ mod proxy_insert_sql_drift_tests {
 mod row_decode_rejection_classification_tests {
     use super::{
         FullLoadPurpose, ProxyPluginAssociationLoadError, is_row_decode_rejection,
-        is_transient_database_error, mark_row_decode_rejection,
+        is_transient_database_error, is_undecodable_resource_error, mark_row_decode_rejection,
     };
 
     #[test]
@@ -17056,6 +17084,17 @@ mod row_decode_rejection_classification_tests {
             !is_row_decode_rejection(&mapped),
             "admission must demote the poll marker: {mapped:#}"
         );
+        assert!(
+            is_undecodable_resource_error(&mapped),
+            "a repair must still tell it from a failed query: {mapped:#}"
+        );
+        for failed in [
+            sqlx::Error::Protocol("permission denied for table consumers".into()),
+            sqlx::Error::PoolTimedOut,
+        ] {
+            let failed = anyhow::Error::new(failed).context("load consumers");
+            assert!(!is_undecodable_resource_error(&failed), "{failed:#}");
+        }
         assert!(
             mapped
                 .to_string()
