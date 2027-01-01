@@ -445,7 +445,17 @@ async fn tcp_retry_rotates_idle_budget_for_plain_and_passthrough() {
         let second = ports::reserve_port().await.unwrap();
         let second_port = second.port;
         let (manager, port) = start_manager_on_fresh_tcp_port(|port| {
-            retry_config(port, first.port, second_port, false, passthrough)
+            let mut config = retry_config(port, first.port, second_port, false, passthrough);
+            // Hosts that drop the SYN to an unlistened port fail the first lane
+            // by timeout instead of refusal (`RefusedTcpPort`). Keep that well
+            // inside the accept deadline below; only idle budgets matter here.
+            config.proxies[0]
+                .dispatch_port_overrides
+                .as_mut()
+                .and_then(|lanes| lanes.get_mut(&8001))
+                .expect("first lane override")
+                .connect_timeout_ms = Some(500);
+            config
         })
         .await;
         let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
