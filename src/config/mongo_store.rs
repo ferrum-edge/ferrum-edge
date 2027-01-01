@@ -15313,7 +15313,8 @@ mod inner {
         ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
             let start = std::time::Instant::now();
             // Served by the `upstream_id` index of `proxies`. `$ne: null` also
-            // leaves out documents without the field.
+            // leaves out documents without the field. Sorted below, because this
+            // index does not hold the order of `id`.
             let mut cursor = self
                 .proxies()
                 .find(doc! {
@@ -15322,7 +15323,6 @@ mod inner {
                     "upstream_subset": { "$ne": Bson::Null },
                 })
                 .projection(doc! { "_id": 0, "id": 1, "upstream_subset": 1 })
-                .sort(doc! { "id": 1 })
                 .await?;
             let mut references = Vec::new();
             while cursor.advance().await? {
@@ -15339,6 +15339,7 @@ mod inner {
                 });
             }
             self.check_slow_query("list_proxy_subset_references", start);
+            references.sort_unstable();
             Ok(references)
         }
 

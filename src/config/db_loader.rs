@@ -315,6 +315,13 @@ pub(crate) const MYSQL_PROXY_ROUTE_LOCK_INSERT_SQL: &str = "INSERT INTO proxy_ro
 /// incremental loaders match on this exact string.
 pub(crate) const GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE: &str = "gateway_trust_bundle";
 
+/// The proxies of a namespace that name one upstream together with a subset.
+/// Without `ORDER BY`: asked for the order of `id`, SQLite reads the whole
+/// namespace through `idx_proxies_ns_id` instead of seeking
+/// `idx_proxies_ns_upstream_id`.
+pub(crate) const PROXY_SUBSET_REFERENCES_SQL: &str = "SELECT id, upstream_subset FROM proxies \
+     WHERE namespace = ? AND upstream_id = ? AND upstream_subset IS NOT NULL";
+
 /// The newest retained change sequence of each of `resource_types` types in a
 /// namespace. Binds `(namespace, resource_type)` once per type.
 ///
@@ -7998,13 +8005,11 @@ impl DatabaseStore {
         upstream_id: &str,
     ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
         let start = Instant::now();
-        let rows: Vec<AnyRow> = sqlx::query(self.q("SELECT id, upstream_subset FROM proxies \
-             WHERE namespace = ? AND upstream_id = ? AND upstream_subset IS NOT NULL \
-             ORDER BY id"))
-        .bind(namespace)
-        .bind(upstream_id)
-        .fetch_all(&self.pool())
-        .await?;
+        let rows: Vec<AnyRow> = sqlx::query(self.q(PROXY_SUBSET_REFERENCES_SQL))
+            .bind(namespace)
+            .bind(upstream_id)
+            .fetch_all(&self.pool())
+            .await?;
         self.check_slow_query("list_proxy_subset_references", start);
         let mut references = Vec::with_capacity(rows.len());
         for row in &rows {
@@ -8015,6 +8020,7 @@ impl DatabaseStore {
                 });
             }
         }
+        references.sort_unstable();
         Ok(references)
     }
 
