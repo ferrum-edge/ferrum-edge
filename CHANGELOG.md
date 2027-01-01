@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Plain-UDP listeners run on the relay shard threads.** In serving modes, a
+  listener receives on one `ferrum-relay-N` thread and its sessions are spread
+  over all of them, as TCP/TLS connections already are. Small request/response
+  traffic gets more throughput and a lower median latency. `on_stream_connect`,
+  `on_udp_datagram` and `on_stream_disconnect` of a custom plugin now run on a
+  single-threaded Tokio runtime for plain UDP, where
+  `tokio::task::block_in_place` panics. Listeners that terminate DTLS are not
+  affected.
 - **Small HTTP/2 and gRPC responses cost the gateway less.** Since 1.0.0, each
   response tracked its own bytes inside the HTTP/2 library, and one that ended
   before they were written kept its task, set a timer and was woken once more.

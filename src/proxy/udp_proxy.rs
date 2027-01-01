@@ -589,11 +589,15 @@ struct UdpSession {
     /// Per-datagram hooks mutate only `metadata`; disconnect-summary construction
     /// re-projects this state after cloning that final writable map.
     correlation_ids: CorrelationIdState,
-    /// Plugins and proxy metadata resolved from the RequestEpoch used to create this session.
-    plugins: Arc<Vec<Arc<dyn Plugin>>>,
     /// Ends this session when its proxy's datagram-hook policy changes after
     /// admission. `None` only for directly constructed test sessions.
     datagram_policy_fence: Option<UdpDatagramPolicyFence>,
+    /// Plugins and proxy metadata resolved from the RequestEpoch used to create this session.
+    ///
+    /// Declared after `datagram_plugins` and `datagram_policy_fence`, which hold
+    /// some of the same plugins: fields drop in order, so the last reference a
+    /// session holds to a retired plugin is released through this guard.
+    plugins: crate::proxy::relay_shards::DropArcOnMainRuntime<Vec<Arc<dyn Plugin>>>,
     datagram_client_ip: Arc<str>,
     /// Typed form of `datagram_client_ip`, computed once at admission.
     datagram_client_addr: IpAddr,
@@ -3145,8 +3149,9 @@ pub(crate) struct UdpSetupProgress {
 /// The admitted epoch's attribution for a setup attempt, captured at the
 /// `on_stream_connect` chain's exit and never re-read from the current epoch.
 struct UdpSetupAttribution {
-    /// The exact stream plugin slice this attempt was admitted against.
-    plugins: Arc<Vec<Arc<dyn Plugin>>>,
+    /// The exact stream plugin slice this attempt was admitted against. It
+    /// outlives the setup's epoch, so it releases through the same guard.
+    plugins: crate::proxy::relay_shards::DropArcOnMainRuntime<Vec<Arc<dyn Plugin>>>,
     proxy_name: Option<String>,
     protocol: String,
     proxy_lifecycle_generation: Option<u64>,
@@ -3192,7 +3197,7 @@ impl UdpSetupProgress {
         stream_ctx: &StreamConnectionContext,
     ) {
         self.attribution = Some(UdpSetupAttribution {
-            plugins,
+            plugins: crate::proxy::relay_shards::DropArcOnMainRuntime::new(plugins),
             proxy_name: proxy_name.map(str::to_string),
             protocol: backend_scheme.to_string(),
             proxy_lifecycle_generation: stream_ctx.proxy_lifecycle_generation,
@@ -4396,7 +4401,40 @@ pub async fn start_udp_listener(cfg: UdpListenerConfig) -> Result<(), anyhow::Er
 /// plain-UDP frontend socket, or the DTLS server and its session drivers), so
 /// it is released when the socket closes rather than when this function
 /// returns. A bind that fails never arms it.
+///
+/// When the process has relay shards, a plain-UDP listener runs on one of them
+/// and its sessions are spread over all of them (see [`spawn_new_session_datagram`]). On
+/// the shared `multi_thread` runtime every datagram crosses two tasks that
+/// share one I/O driver, so workers keep parking and waking each other. A DTLS
+/// listener stays on the main runtime.
 pub async fn start_udp_listener_holding_port(
+    cfg: UdpListenerConfig,
+    udp_port_hold: Option<UdpPortHold>,
+) -> Result<(), anyhow::Error> {
+    let shard = if cfg.frontend_dtls_config.is_none() {
+        crate::proxy::relay_shards::next_handle()
+    } else {
+        None
+    };
+    let Some(shard) = shard else {
+        return run_udp_listener(cfg, udp_port_hold).await;
+    };
+    // A `JoinSet` rather than a bare handle: dropping this future still stops
+    // the listener.
+    let mut listener = tokio::task::JoinSet::new();
+    listener.spawn_on(run_udp_listener(cfg, udp_port_hold), &shard);
+    match listener.join_next().await {
+        Some(Ok(result)) => result,
+        Some(Err(error)) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            // The shard shut down, which ends every task it runs.
+            Err(_) => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
+async fn run_udp_listener(
     cfg: UdpListenerConfig,
     udp_port_hold: Option<UdpPortHold>,
 ) -> Result<(), anyhow::Error> {
@@ -5818,7 +5856,7 @@ fn spawn_new_session_datagram(
     let client_ip = udp_session_client_ip(identity.resolved());
     let setup_started = Instant::now();
     let connected_wall_at = crate::time_compat::UtcTimestamp::now();
-    tokio::spawn(async move {
+    let setup = async move {
         // The gate removes the pending entry (dropping any queued follow-up
         // datagrams wholesale) on every path that doesn't complete the
         // queue-drain handoff; the success path removes the entry atomically
@@ -5932,7 +5970,19 @@ fn spawn_new_session_datagram(
                 progress.emit_setup_failure_if_owner(failure).await;
             }
         }
-    });
+    };
+    // The whole session (setup, backend socket, reply task) lives where its
+    // setup runs. The receiving shard takes its share: leaving it out measured
+    // about 12% fewer requests per second, because a reply on that thread needs
+    // no wakeup of another one.
+    match crate::proxy::relay_shards::next_handle() {
+        Some(shard) => {
+            shard.spawn(setup);
+        }
+        None => {
+            tokio::spawn(setup);
+        }
+    }
 }
 
 fn is_client_or_policy_udp_setup_drop(error: &anyhow::Error) -> bool {
@@ -6028,7 +6078,9 @@ async fn process_new_session_datagram(
     let auth_max_lifetime_seconds =
         crate::proxy::auth_lifetime::authenticated_stream_max_lifetime_seconds();
 
-    let epoch = request_epoch.load();
+    // Declared before everything that borrows from it, so it drops last here and
+    // a retired epoch is destroyed on the main runtime, not on a shard.
+    let epoch = crate::proxy::relay_shards::DropArcOnMainRuntime::new(request_epoch.load());
     let view = resolve_udp_session_epoch_view(
         proxy_id,
         proxy_namespace,
@@ -6738,7 +6790,7 @@ fn spawn_session_cleanup(
     mut shutdown: watch::Receiver<bool>,
     cleanup_interval_seconds: u64,
 ) {
-    tokio::spawn(async move {
+    spawn_on_main_runtime(async move {
         let mut interval =
             tokio::time::interval(Duration::from_secs(cleanup_interval_seconds.max(1)));
         loop {
@@ -10419,7 +10471,7 @@ async fn create_session(
         local_addr: std::sync::OnceLock::new(),
         node_waypoint_destination,
         node_waypoint_source,
-        plugins: Arc::clone(&plugins),
+        plugins: crate::proxy::relay_shards::DropArcOnMainRuntime::new(Arc::clone(&plugins)),
         datagram_plugins: Arc::clone(&datagram_plugins),
         datagram_policy_fence: Some(UdpDatagramPolicyFence::new(
             Arc::clone(request_epoch),
@@ -10520,14 +10572,12 @@ async fn create_session(
     let reply_metrics = metrics.clone();
     let reply_sessions = sessions.clone();
     let reply_dtls = dtls_conn;
-    let reply_plugins = Arc::clone(&plugins);
     let reply_proxy_name = proxy_name.clone();
     let reply_proxy_namespace = proxy_namespace.clone();
     let reply_backend_scheme = backend_scheme;
     let reply_amplification_factor = proxy.udp_max_response_amplification_factor;
     let reply_adaptive_handle =
         adaptive_buffer.proxy_handle(&reply_proxy_namespace, &reply_proxy_id);
-    let reply_datagram_plugins = Arc::clone(&datagram_plugins);
     let reply_dgram_client_ip = Arc::clone(&datagram_client_ip);
     let reply_dgram_proxy_id = Arc::clone(&datagram_proxy_id);
     let reply_dgram_proxy_name = datagram_proxy_name;
@@ -10877,7 +10927,7 @@ async fn create_session(
                         ) {
                             continue 'reply_linux;
                         }
-                        if !reply_datagram_plugins.is_empty() {
+                        if !reply_session.datagram_plugins.is_empty() {
                             let ctx = UdpDatagramContext {
                                 client_ip: reply_dgram_client_ip.clone(),
                                 client_ip_addr: reply_session.datagram_client_addr,
@@ -10892,7 +10942,7 @@ async fn create_session(
                                 admission_datagram: false,
                             };
                             match udp_reply_commit_after_backend_hooks(
-                                reply_datagram_plugins.as_ref(),
+                                reply_session.datagram_plugins.as_ref(),
                                 &ctx,
                                 reply_authorization_plan,
                             )
@@ -11318,7 +11368,7 @@ async fn create_session(
                             ) {
                                 continue;
                             }
-                            if !reply_datagram_plugins.is_empty() {
+                            if !reply_session.datagram_plugins.is_empty() {
                                 let ctx = UdpDatagramContext {
                                     client_ip: reply_dgram_client_ip.clone(),
                                     client_ip_addr: reply_session.datagram_client_addr,
@@ -11335,7 +11385,7 @@ async fn create_session(
                                     admission_datagram: false,
                                 };
                                 match udp_reply_commit_after_backend_hooks(
-                                    reply_datagram_plugins.as_ref(),
+                                    reply_session.datagram_plugins.as_ref(),
                                     &ctx,
                                     reply_authorization_plan,
                                 )
@@ -12027,7 +12077,7 @@ async fn create_session(
                 // Run backend→client per-datagram plugin hooks raced against the
                 // same absolute plan. A hook that stays pending past the deadline
                 // is cancelled immediately; the payload is not delivered.
-                if !reply_datagram_plugins.is_empty() {
+                if !reply_session.datagram_plugins.is_empty() {
                     let ctx = UdpDatagramContext {
                         client_ip: reply_dgram_client_ip.clone(),
                         client_ip_addr: reply_session.datagram_client_addr,
@@ -12042,7 +12092,7 @@ async fn create_session(
                         admission_datagram: false,
                     };
                     match udp_reply_commit_after_backend_hooks(
-                        reply_datagram_plugins.as_ref(),
+                        reply_session.datagram_plugins.as_ref(),
                         &ctx,
                         reply_authorization_plan,
                     )
@@ -12321,7 +12371,7 @@ async fn create_session(
                                 }
                                 // Backend→client plugin hooks on batched datagram,
                                 // raced against the same absolute plan.
-                                if !reply_datagram_plugins.is_empty() {
+                                if !reply_session.datagram_plugins.is_empty() {
                                     let ctx = UdpDatagramContext {
                                         client_ip: reply_dgram_client_ip.clone(),
                                         client_ip_addr: reply_session.datagram_client_addr,
@@ -12338,7 +12388,7 @@ async fn create_session(
                                         admission_datagram: false,
                                     };
                                     match udp_reply_commit_after_backend_hooks(
-                                        reply_datagram_plugins.as_ref(),
+                                        reply_session.datagram_plugins.as_ref(),
                                         &ctx,
                                         reply_authorization_plan,
                                     )
@@ -12549,7 +12599,7 @@ async fn create_session(
                                                 reply_metrics.note_session_evicted();
                                                 let error_message = e.to_string();
                                                 emit_udp_stream_disconnect(
-                                                &reply_plugins,
+                                                &reply_session.plugins,
                                                 UdpDisconnectContext {
                                                     namespace: &reply_proxy_namespace,
                                                     proxy_id: &reply_proxy_id,
@@ -12802,7 +12852,7 @@ async fn create_session(
             let disconnected_ms = coarse_epoch_millis();
             let disconnected_wall_at = crate::time_compat::UtcTimestamp::now();
             emit_udp_stream_disconnect(
-                &reply_plugins,
+                &reply_session.plugins,
                 UdpDisconnectContext {
                     namespace: &reply_proxy_namespace,
                     proxy_id: &reply_proxy_id,
@@ -13055,6 +13105,20 @@ fn resolve_or_reuse_backend_target(
 /// fire UDP/DTLS idle expiry, and must not distort `duration_ms`.
 static COARSE_EPOCH_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Spawns periodic listener work on the main runtime. A plain-UDP listener runs
+/// on a relay shard, and such work must neither take time from the datagrams
+/// there nor wait behind them.
+fn spawn_on_main_runtime(task: impl std::future::Future<Output = ()> + Send + 'static) {
+    match crate::proxy::relay_shards::main_runtime_handle() {
+        Some(main) => {
+            main.spawn(task);
+        }
+        None => {
+            tokio::spawn(task);
+        }
+    }
+}
+
 /// Start the background timer that updates `COARSE_EPOCH_MS` every 100ms.
 /// Safe to call multiple times; only the first call spawns the task.
 fn ensure_coarse_timer_started() {
@@ -13063,7 +13127,7 @@ fn ensure_coarse_timer_started() {
     INIT.call_once(|| {
         // Seed with the process-monotonic clock.
         COARSE_EPOCH_MS.store(mono_millis_precise(), Ordering::Relaxed);
-        tokio::spawn(async {
+        spawn_on_main_runtime(async {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
             loop {
                 interval.tick().await;
@@ -13205,7 +13269,7 @@ impl UdpAuthorizationSessionProbe {
             local_addr: std::sync::OnceLock::new(),
             node_waypoint_destination: None,
             node_waypoint_source: None,
-            plugins: Arc::new(Vec::new()),
+            plugins: crate::proxy::relay_shards::DropArcOnMainRuntime::new(Arc::new(Vec::new())),
             datagram_plugins: Arc::from([]),
             datagram_policy_fence: None,
             datagram_client_ip: Arc::from("127.0.0.1"),
@@ -13609,7 +13673,7 @@ impl UdpEgressWriterProbe {
             local_addr: std::sync::OnceLock::new(),
             node_waypoint_destination: None,
             node_waypoint_source: None,
-            plugins: Arc::new(Vec::new()),
+            plugins: crate::proxy::relay_shards::DropArcOnMainRuntime::new(Arc::new(Vec::new())),
             datagram_plugins: Arc::from([]),
             datagram_policy_fence: None,
             datagram_client_ip: Arc::from("127.0.0.1"),
@@ -13893,7 +13957,7 @@ mod tests {
             local_addr: std::sync::OnceLock::new(),
             node_waypoint_destination: None,
             node_waypoint_source: None,
-            plugins: Arc::new(Vec::new()),
+            plugins: crate::proxy::relay_shards::DropArcOnMainRuntime::new(Arc::new(Vec::new())),
             datagram_plugins: Arc::from([]),
             datagram_policy_fence: None,
             datagram_client_ip: Arc::from("127.0.0.1"),
@@ -15381,7 +15445,7 @@ backend_tls_verify_server_cert: false
             local_addr: std::sync::OnceLock::new(),
             node_waypoint_destination: None,
             node_waypoint_source: None,
-            plugins: Arc::new(Vec::new()),
+            plugins: crate::proxy::relay_shards::DropArcOnMainRuntime::new(Arc::new(Vec::new())),
             datagram_plugins: Arc::from([]),
             datagram_policy_fence: None,
             datagram_client_ip: Arc::from("127.0.0.1"),
