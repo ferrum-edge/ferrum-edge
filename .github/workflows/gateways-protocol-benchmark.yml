@@ -112,14 +112,7 @@ jobs:
       fail-fast: false
       matrix:
         protocol:
-          - http1-tls
-          - http2
-          - http3
-          - grpcs
-          - wss
-          - tcp-tls
           - udp
-          - udp-dtls
 
     steps:
       - name: Skip protocol?
@@ -134,7 +127,17 @@ jobs:
               echo "Protocol ${{ matrix.protocol }} is in skip list — ending job."
               ;;
             *)
-              echo "skip=false" >> "$GITHUB_OUTPUT"
+              # Bench branch only (#8521): GitHub assigns the processor at
+              # random, so give the runner back unless it is the one to measure.
+              model=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p')
+              echo "runner CPU: $model"
+              case "$model" in
+                *6975P-C*) echo "skip=false" >> "$GITHUB_OUTPUT" ;;
+                *)
+                  echo "::notice title=CPU gate::$model is not a Xeon 6975P-C; skipping"
+                  echo "skip=true" >> "$GITHUB_OUTPUT"
+                  ;;
+              esac
               ;;
           esac
 
