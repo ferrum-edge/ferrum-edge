@@ -1318,10 +1318,45 @@ fn restore_namespace_last_known_good(
     append_namespace_resources_from(config, previous, namespace);
 }
 
+/// The cursor each namespace's content in a full-load snapshot stands at: the
+/// boundary just captured when the namespace was refreshed, and its last
+/// accepted cursor when it kept its previous content.
+///
+/// Without the second part, a partial reload would sum fewer namespaces than the
+/// snapshot holds. The published revision is the lower limit, so it would win
+/// over that smaller sum and new content would go out at an unchanged revision,
+/// which a mesh data plane refuses as divergent (issue #8510).
+///
+/// A namespace without an accepted cursor contributes nothing: this process
+/// never published content for it.
+fn full_load_snapshot_sequences(
+    namespaces: &[String],
+    previous: &HashMap<String, u64>,
+    refreshed: &HashMap<String, u64>,
+) -> HashMap<String, u64> {
+    namespaces
+        .iter()
+        .filter_map(|namespace| {
+            refreshed
+                .get(namespace)
+                .or_else(|| previous.get(namespace))
+                .map(|sequence| (namespace.clone(), *sequence))
+        })
+        .collect()
+}
+
+/// Load every namespace in scope and stamp the combined snapshot with its mesh
+/// revision.
+///
+/// `previous` is the snapshot a namespace falls back to when it cannot be
+/// refreshed, and `previous_sequences` the cursors that snapshot was accepted
+/// at. The returned cursors cover only the refreshed namespaces.
+#[allow(clippy::too_many_arguments)]
 async fn load_full_config_multi_with_sequence(
     db: &(impl CpFullLoadSource + ?Sized),
     namespaces: &[String],
     previous: &GatewayConfig,
+    previous_sequences: &HashMap<String, u64>,
     scope: &CpScope,
     mesh_authority: Option<&str>,
     mesh_sequence_floor: u64,
@@ -1515,7 +1550,13 @@ async fn load_full_config_multi_with_sequence(
     // The in-process floor is applied only after those safe captures and acts
     // solely as a monotonic lower bound while the process is alive.
     let mesh_sequence = if mesh_authority.is_some() {
-        scope.mesh_full_load_sequence(&sequences, store_global_sequence, mesh_sequence_floor)
+        let snapshot_sequences =
+            full_load_snapshot_sequences(&boundary_namespaces, previous_sequences, &sequences);
+        scope.mesh_full_load_sequence(
+            &snapshot_sequences,
+            store_global_sequence,
+            mesh_sequence_floor,
+        )
     } else {
         0
     };
@@ -1542,6 +1583,7 @@ pub async fn load_full_config_multi_with_sequence_for_test(
     db: &(impl CpFullLoadSource + ?Sized),
     namespaces: &[String],
     previous: &GatewayConfig,
+    previous_sequences: &HashMap<String, u64>,
     scope: &CpScope,
     mesh_authority: Option<&str>,
     mesh_sequence_floor: u64,
@@ -1550,6 +1592,7 @@ pub async fn load_full_config_multi_with_sequence_for_test(
         db,
         namespaces,
         previous,
+        previous_sequences,
         scope,
         mesh_authority,
         mesh_sequence_floor,
@@ -1993,6 +2036,7 @@ async fn attempt_cp_failover_full_reload(
                 db_poll.as_ref(),
                 nslist,
                 config_poll.load_full().as_ref(),
+                last_change_sequences,
                 poll_scope,
                 poll_mesh_config_authority,
                 published_mesh_sequence(config_poll),
@@ -2875,6 +2919,7 @@ pub async fn run(
         db.as_ref(),
         &polled_namespaces,
         &empty_previous,
+        &HashMap::new(),
         &cp_scope,
         mesh_config_authority.as_deref(),
         0,
@@ -4035,6 +4080,7 @@ pub async fn run(
                             db_poll.as_ref(),
                             &nslist,
                             current_snapshot.as_ref(),
+                            &last_change_sequences,
                             &poll_scope,
                             poll_mesh_config_authority.as_deref(),
                             published_mesh_sequence(&config_poll),
@@ -4419,6 +4465,7 @@ pub async fn run(
                                             db_poll.as_ref(),
                                             &nslist,
                                             config_poll.load_full().as_ref(),
+                                            &last_change_sequences,
                                             &poll_scope,
                                             poll_mesh_config_authority.as_deref(),
                                             published_mesh_sequence(&config_poll),
@@ -4588,6 +4635,7 @@ pub async fn run(
                                     db_poll.as_ref(),
                                     &nslist,
                                     current_snapshot.as_ref(),
+                                    &last_change_sequences,
                                     &poll_scope,
                                     poll_mesh_config_authority.as_deref(),
                                     published_mesh_sequence(&config_poll),
