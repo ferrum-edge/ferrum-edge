@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with conflicting routes. When its import failed, the rollback refused those same routes, so the namespace stayed
   without proxies until someone recovered it by hand. On MongoDB replica sets a proxy with a reference to a missing
   upstream had the same effect.
+- **Mesh updates from a control plane that reads several namespaces from a database.** An update that sent only the changes
+  carried the change number of the changed namespace, not the revision of the whole configuration, which is higher. When
+  the change was a VirtualService TCP or TLS route stored in the database, the mesh data plane saw new content at a
+  revision that it already had, refused it and ended the stream. Control planes with the Kubernetes controller and other
+  changes in the database were not affected.
+- **A control plane no longer sends the same changes twice after a failed full reload.** When invalid changes of one
+  namespace led to a full reload and that reload was refused or failed, the control plane did not remember which changes
+  of the other namespaces it had already sent in that poll. It sent them again at the next poll with a higher mesh
+  revision, and at every poll with `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` set to `1`.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
 - Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
