@@ -791,6 +791,11 @@ fn parse_client_hello_ktls_facts(handshake: &[u8]) -> Option<ClientHelloKtlsFact
     parse_tls_client_hello_ktls_facts(body)
 }
 
+/// Longest session ID a ClientHello may carry: `opaque SessionID<0..32>` in
+/// RFC 5246 §7.4.1.2, which DTLS 1.2 inherits, and `legacy_session_id<0..32>`
+/// in RFC 8446 §4.1.2 and RFC 9147 §5.3.
+const MAX_SESSION_ID_LEN: usize = 32;
+
 /// Walk a complete ClientHello body for its cipher suite list and the
 /// `supported_versions` extension.
 ///
@@ -808,6 +813,9 @@ fn parse_tls_client_hello_ktls_facts(body: &[u8]) -> Option<ClientHelloKtlsFacts
 
     // session_id
     let session_id_len = *body.get(pos)? as usize;
+    if session_id_len > MAX_SESSION_ID_LEN {
+        return None;
+    }
     pos = pos.checked_add(1 + session_id_len)?;
     if body.len() < pos {
         return None;
@@ -1388,6 +1396,11 @@ fn parse_dtls_client_hello_body(body: &[u8], fragmented: bool) -> Result<Option<
         return if fragmented { Ok(None) } else { Err(()) };
     };
     let session_id_len = session_id_len as usize;
+    // Refused even when a fragment ends here: no later fragment can make the
+    // declared length valid.
+    if session_id_len > MAX_SESSION_ID_LEN {
+        return Err(());
+    }
     pos = pos.checked_add(1 + session_id_len).ok_or(())?;
     if body.len() < pos {
         return if fragmented { Ok(None) } else { Err(()) };

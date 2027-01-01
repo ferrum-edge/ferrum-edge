@@ -293,22 +293,25 @@ fn parse_v1_bytes(line: &[u8]) -> Result<ProxyProtocolResult, ProxyProtocolError
 
 fn parse_v1_line(line: &str) -> Result<ProxyProtocolResult, ProxyProtocolError> {
     // Format: "PROXY <PROTO> <SRC_ADDR> <DST_ADDR> <SRC_PORT> <DST_PORT>"
-    let mut parts = line.split_ascii_whitespace();
-    let keyword = parts.next().unwrap_or("");
-    if keyword != "PROXY" {
-        return Err(ProxyProtocolError::Malformed(format!(
-            "expected 'PROXY' keyword, got {:?}",
-            keyword
-        )));
+    // with exactly one space between fields and nothing after the last one.
+    let Some(fields) = line.strip_prefix("PROXY ") else {
+        return Err(ProxyProtocolError::Malformed(
+            "expected 'PROXY' keyword and one space".into(),
+        ));
+    };
+    // Per spec: for UNKNOWN the rest of the line is ignored, whatever it holds;
+    // keep socket peer.
+    if let Some(ignored) = fields.strip_prefix("UNKNOWN")
+        && ignored
+            .bytes()
+            .next()
+            .is_none_or(|b| b.is_ascii_whitespace())
+    {
+        return Ok(ProxyProtocolResult::NoAddress);
     }
-    let proto = parts.next().ok_or_else(|| {
-        ProxyProtocolError::Malformed("missing protocol field in v1 header".into())
-    })?;
+    let mut parts = fields.split(' ');
+    let proto = parts.next().unwrap_or("");
     match proto {
-        "UNKNOWN" => {
-            // Per spec: the rest of the line is to be ignored; keep socket peer.
-            return Ok(ProxyProtocolResult::NoAddress);
-        }
         "TCP4" | "TCP6" => {}
         other => {
             return Err(ProxyProtocolError::Malformed(format!(
@@ -323,16 +326,13 @@ fn parse_v1_line(line: &str) -> Result<ProxyProtocolResult, ProxyProtocolError> 
     let dst_addr = parts
         .next()
         .ok_or_else(|| ProxyProtocolError::Malformed("missing dst address in v1 header".into()))?;
-    let src_port: u16 = parts
-        .next()
-        .ok_or_else(|| ProxyProtocolError::Malformed("missing src port in v1 header".into()))?
-        .parse()
-        .map_err(|_| ProxyProtocolError::Malformed("invalid src port in v1 header".into()))?;
-    let dst_port: u16 = parts
-        .next()
-        .ok_or_else(|| ProxyProtocolError::Malformed("missing dst port in v1 header".into()))?
-        .parse()
-        .map_err(|_| ProxyProtocolError::Malformed("invalid dst port in v1 header".into()))?;
+    let src_port = parse_v1_port(parts.next(), "src")?;
+    let dst_port = parse_v1_port(parts.next(), "dst")?;
+    if parts.next().is_some() {
+        return Err(ProxyProtocolError::Malformed(
+            "unexpected data after dst port in v1 header".into(),
+        ));
+    }
 
     let src_ip: IpAddr = src_addr
         .parse()
@@ -357,6 +357,20 @@ fn parse_v1_line(line: &str) -> Result<ProxyProtocolResult, ProxyProtocolError> 
         src: SocketAddr::new(src_ip, src_port),
         dst: SocketAddr::new(dst_ip, dst_port),
     })
+}
+
+/// Parse a v1 port: decimal digits only, so not the leading `+` that
+/// `u16::from_str` takes. The spec also forbids leading zeros, but HAProxy and
+/// nginx both read a zero-padded port as decimal, so that form stays accepted.
+fn parse_v1_port(field: Option<&str>, name: &str) -> Result<u16, ProxyProtocolError> {
+    let port = field.ok_or_else(|| {
+        ProxyProtocolError::Malformed(format!("missing {name} port in v1 header"))
+    })?;
+    port.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| port.parse().ok())
+        .flatten()
+        .ok_or_else(|| ProxyProtocolError::Malformed(format!("invalid {name} port in v1 header")))
 }
 
 // ── v2 parser ────────────────────────────────────────────────────────────────
@@ -510,6 +524,14 @@ fn parse_v2_addresses(
     transport: u8,
     block: &[u8],
 ) -> Result<ProxyProtocolResult, ProxyProtocolError> {
+    // Section 2.2 defines UNSPEC (0x0), STREAM (0x1) and DGRAM (0x2); every
+    // other value "must be rejected as invalid by receivers", whatever the
+    // family. LOCAL never gets here: its family and transport are ignored.
+    if transport > 0x02 {
+        return Err(ProxyProtocolError::Malformed(format!(
+            "unsupported PROXY v2 transport 0x{transport:02x}"
+        )));
+    }
     match af {
         0x00 => {
             // AF_UNSPEC — treat as no address (keep socket peer).
@@ -529,7 +551,7 @@ fn parse_v2_addresses(
             let dst_port = u16::from_be_bytes([block[10], block[11]]);
 
             if transport != 0x01 {
-                // Non-STREAM transport (DGRAM=0x02 or other) — treat as no address.
+                // Non-STREAM transport (UNSPEC or DGRAM) — treat as no address.
                 return Ok(ProxyProtocolResult::NoAddress);
             }
             Ok(ProxyProtocolResult::Forwarded {

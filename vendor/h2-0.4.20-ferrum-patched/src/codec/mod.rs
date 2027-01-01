@@ -127,6 +127,21 @@ impl<T, B> Codec<T, B> {
         self.framed_write().shrink_if_idle()
     }
 
+    /// FERRUM PATCH 005: whether the read buffer is a large one without bytes.
+    pub(crate) fn has_empty_large_read_buf(&self) -> bool {
+        self.inner.has_empty_large_buffer()
+    }
+
+    /// FERRUM PATCH 005: free a large read buffer without bytes.
+    pub(crate) fn release_empty_large_read_buf(&mut self) {
+        self.inner.release_empty_large_buffer()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn holds_large_read_buf(&self) -> bool {
+        self.inner.holds_large_buffer()
+    }
+
     #[cfg(test)]
     pub(crate) fn write_buf_state(&self) -> (usize, bool) {
         self.inner.get_ref().write_buf_state()

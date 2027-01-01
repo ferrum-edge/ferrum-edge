@@ -440,6 +440,54 @@ async fn custom_header_token_does_not_reach_default_provider_without_authorizati
     assert!(ctx.authenticated_identity.is_none());
 }
 
+/// Several providers may read the same custom header. Each must be able to
+/// verify its own token there, whichever provider is listed first, while a
+/// provider that reads a different header must not get to vouch for it.
+#[tokio::test]
+async fn providers_sharing_a_custom_header_each_verify_their_own_token() {
+    let jwks = build_rsa_jwks_from_pem(include_bytes!(
+        "../../../tests/fixtures/test_rsa_public.pem"
+    ))
+    .to_string();
+    let provider = |name: &str, header: &str| {
+        json!({
+            "issuer": format!("https://{name}.example.com"),
+            "jwks": jwks,
+            "from_headers": [{"name": header}]
+        })
+    };
+    let a = provider("a", "X-Token");
+    let b = provider("b", "X-Token");
+    let elsewhere = provider("c", "X-Other-Token");
+
+    for providers in [
+        json!([a.clone(), b.clone(), elsewhere.clone()]),
+        json!([elsewhere.clone(), b.clone(), a.clone()]),
+    ] {
+        let plugin = JwksAuth::new(&json!({ "providers": providers }), default_client()).unwrap();
+        for (issuer, accepted) in [("a", true), ("b", true), ("c", false), ("d", false)] {
+            let mut ctx = make_ctx();
+            ctx.headers.insert(
+                "x-token".to_string(),
+                token_for_issuer(&format!("https://{issuer}.example.com"), "shared-user"),
+            );
+            let result = plugin
+                .authenticate(&mut ctx, &ConsumerIndex::new(&[]))
+                .await;
+            if accepted {
+                assert_continue(result);
+            } else {
+                assert_reject(result, Some(401));
+            }
+            assert_eq!(
+                ctx.authenticated_identity.as_deref(),
+                accepted.then_some("shared-user"),
+                "token issued by {issuer} with {providers}"
+            );
+        }
+    }
+}
+
 // ── Semicolon-aliased query tokens (issue #6579, GHSA-c259-vchc-3vgr) ──────
 //
 // The shared `token_extract` helpers give `jwks_auth` the same contract as

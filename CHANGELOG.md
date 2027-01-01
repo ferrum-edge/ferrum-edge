@@ -9,20 +9,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Small HTTP/2 and gRPC responses cost the gateway less.** Since 1.0.0, each
+  response tracked its own bytes inside the HTTP/2 library, and one that ended
+  before they were written kept its task, set a timer and was woken once more.
+  The connection now does this check, and only after a client takes back
+  flow-control window. `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` still resets a
+  response that waits that long for window.
 - **Large configuration writes send fewer statements to a SQL database.** `POST /batch`, a restore, a namespace rename
   and clearing a namespace now record their changes for the gateways in groups of up to 180 rows. Before, most resources
   cost two or more extra statements: clearing a namespace of 30,000 resources sent about 60,000 of them and now sends
   about 170. When several plugins of one batch name the same proxy in `proxy_id`, the proxy is recorded once for each
   group of up to 1,000 plugins, instead of once per plugin. What the gateways load does not change. PostgreSQL, MySQL
   and SQLite only.
+- **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
+  connection that receives such bodies now reads several of them at a time,
+  into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
+  open. While a stream stays open, this buffer can take up to 24 KB more than
+  before. As before, a body that is read slowly keeps the buffers it was read
+  into, and these can now be 32 KB each.
 
 ### Fixed
 
+- Inbound PROXY protocol: headers that the specification forbids are now refused, and the connection is closed as for any
+  other malformed header. For v1 this is a `TCP4` / `TCP6` line with more than one space, a tab or a single CR or LF
+  between or after its fields, with data after the destination port, or with a `+` before a port. For v2 it is a `PROXY`
+  header with a reserved transport (`0x3` to `0xF`), which was accepted with the load balancer's address as the client
+  address. This applies to stream proxies with `stream_proxy_protocol: true` and to
+  `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP` / `_HTTPS`. Headers from HAProxy and nginx are not affected. If you build the
+  header yourself, compare it with [the accepted form](docs/tcp_udp_proxy.md#fail-closed-behavior). `UNKNOWN` lines now
+  need exactly one space after `PROXY` too; what follows `UNKNOWN` is still ignored. v2 `LOCAL` headers and datagram
+  envelopes are handled as before.
+- **BREAKING: `POST /restore` refuses routes that the database cannot store before it deletes anything (issue #8503).** A
+  payload with an exact host and a wildcard host that covers it on the same `listen_path` (`api.example.com` and `*.example.com`)
+  passed validation. The restore then cleared the namespace, failed at the import and had to roll back. It now answers
+  `400` and changes nothing, and `ferrum-edge validate --backup` reports the pair too. A backup of a gateway in file mode
+  can contain such a pair. Standalone MongoDB stored such a payload until now, although the Admin API refuses the pair in
+  every other write. See the [upgrade guide](docs/upgrade_guide.md#restore-refuses-overlapping-hosts-on-one-path-8503).
+- **The rollback of a failed restore puts back routes that already conflicted.** Restore is the way to repair a namespace
+  with conflicting routes. When its import failed, the rollback refused those same routes, so the namespace stayed
+  without proxies until someone recovered it by hand. On MongoDB replica sets a proxy with a reference to a missing
+  upstream had the same effect.
+- **Mesh updates from a control plane that reads several namespaces from a database.** An update that sent only the changes
+  carried the change number of the changed namespace, not the revision of the whole configuration, which is higher. When
+  the change was a VirtualService TCP or TLS route stored in the database, the mesh data plane saw new content at a
+  revision that it already had, refused it and ended the stream. Control planes with the Kubernetes controller and other
+  changes in the database were not affected.
+- **A control plane no longer sends the same changes twice after a failed full reload.** When invalid changes of one
+  namespace led to a full reload and that reload was refused or failed, the control plane did not remember which changes
+  of the other namespaces it had already sent in that poll. It sent them again at the next poll with a higher mesh
+  revision, and at every poll with `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` set to `1`.
+- **The change log is trimmed after fenced deployment changes.** Replacing an API spec or removing a proxy with a token from
+  `GET /deployment-snapshot` added change records on MongoDB but never started the cleanup that every other write starts.
+  PostgreSQL, MySQL and SQLite skipped it when a replaced API spec changed only its document and no resource. In a
+  namespace that is changed only this way, the change log grew without limit.
 - **A control plane that serves several namespaces no longer keeps one of them on its old configuration.** When a
   namespace had 100,000 or more unread changes, or its position in the change log was already removed, the control
   plane must load the full configuration. It did not when another namespace could still be read: it tried the same read
   again at each poll, so data planes of that namespace got no changes until some other event forced a full load. This
   applies to SQL databases and to MongoDB.
+- SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
+  malformed. It could select a passthrough backend, by its server name or as the default route.
+- Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
+  same `500` as a restore without `If-Match`, with `failure_class: "data_integrity"` and `restore_error_details`, and
+  deletes nothing. `GET /backup?conditional=true`, which issues the tag for such a restore, also answers `500` then and
+  names the resource in the new field `backup_error_details`. Both answered `503` before, like an unavailable database. If
+  your client retries on `503`, note that a retry does not help here: repair the named resource. An unavailable database
+  still answers `503`. See
+  [Conditional snapshots and restore](docs/admin_backup_restore.md#conditional-snapshots-and-restore).
 
 ## [1.7.0] - 2026-12-31
 
@@ -39,12 +92,24 @@ Read these points before you upgrade:
 - **Custom tools of the OpenAI Responses API need a key in `ai_tool_governor`.** With
   the default `default_action: deny`, a call without one is refused.
 
+1.7.0 also fixes a security problem of `ai_semantic_firewall` and `ai_semantic_cache` in
+1.6.0 and earlier: see "Security" below. Upgrade if you use one of them.
+
 There are no new `FERRUM_*` settings and no database migration, so a 1.6.0 database
 is used as is. From 1.4.0 or earlier, the migration of 1.5.0 applies: back up the
 database first. ConfigSync revision `12` is unchanged; the build identity becomes
 `1.7.0+configsync.r12`, so mixed `1.6.0`/`1.7.0` CP/DP peers refuse to sync and must
 be upgraded together. Consumers pair Edge `v1.7.0` with `contracts-edge-1.7.0`. See
 [Upgrading to 1.7.0](docs/upgrade_guide.md#upgrading-to-170) for the steps.
+
+### Security
+
+- **One AI request can no longer use up the memory of the gateway**
+  ([GHSA-7qw3-mh9h-85g8](https://github.com/ferrum-edge/ferrum-edge/security/advisories/GHSA-7qw3-mh9h-85g8),
+  high). `ai_semantic_firewall` and `ai_semantic_cache` copied a text that the client chooses, such as the message `role`,
+  once for every part of a message. A request within the body limit could make the gateway allocate many times its own
+  size. Affected are 1.6.0 and earlier, on routes with `ai_semantic_cache`, or with `ai_semantic_firewall` and request
+  inspection. If you cannot upgrade yet, set a lower request body limit on these routes.
 
 ### Changed
 

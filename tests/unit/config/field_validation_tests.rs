@@ -187,6 +187,55 @@ fn test_proxy_stream_proxy_protocol_rejected_on_http_proxy() {
     );
 }
 
+/// Outbound PROXY protocol is written ahead of a TCP byte stream only. Accepting
+/// it on another scheme would let an operator believe the backend receives the
+/// client address when it does not.
+#[test]
+fn test_config_backend_proxy_protocol_is_accepted_only_on_tcp_stream_proxies() {
+    use ferrum_edge::config::types::BackendProxyProtocol;
+
+    for (scheme, accepted) in [
+        (BackendScheme::Http, false),
+        (BackendScheme::Https, false),
+        (BackendScheme::Tcp, true),
+        (BackendScheme::Tcps, true),
+        (BackendScheme::Udp, false),
+        (BackendScheme::Dtls, false),
+    ] {
+        let mut proxy = make_proxy("test", "/api");
+        proxy.backend_scheme = Some(scheme);
+        if !matches!(scheme, BackendScheme::Http | BackendScheme::Https) {
+            proxy.listen_path = None;
+            proxy.listen_port = Some(5353);
+        }
+        proxy.dispatch_kind = DispatchKind::from(scheme);
+        proxy.backend_proxy_protocol = Some(BackendProxyProtocol::V2);
+
+        // Config loads check the whole set, with a rule of their own. The
+        // per-proxy rule has separate tests below for http, udp and tcp.
+        let config = GatewayConfig {
+            proxies: vec![proxy.clone()],
+            ..Default::default()
+        };
+        let mut results = vec![("validate_stream_proxies", config.validate_stream_proxies())];
+        if matches!(
+            scheme,
+            BackendScheme::Https | BackendScheme::Tcps | BackendScheme::Dtls
+        ) {
+            results.push(("validate_fields", proxy.validate_fields()));
+        }
+        for (path, result) in results {
+            assert_eq!(result.is_ok(), accepted, "{scheme:?} {path}: {result:?}");
+            if let Err(errs) = result {
+                assert!(
+                    errs.iter().any(|e| e.contains("backend_proxy_protocol")),
+                    "{scheme:?} {path}: {errs:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn test_proxy_stream_proxy_protocol_accepted_on_udp_and_dtls_proxies() {
     // Issue #3289: `stream_proxy_protocol` selects the per-datagram PROXY v2
@@ -4457,4 +4506,110 @@ fn node_independent_inline_pem_check_decodes_x509() {
             .any(|e| e.contains("backend_tls_client_key_path")),
         "a well-formed inline key passes: {errors:?}"
     );
+}
+
+/// The database refuses more same-path host pairs than the router. A restore
+/// clears the namespace first, so its validation must report such a pair.
+#[test]
+fn test_restore_refuses_same_path_hosts_that_the_database_cannot_store() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    let policy = ferrum_edge::config::BackendEgressPolicy::unrestricted();
+    let errors = |routes: &[(&str, &str, Option<u16>)]| {
+        let proxies = routes
+            .iter()
+            .enumerate()
+            .map(|(index, (host, path, port))| {
+                let mut proxy = make_proxy(&format!("p{index}"), path);
+                proxy.hosts = vec![host.to_string()];
+                proxy.listen_port = *port;
+                proxy
+            })
+            .collect();
+        let mut candidate = GatewayConfig {
+            proxies,
+            ..Default::default()
+        };
+        ferrum_edge::_test_support::restore_candidate_validation_errors_for_test(
+            &mut candidate,
+            30,
+            &policy,
+        )
+    };
+
+    let found = errors(&[
+        ("api.example.com", "/api", None),
+        ("*.example.com", "/api", None),
+    ]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(
+        found[0].contains("\"/api\" in proxy \"p1\" (conflicts with \"p0\")")
+            && found[0].contains("config database"),
+        "{found:?}"
+    );
+
+    // The shared validator already reports this pair. It must not appear twice.
+    let found = errors(&[
+        ("api.example.com", "/api", None),
+        ("api.example.com", "/api", None),
+    ]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(!found[0].contains("config database"), "{found:?}");
+
+    let found = errors(&[
+        ("api.example.com", "/api", None),
+        ("*.example.com", "/other", None),
+        ("*.example.org", "/api", None),
+        ("*.example.com", "/api", Some(8443)),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+/// With a mesh model, validation accepts a producer GAMMA route next to a
+/// private VirtualService route on the same host (issue #7538). The database
+/// still refuses the pair, so a restore must report it.
+#[test]
+fn test_restore_refuses_a_mesh_exempt_pair_that_the_database_cannot_store() {
+    use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
+
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    let namespace = ferrum_edge::config::types::default_namespace();
+    let route = |id: &str| {
+        let mut proxy = make_proxy(id, "/");
+        proxy.hosts = vec![format!("reviews.{namespace}.svc.cluster.local")];
+        proxy
+    };
+    let binding = |name: String, export_to: &str, proxy_id: &str| MeshVirtualServiceHttpRoutes {
+        name,
+        namespace: namespace.clone(),
+        export_to: vec![export_to.to_string()],
+        proxy_ids: vec![proxy_id.to_string()],
+        authorized_cross_namespace_targets: Vec::new(),
+    };
+    let gamma = "istio-vs-gamma_service-reviews";
+    let private = "istio-vs-reviews-private";
+    let mut candidate = GatewayConfig {
+        proxies: vec![route(gamma), route(private)],
+        mesh: Some(Box::new(MeshConfig {
+            virtual_service_http_routes: vec![
+                binding(format!("gamma_{namespace}_reviews"), "*", gamma),
+                binding("reviews-private-vs".to_string(), ".", private),
+            ],
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    candidate
+        .validate_unique_listen_paths()
+        .expect("positive control: the mesh model exempts the pair");
+
+    let errors = ferrum_edge::_test_support::restore_candidate_validation_errors_for_test(
+        &mut candidate,
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+    );
+    let reported = errors
+        .iter()
+        .filter(|error| error.contains("config database"))
+        .count();
+    assert_eq!(reported, 1, "{errors:?}");
 }

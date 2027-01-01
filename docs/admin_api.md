@@ -1928,7 +1928,11 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H "If-Match: $ETAG" \
   but `*`, malformed and empty headers return `400`. A row tag cannot authorize
   this namespace replacement, and body `conditional` metadata alone does not
   make restore conditional. An unsupported topology returns `501`; unavailable
-  authoritative state or admission lease returns `503`. See
+  authoritative state or admission lease returns `503`. A stored resource that
+  cannot be decoded returns `500` with `failure_class: "data_integrity"` and is
+  named, on the backup and on the restore; it is not compared, so this precedes
+  `412`. Namespace metadata that the store rejects, such as a corrupt registry
+  record, is not named and returns `503` even while the database is reachable. See
   [Conditional snapshots and restore](admin_backup_restore.md#conditional-snapshots-and-restore).
 - **After a `412`,** re-read the resource, or take another conditional namespace
   backup for restore, and reapply the intended edits to the current state.
@@ -2351,7 +2355,7 @@ The backup output can be passed unchanged to `POST /batch` (additive) or `POST /
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
 - **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
 - **Closed restore envelope.** `POST /restore` rejects unknown top-level keys with `400` before anything is deleted.
-- **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts before deleting anything. An unconditional restore answers `503` when the database is unavailable, and `500` with `failure_class: "data_integrity"` when a stored resource cannot be decoded; that `500` names the resource in `restore_error_details` (`resource_type`, and `resource_id` when it is known). A conditional restore (`If-Match`) answers `503` in both cases and does not name the resource.
+- **Validate, snapshot, then replace.** Restore validates the payload and snapshots the current namespace under a persistent namespace guard before the destructive clear; if the snapshot cannot be taken it aborts before deleting anything. It answers `503` when the database is unavailable, and `500` with `failure_class: "data_integrity"` when a stored resource cannot be decoded; that `500` names the resource in `restore_error_details` (`resource_type`, and `resource_id` when it is known). This is the same with and without `If-Match`. `GET /backup?conditional=true` answers the same two statuses and names the resource in `backup_error_details`.
 
 Destructive-restore exceptions to know: restoring a backup without an `api_specs` section into a namespace that still holds specs requires `?confirm_api_spec_deletion=true`, an unconditional restore on MongoDB without `FERRUM_MONGO_REPLICA_SET` requires `?confirm_non_atomic=true` (it cannot be committed atomically, so routes may briefly be served without their plugins), and an **absent** `gateway_trust_bundles` array leaves trust untouched while a **present** one (including an empty one, which revokes) is authoritative. A full export carries the namespace's registry row (`namespace_registry`), which restore writes back only into the namespace it came from ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)); stored API-spec documents go through the same extension admission a spec submit runs; `ferrum-edge validate --backup <file>` runs the same payload admission offline ([details](admin_backup_restore.md#checking-a-backup-offline--ferrum-edge-validate---backup)); and [MongoDB restore refuses malformed split identities](admin_backup_restore.md#mongodb-restore-refuses-malformed-split-identities).
 

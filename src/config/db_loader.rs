@@ -3170,21 +3170,9 @@ impl DatabaseStore {
             .load_plugin_configs_tx(namespace, purpose, &mut tx)
             .await?;
         let upstreams = self.load_upstreams_tx(namespace, purpose, &mut tx).await?;
-        // Captured WITHOUT validation, like every other resource on this path:
-        // an invalid-but-present bundle is exactly what an operator runs restore
-        // to repair, so it must still snapshot for rollback.
-        // Only the row-decode marker means a corrupt row. A query failure has
-        // none and stays an availability failure.
         let gateway_trust_bundles = self
-            .load_gateway_trust_bundle_tx(namespace, &mut tx)
-            .await
-            .map_err(|error| {
-                let resource_id = match error.downcast_ref::<RowDecodeRejection>() {
-                    Some(rejection) => rejection.resource_id.clone(),
-                    None => return error,
-                };
-                purpose.map_row_error(GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, resource_id, error)
-            })?
+            .load_gateway_trust_bundle_for_restore_snapshot_tx(namespace, &mut tx)
+            .await?
             .into_iter()
             .collect::<Vec<_>>();
         tx.commit().await?;
@@ -3521,7 +3509,7 @@ impl DatabaseStore {
             plugin_configs: self.load_plugin_configs_tx(namespace, purpose, tx).await?,
             upstreams: self.load_upstreams_tx(namespace, purpose, tx).await?,
             gateway_trust_bundles: self
-                .load_gateway_trust_bundle_tx(namespace, tx)
+                .load_gateway_trust_bundle_for_restore_snapshot_tx(namespace, tx)
                 .await?
                 .into_iter()
                 .collect(),
@@ -3531,17 +3519,18 @@ impl DatabaseStore {
         let rows = sqlx::query(self.q("SELECT * FROM api_specs WHERE namespace = ? ORDER BY id"))
             .bind(namespace)
             .fetch_all(&mut **tx)
-            .await?;
+            .await
+            .map_err(snapshot_api_spec_query_error)?;
         let mut api_specs = Vec::with_capacity(rows.len());
         for row in &rows {
-            let spec = match codec_slots {
-                Some(slots) => row_to_api_spec_async(row, slots).await?,
-                None => {
-                    let spec_content: Vec<u8> = row.try_get("spec_content")?;
-                    row_to_api_spec_with_content(row, spec_content, true)?
-                }
+            let decoded = match codec_slots {
+                Some(slots) => row_to_api_spec_async(row, slots).await,
+                None => row
+                    .try_get::<Vec<u8>, _>("spec_content")
+                    .map_err(anyhow::Error::new)
+                    .and_then(|content| row_to_api_spec_with_content(row, content, true)),
             };
-            api_specs.push(spec);
+            api_specs.push(decoded.map_err(|error| snapshot_api_spec_row_error(row, error))?);
         }
         // Release the driver copy of every stored spec document now that each
         // is decoded, rather than holding both until the snapshot returns.
@@ -3823,31 +3812,16 @@ impl DatabaseStore {
                 .bind(namespace)
                 .fetch_all(&self.pool())
                 .await
-                .map_err(|error| match &error {
-                    sqlx::Error::Decode(_)
-                    | sqlx::Error::ColumnDecode { .. }
-                    | sqlx::Error::ColumnIndexOutOfBounds { .. }
-                    | sqlx::Error::ColumnNotFound(_)
-                    | sqlx::Error::TypeNotFound { .. } => anyhow::Error::new(
-                        SnapshotDataIntegrityError::new("api_spec", None, error.into()),
-                    ),
-                    _ => error.into(),
-                })?;
+                .map_err(snapshot_api_spec_query_error)?;
         let mut specs = Vec::with_capacity(rows.len());
         for row in &rows {
             // Every production caller (consistent backup export and restore
             // rollback snapshots) holds namespace admission; validate under
             // write codec slots so viewer GET bursts cannot stall namespace
             // admission.
-            let spec_id = row
-                .try_get::<String, _>("id")
-                .ok()
-                .filter(|id| !id.is_empty());
             let spec = row_to_api_spec_async(row, &crate::admin::api_specs::SPEC_WRITE_CODEC_SLOTS)
                 .await
-                .map_err(|error| {
-                    anyhow::Error::new(SnapshotDataIntegrityError::new("api_spec", spec_id, error))
-                })?;
+                .map_err(|error| snapshot_api_spec_row_error(row, error))?;
             specs.push(spec);
         }
         self.check_slow_query("list_api_specs_with_content", start);
@@ -6692,6 +6666,34 @@ impl DatabaseStore {
         row.map(|row| row_to_gateway_trust_bundle(&row)).transpose()
     }
 
+    /// [`Self::load_gateway_trust_bundle_tx`] for a restore snapshot, with or
+    /// without `If-Match`: a corrupt row is a [`SnapshotDataIntegrityError`].
+    ///
+    /// Captured WITHOUT validation, like every other resource of a snapshot:
+    /// an invalid-but-present bundle is exactly what an operator runs restore
+    /// to repair, so it must still snapshot.
+    async fn load_gateway_trust_bundle_for_restore_snapshot_tx(
+        &self,
+        namespace: &str,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+    ) -> Result<Option<GatewayTrustBundleRecord>, anyhow::Error> {
+        self.load_gateway_trust_bundle_tx(namespace, tx)
+            .await
+            .map_err(|error| {
+                // Only the row-decode marker means a corrupt row. A query
+                // failure has none and stays an availability failure.
+                let resource_id = match error.downcast_ref::<RowDecodeRejection>() {
+                    Some(rejection) => rejection.resource_id.clone(),
+                    None => return error,
+                };
+                FullLoadPurpose::RestoreSnapshot.map_row_error(
+                    GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE,
+                    resource_id,
+                    error,
+                )
+            })
+    }
+
     /// Fetch the record addressed by `(namespace, id)`.
     ///
     /// Authoritative primary read: trust state gates peer verification, so it
@@ -8918,7 +8920,7 @@ impl DatabaseStore {
         self.lock_config_change_sequences_tx(&mut tx, &admission_namespaces)
             .await?;
         let mut touched_namespaces = HashSet::new();
-        self.insert_proxies_in_tx(&mut tx, proxies, &mut touched_namespaces)
+        self.insert_proxies_in_tx(&mut tx, proxies, mode, &mut touched_namespaces)
             .await?;
 
         if mode.validates_mtls_dns() {
@@ -8948,13 +8950,17 @@ impl DatabaseStore {
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         proxies: &[Proxy],
+        mode: &BatchConfigWriteMode,
         touched_namespaces: &mut HashSet<String>,
     ) -> Result<(), anyhow::Error> {
         let insert_sql = self.q(Self::PROXY_INSERT_SQL);
 
         for proxy in proxies {
-            self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
-                .await?;
+            // A replayed snapshot may hold routes that already conflicted.
+            if !mode.replays_snapshot() {
+                self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
+                    .await?;
+            }
 
             let circuit_breaker_json = proxy
                 .circuit_breaker
@@ -9698,7 +9704,7 @@ impl DatabaseStore {
         for (index, chunk) in graph.proxies.chunks(chunk_size).enumerate() {
             // Associations are attached in their own phase below so a plugin
             // config submitted in the same graph is already present.
-            self.insert_proxies_in_tx(&mut tx, chunk, &mut touched_namespaces)
+            self.insert_proxies_in_tx(&mut tx, chunk, mode, &mut touched_namespaces)
                 .await?;
             Self::check_atomic_batch_fault(fault, AtomicBatchPhase::Proxies, index + 1)?;
         }
@@ -12281,6 +12287,8 @@ impl DatabaseStore {
                     "upsert",
                 )
                 .await?;
+                self.compact_config_changes_tx(&mut tx, &spec.namespace)
+                    .await?;
                 self.renew_pinned_restore_lease_tx(&mut tx, &spec.namespace, &precondition.lease)
                     .await?;
             }
@@ -16327,6 +16335,33 @@ async fn row_to_api_spec_async(
     .await
     .map_err(|_| anyhow::anyhow!("api_specs external-ref snapshot integrity validation failed"))?;
     Ok(spec)
+}
+
+/// Classify a failed `api_specs` query of a restore snapshot. Only a value the
+/// driver cannot decode is corrupt data; everything else, such as a lost
+/// connection, stays an availability failure.
+fn snapshot_api_spec_query_error(error: sqlx::Error) -> anyhow::Error {
+    match &error {
+        sqlx::Error::Decode(_)
+        | sqlx::Error::ColumnDecode { .. }
+        | sqlx::Error::ColumnIndexOutOfBounds { .. }
+        | sqlx::Error::ColumnNotFound(_)
+        | sqlx::Error::TypeNotFound { .. } => anyhow::Error::new(SnapshotDataIntegrityError::new(
+            "api_spec",
+            None,
+            error.into(),
+        )),
+        _ => error.into(),
+    }
+}
+
+/// Name the `api_specs` row of a restore snapshot that cannot be decoded.
+fn snapshot_api_spec_row_error(row: &AnyRow, error: anyhow::Error) -> anyhow::Error {
+    let spec_id = row
+        .try_get::<String, _>("id")
+        .ok()
+        .filter(|id| !id.is_empty());
+    anyhow::Error::new(SnapshotDataIntegrityError::new("api_spec", spec_id, error))
 }
 
 /// Parse an api_specs content-read row whose query intentionally omitted

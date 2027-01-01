@@ -445,7 +445,9 @@ fn sql_atomic_batch_uses_a_single_transaction_for_every_phase() {
 
     // Proxies are inserted without associations so a plugin config submitted in
     // the same graph is present before anything references it.
-    assert!(body.contains("self.insert_proxies_in_tx(&mut tx, chunk, &mut touched_namespaces)"));
+    assert!(
+        body.contains("self.insert_proxies_in_tx(&mut tx, chunk, mode, &mut touched_namespaces)")
+    );
     let insert_proxies = SQL_STORE_SOURCE
         .split("    async fn insert_proxies_in_tx(")
         .nth(1)

@@ -105,7 +105,8 @@ On the **same** `listen_path`:
 - An exact host and a wildcard host that covers it (`api.example.com` and
   `*.example.com`) are accepted from a config file (file mode, `ferrum-edge
   validate`), where the router tiers them. The Admin API in database mode is
-  stricter: it refuses that pair too (HTTP 409).
+  stricter: it refuses that pair too (HTTP 409). `POST /restore` refuses a
+  payload with such a pair with HTTP 400 before it deletes anything.
 
 To give one host its own handling of a shared path, use a different
 `listen_path` or `listen_port` for one of the two routes; in file mode you can

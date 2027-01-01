@@ -4942,3 +4942,308 @@ fn test_consistent_hash_zero_weight_fallback_minimal_remapping() {
         "newly added weight-0 target drain-new must attract keys"
     );
 }
+
+// ─── Retry selection above the 128-target bitset limit ─────────────────────
+
+/// A retry on a per-port lane must stay on that lane, skip the target that just
+/// failed, and skip unhealthy targets. Upstreams above 128 targets take the
+/// `Vec` path, which has its own copy of those rules.
+#[test]
+fn port_lane_retry_above_128_targets_honors_exclusion_health_and_lane() {
+    let mut targets = make_targets(130);
+    for i in 0..2 {
+        targets.push(UpstreamTarget {
+            host: format!("off-lane{i}"),
+            port: 9090,
+            service_port_policy_key: None,
+            weight: 1,
+            tags: HashMap::new(),
+            locality: None,
+            path: None,
+        });
+    }
+    let mut upstream = make_upstream("u1", targets.clone());
+    upstream.port_overrides = HashMap::from([(
+        8080,
+        UpstreamPortOverride {
+            algorithm: Some(LoadBalancerAlgorithm::RoundRobin),
+            ..UpstreamPortOverride::default()
+        },
+    )]);
+    let cache = LoadBalancerCache::new(&GatewayConfig {
+        upstreams: vec![upstream],
+        ..GatewayConfig::default()
+    });
+    let snapshot = cache.load();
+    let failed = &targets[0];
+
+    // host0 just failed but is not marked unhealthy; host1 and host2 are the
+    // only other healthy targets on the lane.
+    let active = ActiveUnhealthyTargets::new();
+    for target in &targets[3..130] {
+        active.insert(target_key("ferrum|u1", target), 1);
+    }
+    let retry = |active: &ActiveUnhealthyTargets| {
+        LoadBalancerCache::select_next_target_for_port_from(
+            &snapshot,
+            "ferrum",
+            "u1",
+            "retry-key",
+            8080,
+            failed,
+            Some(&active_health_ctx(active)),
+        )
+        .map(|target| target.host.clone())
+    };
+
+    let seen: std::collections::BTreeSet<String> =
+        (0..16).map(|_| retry(&active).expect("survivor")).collect();
+    assert_eq!(
+        seen,
+        std::collections::BTreeSet::from(["host1".to_string(), "host2".to_string()]),
+        "a retry must rotate over the healthy lane survivors only"
+    );
+
+    for target in &targets[1..3] {
+        active.insert(target_key("ferrum|u1", target), 1);
+    }
+    assert_eq!(
+        retry(&active),
+        None,
+        "with no healthy survivor the retry must not return the failed target, \
+         an unhealthy one, or one from another port"
+    );
+}
+
+/// The subset counterpart: a retry pinned to a subset must never leave it.
+#[test]
+fn subset_retry_above_128_targets_honors_exclusion_health_and_subset() {
+    use ferrum_edge::config::types::SubsetDefinition;
+
+    let mut targets = make_targets(132);
+    for (i, target) in targets.iter_mut().enumerate() {
+        let version = if i < 130 { "v1" } else { "v2" };
+        target.tags = HashMap::from([("version".to_string(), version.to_string())]);
+    }
+    let subsets = vec![SubsetDefinition {
+        name: "stable".into(),
+        labels: HashMap::from([("version".into(), "v1".into())]),
+        traffic_policy: None,
+    }];
+    let lb = LoadBalancer::with_subsets(
+        TEST_UPSTREAM,
+        LoadBalancerAlgorithm::RoundRobin,
+        &targets,
+        None,
+        Some(&subsets),
+    );
+    let failed = &targets[0];
+    let active = ActiveUnhealthyTargets::new();
+    for target in &targets[3..130] {
+        active.insert(target_key(TEST_UPSTREAM, target), 1);
+    }
+    let retry = |filter: RetryCandidateFilter<'_>, active: &ActiveUnhealthyTargets| {
+        lb.select_filtered_from_subset("", "stable", filter, Some(&active_health_ctx(active)))
+            .map(|target| target.host.clone())
+    };
+
+    let seen: std::collections::BTreeSet<String> = (0..16)
+        .map(|_| retry(RetryCandidateFilter::excluding(failed), &active).expect("survivor"))
+        .collect();
+    assert_eq!(
+        seen,
+        std::collections::BTreeSet::from(["host1".to_string(), "host2".to_string()]),
+        "a retry must rotate over the healthy subset survivors only"
+    );
+
+    // An additional eligibility rule narrows the same candidate list. It admits
+    // the failed target and one outside the subset, so the rule itself does not
+    // hide a missing exclusion.
+    let eligible =
+        |target: &UpstreamTarget| ["host0", "host2", "host131"].contains(&target.host.as_str());
+    for _ in 0..8 {
+        assert_eq!(
+            retry(
+                RetryCandidateFilter::excluding_eligible(failed, &eligible),
+                &active
+            )
+            .as_deref(),
+            Some("host2")
+        );
+    }
+
+    for target in &targets[1..3] {
+        active.insert(target_key(TEST_UPSTREAM, target), 1);
+    }
+    assert_eq!(
+        retry(RetryCandidateFilter::excluding(failed), &active),
+        None,
+        "an exhausted subset must not fail over to healthy v2 targets"
+    );
+}
+
+// ─── min_health_percent is judged on the winning locality tier ──────────────
+
+/// `min_health_percent` is "evaluated priority-aware: if a healthy SRV or
+/// locality failover tier still satisfies the floor, traffic fails over instead
+/// of panic-readmitting failed primaries" (docs/load_balancing.md).
+///
+/// In every case below the pool as a whole is far under the 50% floor, so an
+/// evaluation that ignored locality would readmit ejected targets. The winning
+/// tier always has three targets: with one ejected it holds the floor (2/3) and
+/// the ejection must stand; with two ejected (1/3) it does not, and the panic
+/// readmission must happen. Each case runs below and above the 128-target
+/// bitset limit.
+#[test]
+fn min_health_percent_is_evaluated_on_the_winning_locality_tier() {
+    use ferrum_edge::config::types::{
+        LocalityDistribute, LocalityFailover, PassiveHealthCheck, UpstreamLocalityLbSetting,
+    };
+    use ferrum_edge::health_check::HealthChecker;
+
+    const LOCAL: &str = "us-east/1a/x";
+    const FAILOVER: &str = "us-west/2a/y";
+    const OTHER: &str = "eu-west/3a/z";
+
+    struct Case {
+        label: &'static str,
+        setting: Option<UpstreamLocalityLbSetting>,
+        /// Locality of the three-target tier that must win.
+        winning: &'static str,
+        /// Locality of the targets that get traffic once panic readmits all.
+        after_panic: &'static str,
+    }
+
+    let cases = [
+        Case {
+            label: "default region/zone tiers",
+            setting: None,
+            winning: LOCAL,
+            after_panic: LOCAL,
+        },
+        Case {
+            label: "distribute",
+            setting: Some(UpstreamLocalityLbSetting {
+                distribute: vec![LocalityDistribute {
+                    from: "us-east/*".to_string(),
+                    to: [("us-west/*".to_string(), 100)].into_iter().collect(),
+                }],
+                ..Default::default()
+            }),
+            winning: FAILOVER,
+            after_panic: FAILOVER,
+        },
+        Case {
+            label: "region failover",
+            setting: Some(UpstreamLocalityLbSetting {
+                failover: vec![LocalityFailover {
+                    from: "us-east".to_string(),
+                    to: "us-west".to_string(),
+                }],
+                ..Default::default()
+            }),
+            winning: FAILOVER,
+            after_panic: LOCAL,
+        },
+    ];
+    let passive_cfg = PassiveHealthCheck {
+        unhealthy_threshold: 1,
+        healthy_after_seconds: 60,
+        ..Default::default()
+    };
+
+    for case in &cases {
+        for (path, other_count) in [("bitset", 6), ("vec", 130)] {
+            let mut targets = make_targets(6 + other_count);
+            for (i, target) in targets.iter_mut().enumerate() {
+                target.locality = Some(
+                    match i {
+                        0..3 => LOCAL,
+                        3..6 => FAILOVER,
+                        _ => OTHER,
+                    }
+                    .to_string(),
+                );
+            }
+            let hosts_in = |locality: &str| -> Vec<String> {
+                targets
+                    .iter()
+                    .filter(|target| target.locality.as_deref() == Some(locality))
+                    .map(|target| target.host.clone())
+                    .collect()
+            };
+            let mut upstream = make_upstream("u1", targets.clone());
+            upstream.source_locality = Some(LOCAL.to_string());
+            upstream.locality_lb_setting = case.setting.clone();
+            let cache = LoadBalancerCache::new(&GatewayConfig {
+                upstreams: vec![upstream],
+                ..GatewayConfig::default()
+            });
+            let snapshot = cache.load();
+
+            let checker = HealthChecker::new();
+            let eject = |target: &UpstreamTarget| {
+                checker.report_response(
+                    "ferrum",
+                    "p1",
+                    "u1",
+                    target,
+                    500,
+                    false,
+                    Some(&passive_cfg),
+                );
+            };
+            let active = ActiveUnhealthyTargets::new();
+            let selected = || -> std::collections::BTreeSet<String> {
+                let ctx = HealthContext {
+                    active_unhealthy: &active,
+                    proxy_passive: checker.passive_health.get("ferrum|p1").map(|e| e.clone()),
+                    max_ejection_percent: None,
+                    min_health_percent: Some(50),
+                };
+                (0..32)
+                    .map(|_| {
+                        let selection = LoadBalancerCache::select_target_from(
+                            &snapshot,
+                            "ferrum",
+                            "u1",
+                            "",
+                            Some(&ctx),
+                        )
+                        .expect("a target must be selected");
+                        // The all-unhealthy fallback can pick the same hosts as
+                        // a panic readmission, but reports degraded routing.
+                        assert!(!selection.is_fallback, "{} ({path})", case.label);
+                        selection.target.host.clone()
+                    })
+                    .collect()
+            };
+
+            // Everything outside the winning tier is ejected, plus one inside.
+            let winning = hosts_in(case.winning);
+            for target in &targets {
+                if !winning.contains(&target.host) || target.host == winning[0] {
+                    eject(target);
+                }
+            }
+            assert_eq!(
+                selected(),
+                winning[1..].iter().cloned().collect(),
+                "{} ({path}): 2/3 of the winning tier is healthy, so nothing may be readmitted",
+                case.label
+            );
+
+            let second = targets
+                .iter()
+                .find(|target| target.host == winning[1])
+                .expect("second winning target");
+            eject(second);
+            assert_eq!(
+                selected(),
+                hosts_in(case.after_panic).into_iter().collect(),
+                "{} ({path}): 1/3 is under the floor, so passive ejections are lifted",
+                case.label
+            );
+        }
+    }
+}

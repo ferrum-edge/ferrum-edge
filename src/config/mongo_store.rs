@@ -171,6 +171,10 @@ mod inner {
     const MONGO_MIGRATION_LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(30);
     const MONGO_MIGRATION_LEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
     const CONFIG_ADMISSION_LEASE_DURATION_MILLIS: i64 = 120_000;
+    /// Longest change-log cleanup after a fenced deployment change. Well below
+    /// [`CONFIG_ADMISSION_LEASE_DURATION_MILLIS`], because the caller releases
+    /// its namespace lease only afterwards.
+    const DEPLOYMENT_COMPACTION_TIMEOUT: Duration = Duration::from_secs(30);
     /// Documents per `insert_many` inside one atomic batch transaction. Bounds
     /// individual command payloads well under the 16 MB BSON limit; it does
     /// **not** bound durability, because every chunk shares one transaction.
@@ -264,6 +268,22 @@ mod inner {
             return mongo_err.clone();
         }
         mongodb::error::Error::custom(fallback)
+    }
+
+    /// Carry a failed snapshot read out of the conditional restore transaction.
+    ///
+    /// A document that cannot be decoded keeps its identity, for
+    /// `MongoStore::atomic_batch_transaction_error` to unwrap. It is checked
+    /// first, because its cause can be a driver error too, and that one alone
+    /// would look like an outage. A snapshot read marks only decode failures,
+    /// so no error with a retry label is held back from `and_run`.
+    fn conditional_snapshot_to_mongo_error(error: anyhow::Error) -> mongodb::error::Error {
+        match error.downcast::<SnapshotDataIntegrityError>() {
+            Ok(integrity_error) => mongodb::error::Error::custom(integrity_error),
+            Err(error) => {
+                anyhow_to_mongo_error_with_fallback(error, "Conditional namespace snapshot failed")
+            }
+        }
     }
 
     #[derive(Clone, Copy)]
@@ -7514,6 +7534,15 @@ mod inner {
             if error.get_custom::<NamespaceSnapshotTooLarge>().is_some() {
                 return anyhow::Error::new(NamespaceSnapshotTooLarge);
             }
+            if let Some(integrity_error) = error.get_custom::<SnapshotDataIntegrityError>() {
+                // The driver error only lends its content, so rebuild the
+                // identity. The decode error stays behind: no caller reads it.
+                return anyhow::Error::new(SnapshotDataIntegrityError::new(
+                    integrity_error.resource_type(),
+                    integrity_error.resource_id().map(str::to_string),
+                    anyhow::anyhow!("stored document is not decodable"),
+                ));
+            }
             match error.get_custom::<AtomicBatchAbort>().copied() {
                 Some(AtomicBatchAbort::AdmissionLeaseLost) => {
                     anyhow::Error::new(BatchAdmissionLeaseLost).context(
@@ -7602,12 +7631,17 @@ mod inner {
                 .await?;
             let mut api_specs = Vec::new();
             while cursor.advance(&mut *session).await? {
-                let raw = cursor.deserialize_current()?;
-                let spec = match codec_slots {
-                    Some(slots) => doc_to_api_spec_async(raw, slots).await?,
-                    None => doc_to_api_spec_inner(raw, true, false)?,
+                let raw = cursor
+                    .deserialize_current()
+                    .map_err(|error| map_snapshot_document_error(true, "api_spec", None, error))?;
+                let spec_id = api_spec_document_id(&raw);
+                let decoded = match codec_slots {
+                    Some(slots) => doc_to_api_spec_async(raw, slots).await,
+                    None => doc_to_api_spec_inner(raw, true, false),
                 };
-                api_specs.push(spec);
+                api_specs.push(decoded.map_err(|error| {
+                    map_snapshot_document_error(true, "api_spec", spec_id, error)
+                })?);
             }
             let namespace_record = self
                 .get_namespace_in_session(&mut *session, namespace)
@@ -8381,6 +8415,22 @@ mod inner {
             // The transaction is confirmed committed. Cleanup cannot reclassify
             // that durable result as a failed or uncertain mutation.
             Self::release_mtls_dns_admission_leases_after_commit(&mut mtls_leases).await;
+            // The caller still holds the namespace lease, which nothing renews
+            // any more. A long backlog must not outlast it, or the committed
+            // change would be reported as one whose cleanup failed. The gate is
+            // not marked when the pass is cut off, so the next write retries.
+            if tokio::time::timeout(
+                DEPLOYMENT_COMPACTION_TIMEOUT,
+                self.compact_config_changes_best_effort(precondition.namespace),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    "MongoDB config change compaction timed out for namespace {} after a deployment change",
+                    crate::startup::sanitize_startup_scalar(precondition.namespace)
+                );
+            }
             Ok(())
         }
 
@@ -8593,12 +8643,7 @@ mod inner {
                         Some(&crate::admin::api_specs::SPEC_WRITE_CODEC_SLOTS),
                     )
                     .await
-                    .map_err(|error| {
-                        anyhow_to_mongo_error_with_fallback(
-                            error,
-                            "Conditional namespace snapshot failed",
-                        )
-                    })?;
+                    .map_err(conditional_snapshot_to_mongo_error)?;
                 let digest = current.digest().map_err(|error| {
                     if is_namespace_snapshot_too_large(&error) {
                         mongodb::error::Error::custom(NamespaceSnapshotTooLarge)
@@ -10951,6 +10996,14 @@ mod inner {
             _ => document_id,
         };
         Some(id.to_string())
+    }
+
+    /// The id of a stored API spec that may not decode.
+    fn api_spec_document_id(doc: &Document) -> Option<String> {
+        doc.get_str("id")
+            .ok()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
     }
 
     fn decode_loaded_document<T>(
@@ -16388,7 +16441,12 @@ mod inner {
                 }
             }
 
-            let plan = Self::prepare_atomic_batch_plan(graph, chunk_size, fault, None)?;
+            let mut plan = Self::prepare_atomic_batch_plan(graph, chunk_size, fault, None)?;
+            if mode.replays_snapshot() {
+                // The snapshot may hold route overlaps or dangling upstream
+                // references that the guards refuse in a new proxy.
+                plan.proxy_write_guards.clear();
+            }
 
             let counts = Self::run_mtls_dns_mutations(&mut mtls_leases, async {
                 let connection = self.connection();
@@ -16470,10 +16528,15 @@ mod inner {
                         .iter()
                         .map(|proxy| (proxy.namespace.clone(), proxy.id.clone()))
                         .collect();
-                    let proxy_guards: Vec<ProxyWriteGuardParams> = proxies
-                        .iter()
-                        .map(ProxyWriteGuardParams::from_proxy)
-                        .collect();
+                    // As in `batch_create_config_graph_atomically`.
+                    let proxy_guards: Vec<ProxyWriteGuardParams> = if mode.replays_snapshot() {
+                        Vec::new()
+                    } else {
+                        proxies
+                            .iter()
+                            .map(ProxyWriteGuardParams::from_proxy)
+                            .collect()
+                    };
                     let count = session
                         .start_transaction()
                         .and_run(
@@ -19288,13 +19351,9 @@ mod inner {
                 let doc = cursor
                     .deserialize_current()
                     .map_err(|error| map_snapshot_document_error(true, "api_spec", None, error))?;
-                let spec_id = doc
-                    .get_str("id")
-                    .ok()
-                    .filter(|id| !id.is_empty())
-                    .map(str::to_string);
+                let spec_id = api_spec_document_id(&doc);
                 let spec = doc_to_api_spec_inner(doc, true, false).map_err(|error| {
-                    anyhow::Error::new(SnapshotDataIntegrityError::new("api_spec", spec_id, error))
+                    map_snapshot_document_error(true, "api_spec", spec_id, error)
                 })?;
                 specs.push(spec);
             }

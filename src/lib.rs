@@ -946,6 +946,14 @@ pub mod _test_support {
         crate::admin::restore_data_integrity_body_for_test(integrity_error)
     }
 
+    /// The `500` body of a conditional backup stopped by an undecodable stored
+    /// resource, built by the function the backup handler answers with.
+    pub fn conditional_backup_data_integrity_body_for_test(
+        integrity_error: &crate::config::db_backend::SnapshotDataIntegrityError,
+    ) -> serde_json::Value {
+        crate::admin::conditional_backup_data_integrity_body_for_test(integrity_error)
+    }
+
     /// Whether the closed `POST /batch` envelope admits `body` (issue #5565).
     ///
     /// Same object-only parse the batch handler maps to `400` with
@@ -4672,6 +4680,13 @@ pub mod _test_support {
         current: crate::config::types::GatewayConfig,
     ) -> crate::config::types::GatewayConfig {
         crate::admin::intervening_clear_recovery_candidate_for_test(snapshot, current)
+    }
+
+    pub fn replayed_routes_already_claimed_for_test(
+        missing: &[crate::config::types::Proxy],
+        current: &[crate::config::types::Proxy],
+    ) -> usize {
+        crate::admin::replayed_routes_already_claimed_for_test(missing, current)
     }
 
     /// Returns `(replayed api_spec ids, skipped spec count, cleared ownership

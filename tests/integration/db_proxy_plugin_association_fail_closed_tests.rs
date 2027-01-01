@@ -9,6 +9,9 @@ use crate::scaffolding::port_registry::TestSocket;
 use ferrum_edge::config::db_backend::{DatabaseBackend, plugin_association_precondition_failed};
 use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
 use ferrum_edge::config::types::PluginScope;
+use ferrum_edge::config::{EnvConfig, OperatingMode};
+use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::proxy::{ConfigApplyOutcome, ProxyState};
 use ferrum_edge::time_compat::UtcTimestamp;
 use std::collections::BTreeSet;
 use tempfile::TempDir;
@@ -448,6 +451,139 @@ async fn admin_proxy_reads_reject_global_plugin_associations() {
     assert_association_error_context(&list_message, "list_proxies_paginated");
     assert!(list_message.contains("plugin-global"));
     assert!(!list_message.contains("X-Global-Key"));
+}
+
+/// A proxy-scoped policy belongs to exactly one proxy. A junction row that
+/// attaches it to a second proxy satisfies every foreign key, so only the
+/// loaders and the config apply stand between that row and a policy running
+/// where it was never configured.
+#[tokio::test(flavor = "multi_thread")]
+async fn association_with_a_plugin_targeted_at_another_proxy_is_rejected_everywhere() {
+    let (store, _temp_dir) = sqlite_store().await;
+    seed_proxy_with_plugin(&store).await;
+
+    let ts = UtcTimestamp::now().to_rfc3339();
+    let pool = store.pool();
+    sqlx::query(
+        "INSERT INTO proxies \
+         (id, namespace, name, hosts, listen_path, backend_scheme, backend_host, backend_port, created_at, updated_at) \
+         VALUES (?, 'ferrum', 'second', '[\"second.example.com\"]', '/', 'http', '127.0.0.1', 8081, ?, ?)",
+    )
+    .bind("proxy-2")
+    .bind(&ts)
+    .bind(&ts)
+    .execute(&pool)
+    .await
+    .expect("second proxy insert must succeed");
+    let baseline = store
+        .load_full_config("ferrum")
+        .await
+        .expect("two proxies with one valid association must load");
+    let (state, _handles) = ProxyState::new(
+        baseline,
+        DnsCache::new(DnsConfig::default()),
+        EnvConfig {
+            mode: OperatingMode::Database,
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .expect("the baseline must publish");
+    let published = state.request_epoch.load();
+    let cursor = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("the baseline must have a change cursor");
+
+    sqlx::query(
+        "INSERT INTO proxy_plugins (namespace, proxy_id, plugin_config_id) VALUES ('ferrum', ?, ?)",
+    )
+    .bind("proxy-2")
+    .bind("plugin-1")
+    .execute(&pool)
+    .await
+    .expect("the foreign keys cannot refuse this association");
+    sqlx::query(
+        "INSERT INTO config_changes (namespace, resource_type, resource_id, operation, created_at) \
+         VALUES ('ferrum', 'proxy', 'proxy-2', 'upsert', ?)",
+    )
+    .bind(&ts)
+    .execute(&pool)
+    .await
+    .expect("change-log insert must succeed");
+
+    for (operation, message) in [
+        (
+            "load_full_config",
+            error_text(store.load_full_config("ferrum").await),
+        ),
+        (
+            "get_proxy",
+            error_text(store.get_proxy("ferrum", "proxy-2").await),
+        ),
+        (
+            "list_proxies_paginated",
+            error_text(store.list_proxies_paginated("ferrum", 25, 0).await),
+        ),
+    ] {
+        assert_association_error_context(&message, operation);
+        assert!(
+            message.contains("\"proxy-2\"") && message.contains("targeted to proxy \"proxy-1\""),
+            "{operation} must name both proxies, got: {message}"
+        );
+        assert!(!message.contains("X-API-Key"), "{operation}: {message}");
+    }
+
+    // A poll reads only the rows changed since the baseline. The plugin and its
+    // owner are not among them, so the delta alone looks sound and must be
+    // checked against the published config.
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("the changed rows themselves decode");
+    let changed: Vec<&str> = delta
+        .added_or_modified_proxies
+        .iter()
+        .map(|proxy| proxy.id.as_str())
+        .collect();
+    assert_eq!(changed, ["proxy-2"]);
+    assert!(delta.added_or_modified_plugin_configs.is_empty());
+    match state.apply_incremental(delta).await {
+        ConfigApplyOutcome::Rejected { errors } => assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("targeted to proxy \"proxy-1\"")),
+            "{errors:?}"
+        ),
+        other => panic!("the delta must be rejected, got {other:?}"),
+    }
+    assert!(
+        std::sync::Arc::ptr_eq(&published, &state.request_epoch.load()),
+        "a rejected delta must leave the last good config live"
+    );
+    let live = state.current_config();
+    let second = live
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == "proxy-2")
+        .expect("proxy-2 stays live");
+    assert!(second.plugins.is_empty());
+
+    // The rightful owner is unaffected, live and in the database.
+    let live_owner = live
+        .proxies
+        .iter()
+        .find(|proxy| proxy.id == "proxy-1")
+        .expect("proxy-1 stays live");
+    assert_eq!(live_owner.plugins.len(), 1);
+    assert_eq!(live_owner.plugins[0].plugin_config_id, "plugin-1");
+    let owner = store
+        .get_proxy("ferrum", "proxy-1")
+        .await
+        .expect("the owning proxy must stay readable")
+        .expect("proxy-1 exists");
+    assert_eq!(owner.plugins.len(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

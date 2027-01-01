@@ -406,6 +406,12 @@ impl State {
         }
     }
 
+    /// FERRUM PATCH 003: whether this endpoint has ended its half while the
+    /// peer still sends.
+    pub fn is_early_response(&self) -> bool {
+        self.is_send_closed() && self.is_recv_streaming()
+    }
+
     pub fn is_send_streaming(&self) -> bool {
         matches!(
             self.inner,

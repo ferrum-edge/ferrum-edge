@@ -48,6 +48,14 @@ pub(super) struct Stream {
     /// TODO: Technically this could be greater than the window size...
     pub buffered_send_data: usize,
 
+    /// FERRUM PATCH 003: when `Send::reset_stalled_sends` first found this
+    /// stream's queued DATA with no assigned window. Cleared as soon as the
+    /// stream is assigned any.
+    pub send_stalled_since: Option<Instant>,
+
+    /// FERRUM PATCH 003: `Send::reset_stalled_sends` skips this stream.
+    pub send_stall_exempt: bool,
+
     /// Task tracking additional send capacity (i.e. window updates).
     send_task: Option<Waker>,
 
@@ -170,6 +178,8 @@ impl Stream {
             send_flow,
             requested_send_capacity: 0,
             buffered_send_data: 0,
+            send_stalled_since: None,
+            send_stall_exempt: false,
             send_task: None,
             pending_send: buffer::Deque::new(),
             is_pending_send_capacity: false,
@@ -250,6 +260,17 @@ impl Stream {
             self.buffered_send_data == 0
     }
 
+    /// FERRUM PATCH 003: whether only the `NO_ERROR` reset of an early response
+    /// is left to send. No handle is left, all frames of the response went to
+    /// the codec, and the client has not ended the request.
+    pub fn owes_early_reset(&self, peer: peer::Dyn) -> bool {
+        peer.is_server()
+            && self.is_canceled_interest()
+            && self.state.is_early_response()
+            && self.pending_send.is_empty()
+            && self.buffered_send_data == 0
+    }
+
     /// Returns true if the stream is no longer in use
     pub fn is_released(&self) -> bool {
         // The stream is closed and fully flushed
@@ -279,12 +300,20 @@ impl Stream {
         available.min(max_buffer_size).saturating_sub(buffered) as WindowSize
     }
 
+    /// FERRUM PATCH 003: whether DATA is queued that no assigned window covers.
+    pub fn is_send_uncovered(&self) -> bool {
+        !self.send_stall_exempt
+            && self.buffered_send_data > self.send_flow.available().as_size() as usize
+    }
+
     pub fn assign_capacity(&mut self, capacity: WindowSize, max_buffer_size: usize) {
         let prev_capacity = self.capacity(max_buffer_size);
         debug_assert!(capacity > 0);
         // TODO: proper error handling
         let _res = self.send_flow.assign_capacity(capacity);
         debug_assert!(_res.is_ok());
+        // FERRUM PATCH 003: any new window ends a stall.
+        self.send_stalled_since = None;
 
         tracing::trace!(
             "  assigned capacity to stream; available={}; buffered={}; id={:?}; max_buffer_size={} prev={}",

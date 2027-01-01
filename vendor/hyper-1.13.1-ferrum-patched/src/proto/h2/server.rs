@@ -2,7 +2,7 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use futures_core::ready;
@@ -11,6 +11,9 @@ use h2::{Reason, RecvStream};
 use http::{Method, Request};
 use pin_project_lite::pin_project;
 
+// FERRUM PATCH 008: only stock h2 needs the trait's fallback methods.
+#[allow(unused_imports)]
+use super::CapacityAndAssigned;
 use super::{ping, PipeToSendStream, SendBuf};
 use crate::body::{Body, Incoming as IncomingBody};
 use crate::common::date;
@@ -126,6 +129,45 @@ where
     timer: Time,
     // FERRUM PATCH 008: each response body pipe's write-stall bound.
     response_write_timeout: Option<Duration>,
+    // FERRUM PATCH 008: armed only while h2 holds response DATA whose window
+    // the client took back. See `poll_queued_stalls`.
+    queued_stall_sleep: Option<Pin<Box<dyn crate::rt::Sleep>>>,
+}
+
+/// FERRUM PATCH 008: finding response DATA h2 holds without window.
+///
+/// Ferrum's vendored h2 adds these as inherent `Connection` methods (h2 patch
+/// 003), and method resolution prefers those over this trait's. Against stock
+/// h2 this fallback never reports any, so such DATA waits unbounded, as it
+/// does in stock hyper. Ferrum's gateway tests bind the vendored methods' exact
+/// signatures, so dropping or changing one fails there rather than silently
+/// selecting this fallback.
+trait StalledSends {
+    // Unused when the inherent methods exist, which is the point.
+    #[allow(dead_code)]
+    fn take_stalled_send_check(&mut self) -> bool;
+    #[allow(dead_code)]
+    fn reset_stalled_sends(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        reason: Reason,
+    ) -> Option<Instant>;
+}
+
+impl<T, B: bytes::Buf> StalledSends for Connection<T, B> {
+    fn take_stalled_send_check(&mut self) -> bool {
+        false
+    }
+
+    fn reset_stalled_sends(
+        &mut self,
+        _now: Instant,
+        _timeout: Duration,
+        _reason: Reason,
+    ) -> Option<Instant> {
+        None
+    }
 }
 
 impl<T, S, B, E> Server<T, S, B, E>
@@ -241,6 +283,7 @@ where
                         date_header: me.date_header,
                         timer: me.timer.clone(),
                         response_write_timeout: me.response_write_timeout,
+                        queued_stall_sleep: None,
                     })
                 }
                 State::Serving(srv) => {
@@ -277,7 +320,15 @@ where
             loop {
                 self.poll_ping(cx);
 
-                match ready!(self.conn.poll_accept(cx)) {
+                let accepted = match self.conn.poll_accept(cx) {
+                    Poll::Ready(accepted) => accepted,
+                    Poll::Pending => {
+                        // FERRUM PATCH 008: time DATA h2 holds without window.
+                        self.poll_queued_stalls(cx);
+                        return Poll::Pending;
+                    }
+                };
+                match accepted {
                     Some(Ok((req, mut respond))) => {
                         trace!("incoming request");
                         let content_length = headers::content_length_parse_all(req.headers());
@@ -358,6 +409,41 @@ where
         ready!(self.conn.poll_closed(cx).map_err(crate::Error::new_h2))?;
 
         Poll::Ready(Err(self.closing.take().expect("polled after error")))
+    }
+
+    /// FERRUM PATCH 008: bound response DATA already queued inside h2 whose
+    /// client took its window back.
+    ///
+    /// `PipeToSendStream` hands h2 only DATA that assigned window covers, and
+    /// is often finished before h2 frames it. Only a
+    /// `SETTINGS_INITIAL_WINDOW_SIZE` decrease can then leave it uncovered,
+    /// and h2 wakes no stream for that. So the connection watches for it: this
+    /// costs one field read per poll until a client does it, and responses
+    /// carry no state for it. From then until window covers all queued DATA,
+    /// one sleep wakes the connection to reset each stream that had no window
+    /// for a whole bound.
+    fn poll_queued_stalls(&mut self, cx: &mut Context<'_>) {
+        let Some(timeout) = self.response_write_timeout else {
+            return;
+        };
+        let mut due = self.conn.take_stalled_send_check();
+        if let Some(sleep) = self.queued_stall_sleep.as_mut() {
+            due |= sleep.as_mut().poll(cx).is_ready();
+        }
+        // Without a timer, no response with a body is served under a bound.
+        if !due || matches!(self.timer, Time::Empty) {
+            return;
+        }
+        let now = self.timer.now();
+        self.queued_stall_sleep = self
+            .conn
+            .reset_stalled_sends(now, timeout, Reason::CANCEL)
+            .map(|at| self.timer.sleep(at.saturating_duration_since(now)));
+        if let Some(sleep) = self.queued_stall_sleep.as_mut() {
+            if sleep.as_mut().poll(cx).is_ready() {
+                cx.waker().wake_by_ref();
+            }
+        }
     }
 
     fn poll_ping(&mut self, cx: &mut Context<'_>) {
@@ -579,7 +665,9 @@ where
                             {
                                 warn!("successful response to CONNECT request disallows content-length header");
                             }
-                            let send_stream = reply!(me, res, false);
+                            let mut send_stream = reply!(me, res, false);
+                            // FERRUM PATCH 008: a tunnel is no response body.
+                            send_stream.exempt_from_stall_resets();
                             let (h2_up, up_task) = super::upgrade::pair(
                                 send_stream,
                                 connect_parts.recv_stream,
@@ -1407,5 +1495,222 @@ mod ferrum_response_write_timeout_tests {
             }
             assert_eq!(received, chunks * CHUNK);
         }
+    }
+
+    /// Counts the sleeps the connection and its responses create.
+    #[derive(Clone)]
+    struct CountingTimer(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Timer for CountingTimer {
+        fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            TokioTimer.sleep(duration)
+        }
+        fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            TokioTimer.sleep_until(deadline)
+        }
+        fn now(&self) -> Instant {
+            TokioTimer.now()
+        }
+    }
+
+    /// Counts the response stream tasks still running.
+    #[derive(Clone)]
+    struct CountingExecutor(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl<F> crate::rt::Executor<F> for CountingExecutor
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            let running = Arc::clone(&self.0);
+            running.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = fut.await;
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    }
+
+    /// FERRUM PATCH 008: the bound costs a response the client's window covers
+    /// no timer, and does not keep its task alive until h2 has framed the
+    /// tail. Both were paid by every small response once (a timer-wheel insert
+    /// and removal, and a second wake of the response task).
+    #[tokio::test(start_paused = true)]
+    async fn a_covered_response_ends_at_end_stream_without_a_timer() {
+        use std::sync::atomic::AtomicUsize;
+
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        const BODY: usize = 16 * CHUNK;
+        let sleeps = Arc::new(AtomicUsize::new(0));
+        let tasks = Arc::new(AtomicUsize::new(0));
+        let served = Arc::new(AtomicUsize::new(0));
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let mut builder =
+            crate::server::conn::http2::Builder::new(CountingExecutor(Arc::clone(&tasks)));
+        builder.timer(CountingTimer(Arc::clone(&sleeps)));
+        builder.response_write_timeout(Some(TIMEOUT));
+        let service = crate::service::service_fn({
+            let served = Arc::clone(&served);
+            move |_request| {
+                // The first exchange only settles the client's SETTINGS.
+                let body = match served.fetch_add(1, Ordering::SeqCst) {
+                    0 => Bytes::new(),
+                    _ => Bytes::from(vec![b'c'; BODY]),
+                };
+                async move { Ok::<_, std::convert::Infallible>(http::Response::new(Full::new(body))) }
+            }
+        });
+        let connection = builder.serve_connection(Compat::new(server_io), service);
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let (mut sender, _settings, set_paused) = settings_client(client_io, WINDOW).await;
+        let _ = get(&mut sender).await;
+
+        // The client reads nothing, so h2 still holds most of the body.
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response, _) = sender.send_request(request, true).expect("send request");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        assert_eq!(served.load(Ordering::SeqCst), 2, "the response was started");
+        assert_eq!(tasks.load(Ordering::SeqCst), 0, "no response task waits for the tail");
+        assert_eq!(sleeps.load(Ordering::SeqCst), 0, "no timer was created");
+
+        set_paused(false);
+        let mut body = response.await.expect("response head").into_body();
+        let mut received = 0;
+        while let Some(data) = body.data().await {
+            let data = data.expect("the stream is never reset");
+            received += data.len();
+            body.flow_control().release_capacity(data.len()).unwrap();
+        }
+        assert_eq!(received, BODY);
+        assert_eq!(sleeps.load(Ordering::SeqCst), 0, "no timer was created");
+    }
+
+    /// FERRUM PATCH 008: a window decrease that still covers part of the
+    /// queued tail strands the rest only once that part is sent, and h2 tells
+    /// nobody then. The tail is still reset, and not before the part the
+    /// window covers has arrived.
+    #[tokio::test(start_paused = true)]
+    async fn a_window_partly_taken_back_still_resets_the_queued_tail() {
+        use std::sync::atomic::AtomicUsize;
+
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        const CHUNKS: usize = 16;
+        const LEFT: usize = 10 * CHUNK;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let requests = AtomicUsize::new(0);
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            match requests.fetch_add(1, Ordering::SeqCst) {
+                1 => Full::new(Bytes::from(vec![b'p'; CHUNKS * CHUNK])).boxed(),
+                _ => Full::new(Bytes::new()).boxed(),
+            }
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        let _ = get(&mut sender).await;
+
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response, _) = sender.send_request(request, true).expect("send request");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        let shrunk = tokio::time::Instant::now();
+        settings.send(LEFT as u32).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let mut stream = response.await.expect("response head").into_body();
+        let (received, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
+        assert_eq!(received, LEFT, "everything the window covers is sent");
+        assert_eq!(reset, Some(h2::Reason::CANCEL));
+        let elapsed = shrunk.elapsed();
+        assert!(elapsed >= TIMEOUT, "reset before a whole closed bound: {elapsed:?}");
+        assert!(elapsed <= TIMEOUT * 9 / 4, "reset late: {elapsed:?}");
+    }
+
+    /// FERRUM PATCH 008: a tail whose window is taken back and then given back
+    /// within the bound is delivered whole, however often that happens.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_tail_whose_window_returns_in_time_is_delivered() {
+        use std::sync::atomic::AtomicUsize;
+
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        const CHUNKS: usize = 16;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let requests = AtomicUsize::new(0);
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            match requests.fetch_add(1, Ordering::SeqCst) {
+                1 => Full::new(Bytes::from(vec![b'r'; CHUNKS * CHUNK])).boxed(),
+                _ => Full::new(Bytes::new()).boxed(),
+            }
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        let _ = get(&mut sender).await;
+
+        set_paused(true);
+        let request = http::Request::get("http://t/").body(()).unwrap();
+        let (response, _) = sender.send_request(request, true).expect("send request");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        settings.send(0).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let mut stream = response.await.expect("response head").into_body();
+        // Window for one more chunk each time, most of a bound apart.
+        let mut received = 0;
+        let mut window = 0;
+        let mut grants = 0;
+        let ended = loop {
+            match tokio::time::timeout(TIMEOUT * 3 / 4, stream.data()).await {
+                Ok(Some(data)) => received += data.expect("the stream is never reset").len(),
+                Ok(None) => break true,
+                Err(_) if received < CHUNKS * CHUNK => {
+                    assert!(received >= window, "a grant let nothing more through");
+                    window = received + CHUNK;
+                    grants += 1;
+                    settings.send(window as u32).expect("driver alive");
+                }
+                Err(_) => break false,
+            }
+        };
+        assert!(ended, "the response ends");
+        assert_eq!(received, CHUNKS * CHUNK);
+        assert!(grants >= 4, "the tail stalled only {grants} times");
+    }
+
+    /// FERRUM PATCH 008: a service may end its response before the client has
+    /// ended the request. h2 then owes the client a `NO_ERROR` reset after the
+    /// queued tail, which must not hide the tail from the bound.
+    #[tokio::test(start_paused = true)]
+    async fn a_queued_tail_of_an_early_response_is_reset_too() {
+        use std::sync::atomic::AtomicUsize;
+
+        const WINDOW: u32 = 8 * 1024 * 1024;
+        let (client_io, server_io) = tokio::io::duplex(CHUNK);
+        let requests = AtomicUsize::new(0);
+        serve(server_io, true, Some(TIMEOUT), None, move || {
+            match requests.fetch_add(1, Ordering::SeqCst) {
+                1 => Full::new(Bytes::from(vec![b'e'; 16 * CHUNK])).boxed(),
+                _ => Full::new(Bytes::new()).boxed(),
+            }
+        });
+        let (mut sender, settings, set_paused) = settings_client(client_io, WINDOW).await;
+        let _ = get(&mut sender).await;
+
+        set_paused(true);
+        let request = http::Request::post("http://t/").body(()).unwrap();
+        let (response, _upload) = sender.send_request(request, false).expect("send request");
+        tokio::time::sleep(TIMEOUT / 4).await;
+        settings.send(0).expect("driver alive");
+        tokio::time::sleep(TIMEOUT / 10).await;
+        set_paused(false);
+
+        let mut stream = response.await.expect("response head").into_body();
+        let (received, reset) = drain_withholding_window(&mut stream, TIMEOUT * 10).await;
+        assert!(received < 16 * CHUNK, "the client took the window back");
+        assert_eq!(reset, Some(h2::Reason::CANCEL));
     }
 }

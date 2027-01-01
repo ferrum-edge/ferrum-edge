@@ -115,13 +115,14 @@ budget tests (upstream hyperium/h2#965, formerly Ferrum h2 patch 002) in the
 Retire this patch when an h2 release containing hyperium/h2#903 (or another
 change that batches DATA frames into one write) is adopted, or when Ferrum
 stops using h2. The [assigned-send-capacity](../003-assigned-send-capacity/README.md)
-(003) and [reset-origin](../004-reset-origin/README.md) (004) patches must also
+(003), [reset-origin](../004-reset-origin/README.md) (004) and
+[sized-read-buffer](../005-sized-read-buffer/README.md) (005) patches must also
 retire before dropping the vendored crate. (The runtime-budget
 and client close-wakeup patches retired when Ferrum adopted h2 0.4.20, which
-contains hyperium/h2#965 and #956.) To retire the crate after all three patches
+contains hyperium/h2#965 and #956.) To retire the crate after all four patches
 are superseded:
 
 1. Remove the `h2` line from `[patch.crates-io]` in `Cargo.toml`, `tests/performance/mesh/Cargo.toml` and `fuzz/Cargo.toml`.
 2. Update the three lockfiles (`Cargo.lock`, `fuzz/Cargo.lock`, `tests/performance/mesh/Cargo.lock`), then drop `vendor/h2-0.4.20-ferrum-patched/`.
 3. Remove the inventory row and the `docs/vendored-patch-lifecycle.json` entry.
-4. Regenerate the drift manifest.
+4. Remove the crate's `Cargo.lock` from `GOVERNED_VENDOR_LOCKFILES` and regenerate the drift manifest.
