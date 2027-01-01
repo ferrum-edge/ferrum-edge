@@ -512,6 +512,70 @@ fn demote_row_decode_rejection(error: anyhow::Error) -> anyhow::Error {
     }
 }
 
+thread_local! {
+    /// Route buckets write transactions read on this thread, so a test can
+    /// prove a bulk insert does not read one per proxy. Thread-local so
+    /// parallel tests cannot perturb the count.
+    static ROUTE_BUCKET_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Number of route buckets write transactions read on the calling thread since
+/// it started.
+#[doc(hidden)]
+pub fn route_bucket_reads_for_test() -> u64 {
+    ROUTE_BUCKET_READS.with(std::cell::Cell::get)
+}
+
+/// The hosts already routed in one `(namespace, listen_port, listen_path)`
+/// bucket, for a bulk insert that checks many proxies against it.
+///
+/// [`Self::overlaps`] answers what [`crate::config::types::hosts_overlap`]
+/// against each routed proxy in turn would, without walking all of them for a
+/// plain hostname.
+#[derive(Default)]
+struct RouteBucketHosts {
+    /// A routed proxy has no hosts, so it takes every host.
+    catch_all: bool,
+    hosts: HashSet<String>,
+    /// The `*.` entries of `hosts`.
+    wildcards: Vec<String>,
+}
+
+impl RouteBucketHosts {
+    fn add(&mut self, hosts: Vec<String>) {
+        self.catch_all |= hosts.is_empty();
+        for host in hosts {
+            if host.starts_with("*.") && !self.hosts.contains(&host) {
+                self.wildcards.push(host.clone());
+            }
+            self.hosts.insert(host);
+        }
+    }
+
+    fn overlaps(&self, hosts: &[String]) -> bool {
+        use crate::config::types::wildcard_matches;
+
+        if self.catch_all {
+            return true;
+        }
+        if hosts.is_empty() {
+            return !self.hosts.is_empty();
+        }
+        hosts.iter().any(|host| {
+            self.hosts.contains(host)
+                || self
+                    .wildcards
+                    .iter()
+                    .any(|wildcard| wildcard_matches(wildcard, host))
+                || (host.starts_with("*.")
+                    && self
+                        .hosts
+                        .iter()
+                        .any(|routed| wildcard_matches(host, routed)))
+        })
+    }
+}
+
 /// The JSON text columns of one `consumers` row.
 struct ConsumerJsonColumns {
     labels: String,
@@ -1355,6 +1419,7 @@ impl DatabaseStore {
         listen_path: Option<&str>,
         exclude_id: Option<&str>,
     ) -> Result<Vec<AnyRow>, anyhow::Error> {
+        ROUTE_BUCKET_READS.with(|reads| reads.set(reads.get().saturating_add(1)));
         let sql = self.listen_path_candidate_sql(listen_port, listen_path, exclude_id);
         let mut query = sqlx::query(&sql).bind(namespace);
         if let Some(port) = listen_port {
@@ -1382,23 +1447,13 @@ impl DatabaseStore {
         }
 
         for row in rows {
-            // Defense in depth against case-/accent-insensitive collations on
-            // pre-existing MySQL schemas: verify byte-exact path equality before
-            // treating a candidate row as a collision.
-            if let Some(expected_path) = listen_path {
-                let existing_path = optional_utf8_text_column(row, "listen_path")?;
-                if existing_path.as_deref() != Some(expected_path) {
-                    continue;
-                }
+            if !Self::listen_path_row_matches(listen_path, row)? {
+                continue;
             }
             if listen_path.is_some() && hosts.is_empty() {
                 return Ok(false);
             }
-            let existing_hosts_raw = required_utf8_text_column(row, "hosts")?;
-            let existing_hosts: Vec<String> = config_decode::from_json_str(&existing_hosts_raw)
-                .map_err(|error| {
-                    anyhow::anyhow!("failed to parse hosts JSON during uniqueness check: {error}")
-                })?;
+            let existing_hosts = Self::listen_path_row_hosts(row)?;
 
             if crate::config::types::hosts_overlap(hosts, &existing_hosts) {
                 return Ok(false);
@@ -1406,6 +1461,29 @@ impl DatabaseStore {
         }
 
         Ok(true)
+    }
+
+    /// Whether a candidate row really has `listen_path`.
+    ///
+    /// Defense in depth against case-/accent-insensitive collations on
+    /// pre-existing MySQL schemas: verify byte-exact path equality before
+    /// treating a candidate row as a collision.
+    fn listen_path_row_matches(
+        listen_path: Option<&str>,
+        row: &AnyRow,
+    ) -> Result<bool, anyhow::Error> {
+        let Some(expected_path) = listen_path else {
+            return Ok(true);
+        };
+        let existing_path = optional_utf8_text_column(row, "listen_path")?;
+        Ok(existing_path.as_deref() == Some(expected_path))
+    }
+
+    fn listen_path_row_hosts(row: &AnyRow) -> Result<Vec<String>, anyhow::Error> {
+        let hosts = required_utf8_text_column(row, "hosts")?;
+        config_decode::from_json_str(&hosts).map_err(|error| {
+            anyhow::anyhow!("failed to parse hosts JSON during uniqueness check: {error}")
+        })
     }
 
     async fn lock_proxy_route_bucket_tx(
@@ -2007,6 +2085,20 @@ impl DatabaseStore {
             return Ok(());
         }
 
+        self.lock_and_check_route_bucket_tx(tx, proxy, exclude_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Lock the route bucket of a non-stream proxy, refuse the proxy if it
+    /// conflicts with a stored one, and return the bucket's candidate rows.
+    /// The lock is held until the transaction ends.
+    async fn lock_and_check_route_bucket_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        proxy: &Proxy,
+        exclude_id: Option<&str>,
+    ) -> Result<Vec<AnyRow>, anyhow::Error> {
         let listen_path = proxy.listen_path.as_deref();
         self.lock_proxy_route_bucket_tx(tx, &proxy.namespace, listen_path)
             .await?;
@@ -2022,8 +2114,21 @@ impl DatabaseStore {
         if !Self::listen_path_rows_are_unique(listen_path, &proxy.hosts, &rows)? {
             anyhow::bail!(PROXY_ROUTE_CONFLICT_ERROR);
         }
+        Ok(rows)
+    }
 
-        Ok(())
+    /// The hosts that `rows` already route on `listen_path`.
+    fn route_bucket_hosts(
+        listen_path: Option<&str>,
+        rows: &[AnyRow],
+    ) -> Result<RouteBucketHosts, anyhow::Error> {
+        let mut bucket = RouteBucketHosts::default();
+        for row in rows {
+            if Self::listen_path_row_matches(listen_path, row)? {
+                bucket.add(Self::listen_path_row_hosts(row)?);
+            }
+        }
+        Ok(bucket)
     }
 
     async fn delete_consumer_credential_index_tx(
@@ -8937,6 +9042,15 @@ impl DatabaseStore {
         Ok(count)
     }
 
+    /// The rows one proxy's route can conflict with share this key.
+    fn route_bucket_key(proxy: &Proxy) -> (&str, Option<u16>, Option<&str>) {
+        (
+            proxy.namespace.as_str(),
+            proxy.listen_port,
+            proxy.listen_path.as_deref(),
+        )
+    }
+
     /// Insert one chunk of proxies into a caller-owned transaction, without
     /// their plugin associations.
     ///
@@ -8955,11 +9069,55 @@ impl DatabaseStore {
     ) -> Result<(), anyhow::Error> {
         let insert_sql = self.q(Self::PROXY_INSERT_SQL);
 
+        // The same decision as `ensure_proxy_route_unique_tx` per proxy, but
+        // each route bucket is locked and read once. Many proxies commonly
+        // share one path and differ by host, and re-reading the bucket for
+        // each of them made a large import quadratic. A bucket's hosts are kept
+        // only while a later proxy of this chunk still needs them, so a chunk
+        // of proxies on distinct paths keeps none.
+        let mut route_buckets: HashMap<_, (usize, Option<RouteBucketHosts>)> = HashMap::new();
         for proxy in proxies {
-            // A replayed snapshot may hold routes that already conflicted.
-            if !mode.replays_snapshot() {
-                self.ensure_proxy_route_unique_tx(&mut *tx, proxy, None)
-                    .await?;
+            // A replayed snapshot may hold routes that already conflicted, so
+            // its proxies are in no bucket and are not checked.
+            if !mode.replays_snapshot() && !proxy.effective_scheme().is_stream() {
+                route_buckets
+                    .entry(Self::route_bucket_key(proxy))
+                    .or_default()
+                    .0 += 1;
+            }
+        }
+
+        for proxy in proxies {
+            // A stream proxy and a replayed proxy are in no bucket.
+            if let Some((remaining, bucket)) = route_buckets.get_mut(&Self::route_bucket_key(proxy))
+                && !proxy.effective_scheme().is_stream()
+            {
+                *remaining -= 1;
+                match bucket {
+                    Some(hosts) => {
+                        if hosts.overlaps(&proxy.hosts) {
+                            anyhow::bail!(PROXY_ROUTE_CONFLICT_ERROR);
+                        }
+                    }
+                    None => {
+                        let rows = self
+                            .lock_and_check_route_bucket_tx(&mut *tx, proxy, None)
+                            .await?;
+                        if *remaining > 0 {
+                            *bucket = Some(Self::route_bucket_hosts(
+                                proxy.listen_path.as_deref(),
+                                &rows,
+                            )?);
+                        }
+                    }
+                }
+                // Only read again after this proxy's insert succeeded: any
+                // failure below abandons the transaction and this map with it.
+                if *remaining == 0 {
+                    *bucket = None;
+                } else if let Some(hosts) = bucket {
+                    hosts.add(proxy.hosts.clone());
+                }
             }
 
             let circuit_breaker_json = proxy

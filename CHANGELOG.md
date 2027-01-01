@@ -26,6 +26,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for the gateways in a few operations. Before, each resource took two operations of its own, one after the other in
   the same transaction, while the counter that all namespaces share stayed locked. What the gateways load does not
   change. A standalone MongoDB server is not affected.
+- **Importing many proxies on one path is faster on a SQL database.** In the write transaction of `POST /batch` and of a
+  restore, each new proxy was checked for a route conflict by reading all proxies on the same port and path again, so
+  1,000 proxies on `/` with different hosts read about 500,000 rows. Each port and path is now read once for every 1,000
+  proxies. The rules for a conflict do not change. `POST /batch` also checks each proxy before the transaction when its
+  path is already in use, and that check is as slow as before.
 - **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
   connection that receives such bodies now reads several of them at a time,
   into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
