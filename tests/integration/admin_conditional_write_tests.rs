@@ -2600,10 +2600,14 @@ fn backup_data_integrity_body(resource_type: &str, resource_id: Option<&str>) ->
 }
 
 /// The whole `500` body of deployment authority that such a resource stops.
-fn deployment_data_integrity_body(resource_type: &str, resource_id: &str, durable: &str) -> Value {
+fn deployment_data_integrity_body(
+    resource_type: &str,
+    resource_id: Option<&str>,
+    durable: &str,
+) -> Value {
     json!({
         "error": "Deployment authority refused: the stored configuration contains a data-integrity error. Repair the identified stored resource.",
-        "deployment_error_details": [data_integrity_detail(resource_type, Some(resource_id))],
+        "deployment_error_details": [data_integrity_detail(resource_type, resource_id)],
         "failure_class": "data_integrity",
         "durable": durable,
         "live": "unconfirmed",
@@ -2841,7 +2845,8 @@ async fn assert_undecodable_resources_are_named(db: Arc<dyn DatabaseBackend>, ra
         );
         assert_eq!(backup.etag, None, "{case}: no tag without a snapshot");
 
-        let refused_authority = deployment_data_integrity_body(resource_type, id, "not_started");
+        let refused_authority =
+            deployment_data_integrity_body(resource_type, Some(id), "not_started");
         let snapshot = get_ns(&base, "/deployment-snapshot", &namespace).await;
         assert_eq!(snapshot.status, 500, "{case}: {}", snapshot.body);
         assert_eq!(snapshot.body, refused_authority, "{case}");
@@ -3027,6 +3032,134 @@ async fn conditional_restore_leaves_out_an_id_it_cannot_read() {
             .execute(&db.pool())
             .await
             .unwrap();
+    }
+}
+
+/// SQLite stores text that is not valid UTF-8, and the driver then fails the
+/// whole query before any row is there. That is still corrupt data, not an
+/// outage, in every table of a snapshot. Only the registry record and a verified
+/// consumer have an id then, because the request gives it.
+#[tokio::test]
+async fn a_stored_value_that_the_driver_cannot_decode_is_not_an_outage() {
+    let dir = TempDir::new().unwrap();
+    let db = make_store(&dir).await;
+    let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    register_namespace(&base, "registered").await;
+    seed_every_snapshot_resource(db.as_ref(), &base, "registered").await;
+    // One connection without foreign keys: the association columns have them.
+    let mut raw = db.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *raw)
+        .await
+        .unwrap();
+    let attached = json!({"id": "attached-plugin", "plugin_name": "cors", "scope": "proxy",
+        "proxy_id": "stored-proxy", "config": {"allowed_origins": ["https://example.com"]}});
+    let attached = send_ns(
+        Method::POST,
+        &base,
+        "/plugins/config",
+        &admin_token(),
+        None,
+        Some(&attached),
+        "registered",
+    )
+    .await;
+    assert_eq!(attached.status, 201, "{}", attached.body);
+    let opened = get_ns(&base, "/backup?conditional=true", "registered").await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let authority = get_ns(&base, "/deployment-snapshot", "registered").await;
+    assert_eq!(authority.status, 200, "{}", authority.body);
+
+    for (table, column, resource_type, resource_id) in [
+        ("proxy_plugins", "plugin_config_id", "proxy_plugin", None),
+        ("proxies", "backend_host", "proxy", None),
+        ("consumers", "username", "consumer", None),
+        ("plugin_configs", "plugin_name", "plugin_config", None),
+        ("upstreams", "targets", "upstream", None),
+        (
+            "gateway_trust_bundles",
+            "trust_domain",
+            "gateway_trust_bundle",
+            None,
+        ),
+        ("api_specs", "content_hash", "api_spec", None),
+        ("namespaces", "created_at", "namespace", Some("registered")),
+    ] {
+        let scope = if table == "namespaces" {
+            "name"
+        } else {
+            "namespace"
+        };
+        // Blobs, so that the damaged text itself can be put back unread.
+        let change = |to: &str| {
+            sqlx::AssertSqlSafe(format!(
+                "UPDATE {table} SET {column} = {to} WHERE {scope} = 'registered'"
+            ))
+        };
+        let damaged = sqlx::query(change(&format!(
+            "CAST(CAST({column} AS BLOB) || x'ff' AS TEXT)"
+        )))
+        .execute(&mut *raw)
+        .await
+        .unwrap();
+        assert!(damaged.rows_affected() > 0, "{table}");
+
+        let etag = opened.etag.as_deref();
+        for (case, if_match) in [("conditional", etag), ("unconditional", None)] {
+            let refused = restore_ns(&base, "registered", if_match, &opened.body).await;
+            assert_eq!(refused.status, 500, "{table} {case}: {}", refused.body);
+            assert_eq!(
+                refused.body,
+                restore_data_integrity_body(resource_type, resource_id),
+                "{table} {case}"
+            );
+        }
+        let backup = get_ns(&base, "/backup?conditional=true", "registered").await;
+        assert_eq!(backup.status, 500, "{table}: {}", backup.body);
+        assert_eq!(
+            backup.body,
+            backup_data_integrity_body(resource_type, resource_id),
+            "{table}"
+        );
+        let refused = deployment_data_integrity_body(resource_type, resource_id, "not_started");
+        let snapshot = get_ns(&base, "/deployment-snapshot", "registered").await;
+        assert_eq!(snapshot.status, 500, "{table}: {}", snapshot.body);
+        assert_eq!(snapshot.body, refused, "{table}");
+        let removal =
+            remove_stored_deployment(&base, "registered", authority.etag.as_deref()).await;
+        assert_eq!(removal.status, 500, "{table}: {}", removal.body);
+        assert_eq!(removal.body, refused, "{table}");
+        if table == "consumers" {
+            let path = "/consumers/stored-consumer/verification";
+            let verification = get_ns(&base, path, "registered").await;
+            assert_eq!(verification.status, 500, "{}", verification.body);
+            assert_eq!(
+                verification.body,
+                verification_data_integrity_body("stored-consumer")
+            );
+        }
+        if table == "namespaces" {
+            for path in ["/namespaces/registered", "/namespaces"] {
+                let read = get_ns(&base, path, "registered").await;
+                assert_eq!(read.status, 500, "{path}: {}", read.body);
+                assert_eq!(
+                    read.body["error"],
+                    "durable namespace registry record is corrupt and cannot be served",
+                    "{path}"
+                );
+            }
+        }
+
+        let repaired = sqlx::query(change(&format!(
+            "CAST(substr(CAST({column} AS BLOB), 1, length(CAST({column} AS BLOB)) - 1) AS TEXT)"
+        )))
+        .execute(&mut *raw)
+        .await
+        .unwrap();
+        assert_eq!(repaired.rows_affected(), damaged.rows_affected(), "{table}");
+        let readable = get_ns(&base, "/backup?conditional=true", "registered").await;
+        assert_eq!(readable.status, 200, "{table}: {}", readable.body);
+        assert_eq!(readable.etag, opened.etag, "nothing was deleted: {table}");
     }
 }
 
@@ -3249,7 +3382,7 @@ async fn assert_postgres_names_a_resource_damaged_after_the_first_read(db: Arc<D
     assert_eq!(removal.status, 500, "{}", removal.body);
     assert_eq!(
         removal.body,
-        deployment_data_integrity_body("gateway_trust_bundle", &namespace, "not_committed")
+        deployment_data_integrity_body("gateway_trust_bundle", Some(&namespace), "not_committed")
     );
     let after = get_ns(&base, "/backup?conditional=true", &namespace).await;
     assert_eq!(after.etag, opened.etag, "the transaction was rolled back");
@@ -6508,7 +6641,7 @@ async fn assert_mongo_deployment_raw_preservation(
     assert_eq!(refused.status, 500, "{}", refused.body);
     assert_eq!(
         refused.body,
-        deployment_data_integrity_body("consumer", "historical", "not_started")
+        deployment_data_integrity_body("consumer", Some("historical"), "not_started")
     );
     assert_eq!(refused.etag, None);
     assert_eq!(

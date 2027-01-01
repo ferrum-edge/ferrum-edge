@@ -21,7 +21,7 @@ use crate::config::db_backend::{
     NamespaceSnapshotTooLarge, SnapshotDataIntegrityError, SnapshotDigest,
     is_namespace_snapshot_too_large,
 };
-use crate::config::db_loader::is_row_decode_rejection;
+use crate::config::db_loader::{is_row_decode_rejection, is_undecodable_sql_value};
 use crate::config::types::{Consumer, PluginConfig, Proxy, Upstream, validate_resource_id};
 
 pub(super) fn parse_backup_opt_in(query: Option<&str>) -> Result<bool, &'static str> {
@@ -178,14 +178,17 @@ pub(super) fn backup_data_integrity_body(
 }
 
 /// [`store_error`] for a consumer verification, which says when the consumer is
-/// there but cannot be decoded. SQL marks such a row as a decode rejection, and
-/// MongoDB names the document.
+/// there but cannot be decoded. SQL marks such a row as a decode rejection, or
+/// the driver already fails to decode it, and MongoDB names the document.
 fn verification_error(
     namespace: &str,
     consumer_id: &str,
     error: &anyhow::Error,
 ) -> Response<Full<Bytes>> {
-    if undecodable_resource(error).is_none() && !is_row_decode_rejection(error) {
+    if undecodable_resource(error).is_none()
+        && !is_row_decode_rejection(error)
+        && !is_undecodable_sql_value(error)
+    {
         return store_error(error);
     }
     error!(

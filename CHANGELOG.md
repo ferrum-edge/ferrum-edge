@@ -70,7 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the conditional deployment mutations have `deployment_error_details` beside the acknowledgement fields, with the
   same `durable` value as before. `GET /consumers/{id}/verification` has `verification_error_details`. A corrupt
   namespace registry record is named with the type `namespace`, also by a restore whose body has `namespace_registry`,
-  which reported `failure_class: "connectivity"`. An unavailable database still answers `503`. See
+  which reported `failure_class: "connectivity"`. A stored value that the SQL driver itself cannot decode, such as text
+  in SQLite that is not valid UTF-8, now counts as well, on these answers and on every restore and conditional backup; the
+  resource then has no id, except a registry record. An unavailable database still answers `503`. See
   [Undecodable stored resources](docs/deployment_mutations.md#undecodable-stored-resources).
 
 ## [1.7.0] - 2026-12-31
