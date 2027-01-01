@@ -1417,15 +1417,15 @@ query, or path rule — still appears in `waf.rule_hits` beside it.
 ### Scans of large bodies
 
 A scan is CPU work that cannot be interrupted. So that it does not delay the
-other requests of its worker thread, a body or WebSocket message of 16 KiB or
+other requests of its worker thread, a body or WebSocket message of 2 KiB or
 more is scanned on a separate blocking thread. Smaller ones are scanned in place.
 
-The number of such scans at a time is limited for the whole process: half of the
-CPUs, at most a quarter of `FERRUM_BLOCKING_THREADS`, and at least one. When all
-are in use, the next large body waits its turn; it is not refused. A flood of
-large bodies therefore makes large bodies slower, and not the small requests
-beside them. An HTTP body is copied for the scan, up to `max_scan_bytes`, after
-its turn has come.
+The number of such scans at a time is limited for the whole process: one per CPU,
+less one for every eight CPUs, at most a quarter of `FERRUM_BLOCKING_THREADS`,
+and at least one. When all are in use, the next large body waits its turn; it is
+not refused. A flood of large bodies therefore slows down mostly the large
+bodies, and much less the small requests beside them. An HTTP body is copied for
+the scan, up to `max_scan_bytes`, after its turn has come.
 
 If such a scan cannot complete, for example because of an internal error, nothing
 is known about the body. It is then refused in every mode: HTTP traffic with

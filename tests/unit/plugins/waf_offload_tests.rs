@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
 /// From this size on, a scan leaves the request-serving thread.
-const THRESHOLD: usize = 16 * 1024;
+const THRESHOLD: usize = 2 * 1024;
 
 const NEEDLE: &str = "offload-needle";
 
