@@ -31,8 +31,8 @@ const BLOCKING_POOL_DIVISOR: usize = 4;
 
 /// The scan did not run to completion, so nothing is known about the body. The
 /// caller must refuse it, whatever the mode or the configured dispositions are.
-/// That happens when the runtime shuts down, and in a build that unwinds also
-/// when the scan panics. A release build ends with the panic.
+/// That is a runtime that stops, and in a build that unwinds also a scan that
+/// panics. A release build ends with the panic.
 #[derive(Debug)]
 pub(super) struct ScanFailed;
 
@@ -111,7 +111,9 @@ impl<T> Drop for AbortOnDrop<T> {
 /// Run `scan` on the blocking pool.
 ///
 /// If the caller is cancelled, a scan that still waits for a thread does not run.
-/// One that runs cannot be stopped, so it keeps its slot until it ends.
+/// It gives its slot back when a thread comes to it. Until then all threads are
+/// busy, so no other scan could start either. A scan that runs cannot be stopped,
+/// so it keeps its slot until it ends.
 pub(super) async fn run<T: Send + 'static>(
     slot: OwnedSemaphorePermit,
     scan: impl FnOnce() -> T + Send + 'static,

@@ -6,6 +6,7 @@
 //! * A scan that cannot complete refuses the body in every mode.
 //! * The copy that it needs counts as a buffered body.
 
+use base64::Engine as _;
 use ferrum_edge::_test_support::{ResponseBufferBudgetProbe, bind_waf_body_budget_for_test};
 use ferrum_edge::plugins::waf::{Waf, with_scan_slots_for_test};
 use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, WebSocketFrameDirection};
@@ -347,7 +348,7 @@ fn the_copy_of_a_body_is_charged() {
         .expect("runtime");
     runtime.block_on(async {
         let budget: &'static ResponseBufferBudgetProbe =
-            Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
+            Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 1024 * 1024)));
         let idle = budget.available_bytes();
         let mut waf = Waf::new(&config(json!({}))).expect("valid waf config");
         bind_waf_body_budget_for_test(&mut waf, budget);
@@ -383,6 +384,57 @@ fn the_copy_of_a_body_is_charged() {
             assert_eq!(budget.available_bytes(), idle, "{surface:?}: still charged");
         }
     });
+}
+
+/// The copy leaves room for the decode of the same body, and a scan in place
+/// counts against the limit too.
+#[tokio::test]
+async fn a_scan_without_room_for_a_copy_keeps_its_slot_and_can_decode() {
+    let budget: &'static ResponseBufferBudgetProbe =
+        Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
+    let mut waf = Waf::new(&config(json!({}))).expect("valid waf config");
+    bind_waf_body_budget_for_test(&mut waf, budget);
+    let waf = Arc::new(waf);
+
+    let mut message = vec![0];
+    message.extend((THRESHOLD as u32).to_be_bytes());
+    message.extend(body(THRESHOLD, true));
+    let text = base64::engine::general_purpose::STANDARD.encode(message);
+    let headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web-text+json".to_string(),
+    )]);
+
+    // One block is left: enough for the decode or for the copy, not for both.
+    let block = {
+        let one = budget.try_reserve(1).expect("an idle budget");
+        let taken = budget.available_bytes();
+        drop(one);
+        budget.available_bytes() - taken
+    };
+    let _rest = budget
+        .try_reserve(budget.available_bytes() - block)
+        .expect("all but one block");
+
+    let slots = Arc::new(Semaphore::new(0));
+    let mut ctx = request("/scanned");
+    let scan = with_scan_slots_for_test(slots.clone(), async {
+        waf.finalize_client_visible_response_body(&mut ctx, 200, &headers, text.as_bytes())
+            .await
+    });
+    tokio::pin!(scan);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut scan)
+            .await
+            .is_err(),
+        "the scan waits for a slot"
+    );
+    slots.add_permits(1);
+    let PluginResult::Reject { status_code, .. } = scan.await else {
+        panic!("the rule matches the decoded message");
+    };
+    assert_eq!(status_code, 403);
+    assert_eq!(slots.available_permits(), 1);
 }
 
 /// A cancelled request gives up its place in the queue.

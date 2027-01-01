@@ -1176,37 +1176,40 @@ impl Waf {
     ) -> Result<HttpBodyScan, ScanFailed> {
         let decode_budget = self.grpc_decode_budget(body.direction);
         let scan_budget = self.scan_budget();
-        if offload::applies(body.bytes.len()) {
-            let slot = offload::slot().await?;
-            let bytes = match shared {
-                Some(shared) => Some(shared.slice_ref(body.bytes)),
-                None => charged_copy(self.scan_copy_budget(body.direction), body.bytes),
-            };
-            if let Some(bytes) = bytes {
-                let engine = Arc::clone(&self.engine);
-                let verdicts = RuleVerdicts::of_request(&engine, ctx);
-                let content_type = body.content_type.map(str::to_owned);
-                let (direction, truncated) = (body.direction, body.truncated);
-                return offload::run(slot, move || {
-                    let body = HttpBody {
-                        direction,
-                        bytes: &bytes,
-                        content_type: content_type.as_deref(),
-                        truncated,
-                    };
-                    let subject = ScanSubject::Resolved(&verdicts);
-                    engine.scan_http_body(subject, body, decode_budget, scan_budget)
-                })
-                .await;
-            }
-            drop(slot);
-            // The other requests of this worker get a turn before the long scan.
-            tokio::task::yield_now().await;
+        let scan_in_place = || {
+            let subject = ScanSubject::Http(ctx);
+            self.engine
+                .scan_http_body(subject, body, decode_budget, scan_budget)
+        };
+        if !offload::applies(body.bytes.len()) {
+            return Ok(scan_in_place());
         }
-        let subject = ScanSubject::Http(ctx);
-        Ok(self
-            .engine
-            .scan_http_body(subject, body, decode_budget, scan_budget))
+        let slot = offload::slot().await?;
+        let bytes = match shared {
+            Some(shared) => Some(shared.slice_ref(body.bytes)),
+            None => charged_copy(self.scan_copy_budget(body.direction), body.bytes),
+        };
+        let Some(bytes) = bytes else {
+            // The other requests of this worker get a turn before the long scan,
+            // which keeps the slot like any other.
+            tokio::task::yield_now().await;
+            return Ok(scan_in_place());
+        };
+        let engine = Arc::clone(&self.engine);
+        let verdicts = RuleVerdicts::of_request(&engine, ctx);
+        let content_type = body.content_type.map(str::to_owned);
+        let (direction, truncated) = (body.direction, body.truncated);
+        offload::run(slot, move || {
+            let body = HttpBody {
+                direction,
+                bytes: &bytes,
+                content_type: content_type.as_deref(),
+                truncated,
+            };
+            let subject = ScanSubject::Resolved(&verdicts);
+            engine.scan_http_body(subject, body, decode_budget, scan_budget)
+        })
+        .await
     }
 
     /// Refuse a body whose scan did not run to completion. Nothing is known about

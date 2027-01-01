@@ -58,7 +58,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs on a separate thread. The number of these scans at a time is limited to one per CPU, less one for every eight
   CPUs, and to a quarter of `FERRUM_BLOCKING_THREADS`; further scans wait, and their bodies are not refused.
   `scan_budget_ms` does not count this wait. An HTTP body is copied for the scan, and the copy counts against the memory
-  budget of buffered bodies. If the gateway shuts down before a scan completes, the body is refused with `503` and
+  budget of buffered bodies. A body whose scan ends without a result is refused with `503` and
   `waf.block_reason=scan_failed`. Rules and decisions do not change. See
   [Scans of large bodies](docs/waf.md#scans-of-large-bodies).
 
