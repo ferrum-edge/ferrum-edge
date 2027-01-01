@@ -12218,12 +12218,15 @@ async fn restore_rollback_writes_no_proxies_without_their_upstreams() {
     assert_eq!(proxies, 0);
 }
 
-/// Upstreams are stored in chunks of 1,000. When a later chunk fails, the
-/// proxies whose upstreams are all in an earlier one are still put back.
-#[tokio::test]
-async fn restore_rollback_writes_proxies_whose_upstreams_were_stored() {
-    let (_temp_dir, pool, base_url, token, _shutdown) =
-        restore_fence_test_server("test_restore_rollback_partial_upstreams.db").await;
+/// Fail a restore and then the second upstream chunk of its rollback, so that
+/// of 1,001 upstreams only `up-1000` is missing. The namespace has one proxy
+/// on `up-0000` with a `mesh_route_dispatch` plugin that routes to
+/// `dispatch_upstream`. Returns the response and the number of proxies stored.
+async fn rollback_with_last_upstream_missing(
+    db_name: &str,
+    dispatch_upstream: &str,
+) -> (Value, i64) {
+    let (_temp_dir, pool, base_url, token, _shutdown) = restore_fence_test_server(db_name).await;
     let upstreams: Vec<Value> = (0..=1000)
         .map(|i| {
             json!({
@@ -12240,7 +12243,21 @@ async fn restore_rollback_writes_proxies_whose_upstreams_were_stored() {
             "backend_scheme": "http",
             "backend_host": "localhost",
             "backend_port": 8080,
-            "upstream_id": "up-0000"
+            "upstream_id": "up-0000",
+            "plugins": [{"plugin_config_id": "dispatch"}]
+        }],
+        "plugin_configs": [{
+            "id": "dispatch",
+            "plugin_name": "mesh_route_dispatch",
+            "scope": "proxy",
+            "proxy_id": "uses-first",
+            "enabled": true,
+            "config": {
+                "rules": [{
+                    "match": {"methods": ["GET"]},
+                    "destination": {"upstream_id": dispatch_upstream}
+                }]
+            }
         }]
     });
     let (status, body) = admin_post(&base_url, "/batch", &token, &seed).await;
@@ -12259,16 +12276,43 @@ async fn restore_rollback_writes_proxies_whose_upstreams_were_stored() {
     let (status, body) = admin_post(&base_url, "/restore?confirm=true", &token, &payload).await;
     assert_eq!(status, 500, "{body:?}");
     assert_eq!(body["rollback"].as_str(), Some("incomplete"), "{body:?}");
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstreams")
+    let upstreams: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM upstreams")
         .fetch_one(&pool)
         .await
         .expect("Failed to count upstreams");
-    assert_eq!(stored, 1000, "only the last chunk is missing");
+    assert_eq!(upstreams, 1000, "only the last chunk is missing");
     let proxies: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM proxies WHERE id IN ('uses-first', 'restore-keep')",
     )
     .fetch_one(&pool)
     .await
     .expect("Failed to count proxies");
+    (body, proxies)
+}
+
+/// Upstreams are stored in chunks of 1,000. When a later chunk fails, the
+/// proxies whose upstreams are all in an earlier one are still put back.
+#[tokio::test]
+async fn restore_rollback_writes_proxies_whose_upstreams_were_stored() {
+    let (body, proxies) = rollback_with_last_upstream_missing(
+        "test_restore_rollback_partial_upstreams.db",
+        "up-0001",
+    )
+    .await;
     assert_eq!(proxies, 2, "{body:?}");
+}
+
+/// A `mesh_route_dispatch` plugin references upstreams as a proxy does: a load
+/// refuses the namespace when one of them is missing.
+#[tokio::test]
+async fn restore_rollback_blocks_a_dispatch_plugin_without_its_upstream() {
+    let (body, proxies) =
+        rollback_with_last_upstream_missing("test_restore_rollback_dispatch.db", "up-1000").await;
+    assert_eq!(proxies, 0, "{body:?}");
+    assert!(
+        body["rollback_errors"]
+            .to_string()
+            .contains("proxies and plugin_configs: not written"),
+        "{body:?}"
+    );
 }
