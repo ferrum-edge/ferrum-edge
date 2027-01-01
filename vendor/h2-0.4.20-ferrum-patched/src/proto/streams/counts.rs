@@ -355,6 +355,12 @@ impl Counts {
         }
     }
 
+    /// The peer's active streams and the locally reset ones still remembered.
+    #[cfg(test)]
+    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
+        (self.num_recv_streams, self.num_local_reset_streams)
+    }
+
     fn dec_num_reset_streams(&mut self) {
         assert!(self.num_local_reset_streams > 0);
         self.num_local_reset_streams -= 1;

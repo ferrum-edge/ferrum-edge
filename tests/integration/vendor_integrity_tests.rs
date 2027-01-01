@@ -54,7 +54,10 @@ const VENDOR_REL: &str = "vendor";
 /// crates do not cause false drift failures. Prefer extending this allowlist
 /// over parent-name heuristics when a new vendor lockfile is intentionally
 /// committed.
-const GOVERNED_VENDOR_LOCKFILES: &[&str] = &["vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock"];
+const GOVERNED_VENDOR_LOCKFILES: &[&str] = &[
+    "vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock",
+    "vendor/h2-0.4.20-ferrum-patched/Cargo.lock",
+];
 
 fn repo_root() -> PathBuf {
     // Runtime lookup (not `env!`) so this resolves correctly when the test runs
@@ -262,14 +265,16 @@ fn vendor_integrity_manifest_matches() {
 }
 
 #[test]
-fn governed_vendor_lockfile_allowlist_includes_dimpl() {
-    assert!(should_hash_vendor_file(
-        "vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock"
-    ));
-    assert!(
-        GOVERNED_VENDOR_LOCKFILES.contains(&"vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock"),
-        "dimpl's committed standalone regression lockfile must stay allowlisted"
-    );
+fn governed_vendor_lockfile_allowlist_includes_committed_lockfiles() {
+    for path in [
+        "vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock",
+        "vendor/h2-0.4.20-ferrum-patched/Cargo.lock",
+    ] {
+        assert!(
+            should_hash_vendor_file(path),
+            "committed standalone regression lockfile must stay allowlisted: {path}"
+        );
+    }
 }
 
 #[test]

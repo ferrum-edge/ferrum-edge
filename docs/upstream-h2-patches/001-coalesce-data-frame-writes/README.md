@@ -125,4 +125,4 @@ are superseded:
 1. Remove the `h2` line from `[patch.crates-io]` in `Cargo.toml`, `tests/performance/mesh/Cargo.toml` and `fuzz/Cargo.toml`.
 2. Update the three lockfiles (`Cargo.lock`, `fuzz/Cargo.lock`, `tests/performance/mesh/Cargo.lock`), then drop `vendor/h2-0.4.20-ferrum-patched/`.
 3. Remove the inventory row and the `docs/vendored-patch-lifecycle.json` entry.
-4. Regenerate the drift manifest.
+4. Remove the crate's `Cargo.lock` from `GOVERNED_VENDOR_LOCKFILES` and regenerate the drift manifest.

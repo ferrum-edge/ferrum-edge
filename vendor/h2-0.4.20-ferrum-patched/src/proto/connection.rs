@@ -11,7 +11,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncRead;
 
 /// An H2 connection
@@ -204,6 +204,31 @@ where
         let mut settings = frame::Settings::default();
         settings.set_enable_connect_protocol(Some(1));
         self.inner.settings.send_settings(settings)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self) -> (usize, usize) {
+        self.inner.streams.held_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_counts_for_test(&self) -> (usize, usize) {
+        self.inner.streams.stream_counts_for_test()
+    }
+
+    /// FERRUM PATCH 003: see `server::Connection::take_stalled_send_check`.
+    pub(crate) fn take_stalled_send_check(&mut self) -> bool {
+        self.inner.streams.take_stalled_send_check()
+    }
+
+    /// FERRUM PATCH 003: see `server::Connection::reset_stalled_sends`.
+    pub(crate) fn reset_stalled_sends(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        reason: Reason,
+    ) -> Option<Instant> {
+        self.inner.streams.reset_stalled_sends(now, timeout, reason)
     }
 
     /// Returns the maximum number of concurrent streams that may be initiated
