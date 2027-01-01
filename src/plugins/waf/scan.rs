@@ -6,7 +6,7 @@ use super::BodyDirection;
 use super::SpecialRuleIndices;
 use super::decode;
 use super::exemptions::CompiledExemptions;
-use super::grpc::{self, GrpcMessages, GrpcUninspectable};
+use super::grpc::{self, DecodeCharge, GrpcMessages, GrpcUninspectable};
 use super::json_doc;
 use super::normalize;
 use super::rules::{
@@ -14,7 +14,6 @@ use super::rules::{
     JsonPathRule, RuleHit, RuleRef, RuleTarget, TextRuleSet, UrlQuery, extract_ip_tokens,
 };
 use crate::plugins::RequestContext;
-use crate::proxy::response_buffer_budget::BudgetRef;
 
 /// The rules of one WAF instance, compiled. This is all a scan needs besides its
 /// subject, and it is shared, so a scan can run on another thread.
@@ -703,7 +702,7 @@ impl ScanEngine {
     /// Scan one HTTP body. A framed gRPC / gRPC-Web body is inspected message by
     /// message (see [`grpc::split_messages`]).
     ///
-    /// A gRPC-Web text body that `decode_budget` has no room for is not scanned:
+    /// A gRPC-Web text body whose `decode` finds no room is not scanned:
     /// a scan would only read the undecoded body as unreadable messages, and a
     /// JSON-path rule reporting them would turn gateway memory pressure into a
     /// WAF block (enforcing) or a false hit (observing) on a clean body.
@@ -711,11 +710,10 @@ impl ScanEngine {
         &self,
         subject: ScanSubject<'_>,
         body: HttpBody<'_>,
-        decode_budget: BudgetRef<'_>,
+        decode: DecodeCharge,
         scan_budget: ScanBudget,
     ) -> HttpBodyScan {
-        let messages =
-            grpc::split_messages(body.bytes, body.content_type, body.truncated, decode_budget);
+        let messages = grpc::split_messages(body.bytes, body.content_type, body.truncated, decode);
         let uninspectable = messages.as_ref().and_then(GrpcMessages::uninspectable);
         let outcome = if uninspectable == Some(GrpcUninspectable::DecodeCapacity) {
             ScanOutcome::default()

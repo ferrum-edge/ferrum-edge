@@ -386,6 +386,64 @@ fn the_copy_of_a_body_is_charged() {
     });
 }
 
+/// A gRPC-Web text body with one message that a rule matches, once decoded.
+fn grpc_web_text_hit() -> (HashMap<String, String>, String) {
+    let mut message = vec![0];
+    message.extend((THRESHOLD as u32).to_be_bytes());
+    message.extend(body(THRESHOLD, true));
+    let headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web-text+json".to_string(),
+    )]);
+    let text = base64::engine::general_purpose::STANDARD.encode(message);
+    (headers, text)
+}
+
+/// A scan that waits for a thread has the room for its decode already, so
+/// nothing that is buffered in the meantime can take it.
+#[test]
+fn a_waiting_scan_keeps_the_room_for_its_decode() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let budget: &'static ResponseBufferBudgetProbe =
+            Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 1024 * 1024)));
+        let idle = budget.available_bytes();
+        let mut waf = Waf::new(&config(json!({}))).expect("valid waf config");
+        bind_waf_body_budget_for_test(&mut waf, budget);
+        let (headers, text) = grpc_web_text_hit();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || released.recv());
+
+        let mut ctx = request("/scanned");
+        let scan = with_scan_slots_for_test(Arc::new(Semaphore::new(1)), async {
+            waf.finalize_client_visible_response_body(&mut ctx, 200, &headers, text.as_bytes())
+                .await
+        });
+        tokio::pin!(scan);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut scan)
+                .await
+                .is_err(),
+            "the only blocking thread is taken"
+        );
+        let rest = budget
+            .try_reserve(budget.available_bytes())
+            .expect("the rest of the budget");
+        release.send(()).expect("the blocker waits");
+        let PluginResult::Reject { status_code, .. } = scan.await else {
+            panic!("the rule matches the decoded message");
+        };
+        assert_eq!(status_code, 403);
+        blocker.await.expect("blocker").expect("released");
+        drop(rest);
+        assert_eq!(budget.available_bytes(), idle, "still charged");
+    });
+}
+
 /// The copy leaves room for the decode of the same body, and a scan in place
 /// counts against the limit too.
 #[tokio::test]
@@ -396,14 +454,7 @@ async fn a_scan_without_room_for_a_copy_keeps_its_slot_and_can_decode() {
     bind_waf_body_budget_for_test(&mut waf, budget);
     let waf = Arc::new(waf);
 
-    let mut message = vec![0];
-    message.extend((THRESHOLD as u32).to_be_bytes());
-    message.extend(body(THRESHOLD, true));
-    let text = base64::engine::general_purpose::STANDARD.encode(message);
-    let headers = HashMap::from([(
-        "content-type".to_string(),
-        "application/grpc-web-text+json".to_string(),
-    )]);
+    let (headers, text) = grpc_web_text_hit();
 
     // One block is left: enough for the decode or for the copy, not for both.
     let block = {

@@ -913,16 +913,13 @@ impl RequestBufferPermit {
 
 /// Copy `data`, and charge the copy to `budget` for as long as it exists.
 ///
-/// `None` means that the budget has no room for it, or none for as much again,
-/// which a decode of the body may need. Then nothing is copied, and no refusal is
-/// counted: the caller goes on without a copy.
+/// `None` means that the budget has no room for it. Then nothing is copied, and
+/// no refusal is counted: the caller goes on without a copy.
 pub(crate) fn charged_copy(budget: BudgetRef<'_>, data: &[u8]) -> Option<Bytes> {
     let mut permit = RequestBufferPermit::unreserved_in(budget);
-    let mut left = RequestBufferPermit::unreserved_in(budget);
-    if !permit.try_grow(data.len()) || !left.try_grow(data.len()) {
+    if !permit.try_grow(data.len()) {
         return None;
     }
-    drop(left);
     let mut copy = Vec::new();
     copy.reserve_exact(data.len());
     // The allocator may return more than what was asked for.

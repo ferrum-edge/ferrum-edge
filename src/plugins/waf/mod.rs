@@ -45,6 +45,7 @@ use self::config_values::{
 };
 use self::defaults::default_rules;
 use self::exemptions::CompiledExemptions;
+use self::grpc::DecodeCharge;
 use self::offload::ScanFailed;
 use self::rules::{
     CompiledRule, CompiledRules, ParanoiaLevels, RuleAction, RuleHit, RuleTarget, Severity,
@@ -1166,8 +1167,8 @@ impl Waf {
     /// has it in shared form. Otherwise a scan on another thread needs a copy. It
     /// is made only with a scan slot in hand, so the copies never hold more than
     /// `max_scan_bytes` for each slot, and it is charged to the budget of buffered
-    /// bodies until the scan ends. If the budget has no room for it, the scan runs
-    /// in place.
+    /// bodies until the scan ends. The room for a gRPC-Web text decode is taken
+    /// along. If a budget has no room for either, the scan runs in place.
     async fn scan_http_body(
         &self,
         ctx: &RequestContext,
@@ -1178,8 +1179,9 @@ impl Waf {
         let scan_budget = self.scan_budget();
         let scan_in_place = || {
             let subject = ScanSubject::Http(ctx);
+            let decode = DecodeCharge::new(decode_budget);
             self.engine
-                .scan_http_body(subject, body, decode_budget, scan_budget)
+                .scan_http_body(subject, body, decode, scan_budget)
         };
         if !offload::applies(body.bytes.len()) {
             return Ok(scan_in_place());
@@ -1189,7 +1191,8 @@ impl Waf {
             Some(shared) => Some(shared.slice_ref(body.bytes)),
             None => charged_copy(self.scan_copy_budget(body.direction), body.bytes),
         };
-        let Some(bytes) = bytes else {
+        let mut decode = DecodeCharge::new(decode_budget);
+        let Some(bytes) = bytes.filter(|_| decode.reserve(body.bytes, body.content_type)) else {
             // The other requests of this worker get a turn before the long scan,
             // which keeps the slot like any other.
             tokio::task::yield_now().await;
@@ -1207,7 +1210,7 @@ impl Waf {
                 truncated,
             };
             let subject = ScanSubject::Resolved(&verdicts);
-            engine.scan_http_body(subject, body, decode_budget, scan_budget)
+            engine.scan_http_body(subject, body, decode, scan_budget)
         })
         .await
     }

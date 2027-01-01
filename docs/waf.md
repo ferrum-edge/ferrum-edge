@@ -1429,9 +1429,10 @@ the small requests beside them.
 
 An HTTP body is copied for the scan after its turn has come. The copy counts
 against `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` or
-`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES` until the scan ends. When that budget is
-nearly used up, the scan runs in place and can delay other requests. So does every
-scan if `FERRUM_BLOCKING_THREADS` is less than 4.
+`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES` until the scan ends. When there is
+no room for the copy, or for the decode of a gRPC-Web text body, the scan runs in
+place and can delay other requests. So does every scan if
+`FERRUM_BLOCKING_THREADS` is less than 4.
 
 A body whose scan ends without a result is refused in every mode: HTTP traffic
 with status `503` and `waf.block_reason=scan_failed`, and a WebSocket session with
