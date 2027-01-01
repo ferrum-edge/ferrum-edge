@@ -3510,6 +3510,14 @@ pub mod _test_support {
         crate::admin::collect_guarded_admin_response_for_test(response).await
     }
 
+    /// The `/metrics` document as the admin dispatcher renders it from
+    /// `registry`, without proxy or mesh state.
+    pub async fn render_metrics_off_worker_for_test(
+        registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
+    ) -> Result<String, tokio::task::JoinError> {
+        crate::admin::render_metrics_off_worker(registry, None, None, None).await
+    }
+
     /// `GET /charges` exactly as the admin dispatcher answers it for
     /// `authorization` (collector-scope decision included), rendered from
     /// `registry` instead of the process-global one. `None` when the token

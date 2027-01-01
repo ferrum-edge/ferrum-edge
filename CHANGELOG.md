@@ -93,6 +93,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plane must load the full configuration. It did not when another namespace could still be read: it tried the same read
   again at each poll, so data planes of that namespace got no changes until some other event forced a full load. This
   applies to SQL databases and to MongoDB.
+- **A Prometheus scrape no longer runs on a thread that serves requests.** `GET /metrics` built its answer on such a
+  thread, so a gateway with many metric series could delay requests during a scrape, and scrapes at the same time
+  blocked more of these threads. It now builds the answer on a separate thread, as `GET /charges` does. At most four
+  scrapes are built at once, and more of them wait. The metrics do not change.
 - SNI routing: a TLS or DTLS ClientHello with a session ID of more than 32 bytes, which TLS forbids, is now refused as
   malformed. It could select a passthrough backend, by its server name or as the default route.
 - Conditional restore: `POST /restore` with `If-Match` now names a stored resource that cannot be decoded. It answers the
