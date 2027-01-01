@@ -265,6 +265,24 @@ Empty replacements still evaluate the precondition. Transaction failure aborts
 the entire replacement; an ambiguous MongoDB commit acknowledgement requires
 reading the authoritative state before deciding whether to retry.
 
+A stored resource that cannot be decoded stops both steps with a `500` and
+`failure_class: "data_integrity"`. Nothing is deleted, and a retry does not help
+until the resource is repaired. An unavailable database answers `503` instead.
+The restore gives the same answer as one without `If-Match` (see
+[Restore aborted — `500` data integrity](#restore-aborted--500-data-integrity)),
+also when the resource is damaged after the tag was compared. The backup issues
+no tag and names the resource in `backup_error_details`:
+
+```json
+{
+  "error": "Conditional backup aborted: the stored configuration contains a data-integrity error, so no namespace ETag was issued. Repair the identified stored resource before retrying.",
+  "failure_class": "data_integrity",
+  "backup_error_details": [
+    { "resource_type": "proxy", "resource_id": "proxy-123" }
+  ]
+}
+```
+
 `conditional` body metadata is accepted and ignored by restore and batch. It
 does not establish a precondition by itself. Omitting `If-Match` retains the
 existing unconditional restore behavior described above. Admin role, namespace
@@ -702,6 +720,7 @@ outage carries the same class:
 }
 ```
 
+This is the answer with and without `If-Match`.
 `restore_error_details` names the stored resource as fields, so a client does not
 have to parse the text in `restore_errors`. It has one entry and appears only on
 this answer. `resource_id` is the id without the namespace, and is absent when

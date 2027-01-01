@@ -23210,6 +23210,82 @@ fn restore_503_schema_accepts_unknown_clear_outcome_bodies() {
     );
 }
 
+/// The `500` of a conditional backup names an undecodable stored resource in the
+/// same fields as a restore, and the published schema accepts exactly that.
+#[test]
+fn conditional_backup_500_data_integrity_body_names_the_resource_as_fields() {
+    use ferrum_edge::_test_support::{
+        conditional_backup_data_integrity_body_for_test, restore_data_integrity_body_for_test,
+    };
+    use ferrum_edge::config::db_backend::SnapshotDataIntegrityError;
+
+    const ERROR: &str = "Conditional backup aborted: the stored configuration contains a data-integrity error, so no namespace ETag was issued. Repair the identified stored resource before retrying.";
+
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    let mut combined = spec
+        .pointer("/paths/~1backup/get/responses/500/content/application~1json/schema")
+        .and_then(serde_json::Value::as_object)
+        .expect("/backup 500 schema is an object")
+        .clone();
+    combined.insert(
+        "$schema".to_string(),
+        json!("https://json-schema.org/draft/2020-12/schema"),
+    );
+    combined.insert("components".to_string(), spec["components"].clone());
+    let validator = jsonschema::draft202012::options()
+        .build(&serde_json::Value::Object(combined))
+        .expect("/backup 500 schema compiles");
+
+    for (resource_id, detail) in [
+        (
+            Some("proxy-123"),
+            json!({"resource_type": "proxy", "resource_id": "proxy-123"}),
+        ),
+        (None, json!({"resource_type": "proxy"})),
+    ] {
+        let integrity_error = SnapshotDataIntegrityError::new(
+            "proxy",
+            resource_id.map(str::to_string),
+            anyhow::anyhow!("invalid hosts column: stored-secret-value"),
+        );
+        let body = conditional_backup_data_integrity_body_for_test(&integrity_error);
+        assert_eq!(
+            body,
+            json!({
+                "error": ERROR,
+                "backup_error_details": [detail],
+                "failure_class": "data_integrity",
+            })
+        );
+        assert_eq!(
+            body["backup_error_details"],
+            restore_data_integrity_body_for_test(&integrity_error)["restore_error_details"]
+        );
+        assert!(
+            validator.validate(&body).is_ok(),
+            "/backup 500 schema must accept body: {body}"
+        );
+    }
+    assert!(
+        validator
+            .validate(&json!({"error": "Failed to serialize backup payload"}))
+            .is_ok()
+    );
+
+    for details in [
+        json!([]),
+        json!([{"resource_id": "proxy-123"}]),
+        json!([{"resource_type": "proxy", "reason": "invalid hosts column"}]),
+    ] {
+        let body = json!({"error": ERROR, "backup_error_details": details});
+        assert!(
+            validator.validate(&body).is_err(),
+            "/backup 500 schema must refuse {body}"
+        );
+    }
+}
+
 /// The `500` a restore answers when a stored resource cannot be decoded names
 /// the resource as fields beside the text, and nothing else of the failure. The
 /// published schema accepts exactly that shape.
