@@ -307,6 +307,25 @@ if [ "$PROTOCOL" = http3 ]; then
     fi
 fi
 
+# The UDP benches keep one datagram per client in flight, all to one socket: the
+# gateway's listener, then the echo backend's. The kernel default of 212,992
+# bytes holds about 90 datagrams of 1 KB (each is charged for its whole kernel
+# buffer), so 200 clients overflow whichever of the two is slowest. A client that
+# loses a datagram sits out its 1 s timeout, and the run then measures about 70
+# clients. Apply one budget to every socket before any process starts, so that no
+# gateway is tuned on its own. Hosted runners are disposable; do not change a
+# developer's machine.
+UDP_SOCKET_BUDGET=4194304
+if [[ "$PROTOCOL" == udp || "$PROTOCOL" == udp-dtls ]]; then
+    if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
+        sudo -n sysctl -w "net.core.rmem_max=$UDP_SOCKET_BUDGET" "net.core.wmem_max=$UDP_SOCKET_BUDGET" \
+            "net.core.rmem_default=$UDP_SOCKET_BUDGET" "net.core.wmem_default=$UDP_SOCKET_BUDGET" \
+            > "$OUTPUT_DIR/socket_budget.txt"
+    else
+        echo "[udp] kernel socket buffers left as they are. If the run reports errors, raise net.core.rmem_default (the hosted runs use $UDP_SOCKET_BUDGET)." >&2
+    fi
+fi
+
 # ── Gateway × protocol support matrix ─────────────────────────────────────────
 # Returns 0 if the gateway supports the protocol, 1 otherwise.
 supports() {
