@@ -31,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1,000 proxies on `/` with different hosts read about 500,000 rows. Each port and path is now read once for every 1,000
   proxies. The rules for a conflict do not change. `POST /batch` also checks each proxy before the transaction when its
   path is already in use, and that check is as slow as before.
+- **A control plane copies its configuration once less for each update.** When a poll applied only the changes, the
+  control plane made two full copies of the configuration of all namespaces before it published it. It now makes one, so
+  such an update needs less CPU time and less memory at its peak. When the changes of one namespace are refused, the
+  control plane still copies the configuration again for each changed namespace. Updates that need a full reload, such as
+  a consumer with an `hmac_auth` or `jwt` credential, stay as they were. What data planes receive does not change.
 - **HTTP/2 and gRPC bodies of about 8 to 16 KB cost the gateway less.** A
   connection that receives such bodies now reads several of them at a time,
   into a 32 KB buffer instead of 8 KB. It frees an empty buffer when no stream is
