@@ -2399,6 +2399,8 @@ async fn validate_bundle(
         {
             // Refused even while disabled (issue #6539).
             plugin_errors.push(error);
+        } else if let Err(error) = crate::fips::policy::check_plugin_config(plugin) {
+            plugin_errors.push(format!("FIPS policy: {error}"));
         } else if plugin.enabled {
             let validation =
                 if crate::plugins::transaction_log_schema::participates_in_config_graph(plugin) {

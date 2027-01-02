@@ -10825,19 +10825,18 @@ pub(crate) fn collect_plugin_config_admission_errors_with(
             // a second time (issue #7216).
             continue;
         }
-        if crate::plugins::transaction_log_schema::participates_in_config_graph(plugin_config) {
-            if let Err(err) = crate::plugins::validate_plugin_config_policy_only(
-                &plugin_config.plugin_name,
-                &plugin_config.config,
-                backend_allow_ips,
-            ) {
-                validation_errors.push(format!(
-                    "PluginConfig '{}': invalid config: {}",
-                    plugin_config.id, err
-                ));
+        if let Err(err) = pattern_budgets.run(&plugin_config.namespace, || {
+            if crate::plugins::transaction_log_schema::participates_in_config_graph(plugin_config) {
+                // Constructed later, with the log schemas of its namespace.
+                validate_plugin_config_rules(plugin_config)?;
+                crate::plugins::validate_plugin_config_policy_only(
+                    &plugin_config.plugin_name,
+                    &plugin_config.config,
+                    backend_allow_ips,
+                )
+            } else {
+                validate_plugin_config_definition(plugin_config, http_client.clone())
             }
-        } else if let Err(err) = pattern_budgets.run(&plugin_config.namespace, || {
-            validate_plugin_config_definition(plugin_config, http_client.clone())
         }) {
             validation_errors.push(format!(
                 "PluginConfig '{}': invalid config: {}",
@@ -10883,6 +10882,16 @@ pub(crate) fn validate_plugin_config_definition(
     pc: &PluginConfig,
     http_client: plugins::PluginHttpClient,
 ) -> Result<(), String> {
+    validate_plugin_config_rules(pc)?;
+    if !pc.enabled {
+        return Ok(());
+    }
+    plugins::validate_plugin_config_with_http_client(&pc.plugin_name, &pc.config, http_client)
+}
+
+/// The part of [`validate_plugin_config_definition`] that does not construct the
+/// plugin, for a config whose construction needs a log schema.
+pub(crate) fn validate_plugin_config_rules(pc: &PluginConfig) -> Result<(), String> {
     let known_plugins = plugins::available_plugins();
     if !known_plugins.contains(&pc.plugin_name.as_str()) {
         return Err(format!(
@@ -10906,9 +10915,7 @@ pub(crate) fn validate_plugin_config_definition(
     if !pc.enabled {
         return Ok(());
     }
-    crate::fips::policy::check_plugin_config(pc)
-        .map_err(|error| format!("FIPS policy: {error}"))?;
-    plugins::validate_plugin_config_with_http_client(&pc.plugin_name, &pc.config, http_client)
+    crate::fips::policy::check_plugin_config(pc).map_err(|error| format!("FIPS policy: {error}"))
 }
 
 // ---- Metrics ----
