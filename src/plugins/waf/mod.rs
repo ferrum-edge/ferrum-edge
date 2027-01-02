@@ -1168,7 +1168,8 @@ impl Waf {
     /// is made only with a scan slot in hand, so the copies never hold more than
     /// `max_scan_bytes` for each slot, and it is charged to the budget of buffered
     /// bodies until the scan ends. The room for a gRPC-Web text decode is taken
-    /// along. If a budget has no room for either, the scan runs in place.
+    /// first, because the scan needs it on either thread. If a budget has no room
+    /// for one of them, the scan runs in place.
     async fn scan_http_body(
         &self,
         ctx: &RequestContext,
@@ -1177,26 +1178,28 @@ impl Waf {
     ) -> Result<HttpBodyScan, ScanFailed> {
         let decode_budget = self.grpc_decode_budget(body.direction);
         let scan_budget = self.scan_budget();
-        let scan_in_place = || {
+        let mut decode = DecodeCharge::new(decode_budget);
+        let scan_in_place = |decode| {
             let subject = ScanSubject::Http(ctx);
-            let decode = DecodeCharge::new(decode_budget);
             self.engine
                 .scan_http_body(subject, body, decode, scan_budget)
         };
         if !offload::applies(body.bytes.len()) {
-            return Ok(scan_in_place());
+            return Ok(scan_in_place(decode));
         }
         let slot = offload::slot().await?;
-        let bytes = match shared {
-            Some(shared) => Some(shared.slice_ref(body.bytes)),
-            None => charged_copy(self.scan_copy_budget(body.direction), body.bytes),
+        let bytes = if !decode.reserve(body.bytes, body.content_type) {
+            None
+        } else if let Some(shared) = shared {
+            Some(shared.slice_ref(body.bytes))
+        } else {
+            charged_copy(self.scan_copy_budget(body.direction), body.bytes)
         };
-        let mut decode = DecodeCharge::new(decode_budget);
-        let Some(bytes) = bytes.filter(|_| decode.reserve(body.bytes, body.content_type)) else {
+        let Some(bytes) = bytes else {
             // The other requests of this worker get a turn before the long scan,
-            // which keeps the slot like any other.
+            // which keeps the slot and the room for the decode like any other.
             tokio::task::yield_now().await;
-            return Ok(scan_in_place());
+            return Ok(scan_in_place(decode));
         };
         let engine = Arc::clone(&self.engine);
         let verdicts = RuleVerdicts::of_request(&engine, ctx);

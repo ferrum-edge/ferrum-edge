@@ -10,6 +10,7 @@ use base64::Engine as _;
 use ferrum_edge::_test_support::{ResponseBufferBudgetProbe, bind_waf_body_budget_for_test};
 use ferrum_edge::plugins::waf::{Waf, with_scan_slots_for_test};
 use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, WebSocketFrameDirection};
+use futures_util::FutureExt;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -481,6 +482,11 @@ async fn a_scan_without_room_for_a_copy_keeps_its_slot_and_can_decode() {
         "the scan waits for a slot"
     );
     slots.add_permits(1);
+    // It lets others run before it scans in place, and they cannot take what it
+    // needs.
+    assert!((&mut scan).now_or_never().is_none());
+    assert_eq!(slots.available_permits(), 0);
+    assert!(budget.try_reserve(1).is_none(), "the decode has no room");
     let PluginResult::Reject { status_code, .. } = scan.await else {
         panic!("the rule matches the decoded message");
     };

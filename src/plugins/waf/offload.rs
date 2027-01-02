@@ -10,10 +10,9 @@
 //! finds no free slot waits for one in arrival order. It is not refused: its
 //! request or message is already admitted, and waiting costs no thread.
 
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
 
 /// Bodies and WebSocket messages of at least this many bytes are scanned on the
 /// blocking pool. With the built-in rules a scan of this size takes milliseconds,
@@ -100,29 +99,40 @@ pub(super) async fn slot() -> Result<OwnedSemaphorePermit, ScanFailed> {
     slots.acquire_owned().await.map_err(|_| ScanFailed)
 }
 
-struct AbortOnDrop<T>(JoinHandle<T>);
+/// A scan and its slot, until a thread of the blocking pool takes them. If the
+/// caller is cancelled, they are dropped. Tokio would keep the closure of an
+/// aborted task, and with it the memory of the body, until a thread comes to it.
+struct Waiting<S>(Arc<Mutex<Option<S>>>);
 
-impl<T> Drop for AbortOnDrop<T> {
+impl<S> Drop for Waiting<S> {
     fn drop(&mut self) {
-        self.0.abort();
+        drop(take(&self.0));
     }
+}
+
+fn take<S>(waiting: &Mutex<Option<S>>) -> Option<S> {
+    waiting
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
 }
 
 /// Run `scan` on the blocking pool.
 ///
-/// If the caller is cancelled, a scan that still waits for a thread does not run.
-/// It gives its slot back when a thread comes to it. Until then all threads are
-/// busy, so no other scan could start either. A scan that runs cannot be stopped,
-/// so it keeps its slot until it ends.
+/// If the caller is cancelled, a scan that still waits for a thread does not run,
+/// and gives back its slot and its memory at once. A scan that runs cannot be
+/// stopped, so it keeps them until it ends.
 pub(super) async fn run<T: Send + 'static>(
     slot: OwnedSemaphorePermit,
     scan: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ScanFailed> {
-    let mut task = AbortOnDrop(tokio::task::spawn_blocking(move || {
-        let _slot = slot;
-        scan()
-    }));
-    (&mut task.0).await.map_err(|_| ScanFailed)
+    let waiting = Waiting(Arc::new(Mutex::new(Some((slot, scan)))));
+    let for_thread = Arc::clone(&waiting.0);
+    let task = tokio::task::spawn_blocking(move || {
+        let (_slot, scan) = take(&for_thread)?;
+        Some(scan())
+    });
+    task.await.ok().flatten().ok_or(ScanFailed)
 }
 
 #[cfg(test)]
@@ -225,12 +235,14 @@ mod tests {
             let (ran, has_run) = mpsc::channel::<()>();
             let mut scan = Box::pin(run(take_slot(&slots).await, move || ran.send(())));
             assert!((&mut scan).now_or_never().is_none());
+            assert_eq!(slots.available_permits(), 0);
             drop(scan);
 
+            // The only thread is still taken.
+            assert_eq!(slots.available_permits(), 1);
+            assert_eq!(has_run.try_recv(), Err(mpsc::TryRecvError::Disconnected));
             release.send(()).expect("the blocker waits");
             blocker.await.expect("blocker").expect("released");
-            wait_for_free_slot(&slots).await;
-            assert!(has_run.recv().is_err(), "the cancelled scan ran");
         });
     }
 }
