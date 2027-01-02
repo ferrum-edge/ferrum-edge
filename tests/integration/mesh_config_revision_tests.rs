@@ -388,6 +388,7 @@ async fn explicit_full_load_captures_cursor_before_snapshot_can_complete() {
         &source,
         &["alpha".to_string()],
         &GatewayConfig::default(),
+        &HashMap::new(),
         &CpScope::Single("alpha".to_string()),
         Some("db"),
         0,
@@ -436,6 +437,7 @@ async fn all_scope_captures_global_watermark_before_any_resource_snapshot() {
         &source,
         &["alpha".to_string()],
         &GatewayConfig::default(),
+        &HashMap::new(),
         &CpScope::All,
         Some("db"),
         0,
@@ -489,6 +491,7 @@ async fn all_scope_boundary_failure_retains_the_whole_prior_snapshot() {
         &source,
         &["alpha".to_string(), "beta".to_string()],
         &full_load_consumer_config("alpha", "last-good", 10),
+        &HashMap::new(),
         &CpScope::All,
         Some("db"),
         10,
@@ -529,6 +532,7 @@ async fn unsequenced_all_scope_boundary_failure_demotes_only_that_namespace() {
         &source,
         &["alpha".to_string(), "beta".to_string()],
         &previous,
+        &HashMap::new(),
         &CpScope::All,
         None,
         0,
@@ -594,6 +598,7 @@ async fn explicit_scope_boundary_failure_demotes_only_that_namespace() {
         &source,
         &["alpha".to_string(), "beta".to_string()],
         &previous,
+        &HashMap::new(),
         &scope,
         Some("db"),
         0,
@@ -630,6 +635,126 @@ async fn explicit_scope_boundary_failure_demotes_only_that_namespace() {
     );
 }
 
+/// Why `beta` keeps its last content while `alpha` refreshes.
+#[derive(Clone, Copy, Debug)]
+enum KeptNamespace {
+    BoundaryUnreadable,
+    LoadFailed,
+    Rejected,
+}
+
+/// Reload `alpha` at cursor 12 while `beta` keeps its content, and return the
+/// published mesh revision sequence.
+async fn partial_reload_mesh_sequence(
+    kept: KeptNamespace,
+    accepted: &HashMap<String, u64>,
+    published: u64,
+) -> u64 {
+    let mut snapshots = HashMap::from([(
+        "alpha".to_string(),
+        full_load_consumer_config("alpha", "fresh", 12),
+    )]);
+    if matches!(kept, KeptNamespace::Rejected) {
+        // A proxy that names an upstream which does not exist.
+        let mut invalid = full_load_consumer_config("beta", "must-not-publish", 30);
+        invalid.proxies = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "beta-proxy",
+                "namespace": "beta",
+                "listen_path": "/svc",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 9,
+                "upstream_id": "missing-upstream",
+            }))
+            .expect("proxy fixture"),
+        ];
+        snapshots.insert("beta".to_string(), invalid);
+    }
+    let mut source = ScriptedFullLoadSource::new(
+        snapshots,
+        // `beta` has moved on in the store, but nothing of it was accepted.
+        HashMap::from([("alpha".to_string(), 12), ("beta".to_string(), 30)]),
+        42,
+    );
+    if matches!(kept, KeptNamespace::BoundaryUnreadable) {
+        source = source.fail_sequence_for("beta");
+    }
+
+    let namespaces = ["alpha".to_string(), "beta".to_string()];
+    let outcome = load_full_config_multi_with_sequence_for_test(
+        &source,
+        &namespaces,
+        &full_load_consumer_config("beta", "last-good", 10),
+        accepted,
+        &CpScope::Set(namespaces.iter().cloned().collect()),
+        Some("db"),
+        published,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{kept:?}: alpha must still refresh: {}", error.error));
+
+    assert_eq!(outcome.refreshed_namespaces, ["alpha"], "{kept:?}");
+    assert!(!outcome.covers_all_namespaces, "{kept:?}");
+    assert_eq!(
+        outcome.sequences,
+        HashMap::from([("alpha".to_string(), 12)]),
+        "{kept:?}: the kept namespace must not report a new cursor"
+    );
+    let consumer_ids: HashSet<&str> = outcome
+        .config
+        .consumers
+        .iter()
+        .map(|consumer| consumer.id.as_str())
+        .collect();
+    assert_eq!(
+        consumer_ids,
+        HashSet::from(["alpha-fresh", "beta-last-good"]),
+        "{kept:?}"
+    );
+    outcome
+        .config
+        .mesh_revision
+        .expect("mesh revision")
+        .sequence
+}
+
+const KEPT_NAMESPACE_CASES: [KeptNamespace; 3] = [
+    KeptNamespace::BoundaryUnreadable,
+    KeptNamespace::LoadFailed,
+    KeptNamespace::Rejected,
+];
+
+/// Issue #8510: `alpha` and `beta` were both accepted at 10, so 20 is
+/// published. `alpha` moves to 12 while `beta` keeps its content. A sum over
+/// the refreshed namespaces alone is 12, and the published 20 would win over it:
+/// new content at an unchanged revision, which the mesh data plane refuses.
+#[tokio::test]
+async fn partial_full_reload_counts_the_cursor_of_a_namespace_that_kept_its_content() {
+    let accepted = HashMap::from([("alpha".to_string(), 10), ("beta".to_string(), 10)]);
+    for kept in KEPT_NAMESPACE_CASES {
+        assert_eq!(
+            partial_reload_mesh_sequence(kept, &accepted, 20).await,
+            22,
+            "{kept:?}: alpha's new cursor 12 plus beta's last accepted cursor 10"
+        );
+    }
+}
+
+/// A cursor the store reports for content that was not accepted must not count,
+/// and a namespace that never had an accepted cursor contributes nothing.
+#[tokio::test]
+async fn partial_full_reload_ignores_a_kept_namespace_without_an_accepted_cursor() {
+    let accepted = HashMap::from([("alpha".to_string(), 10)]);
+    for kept in KEPT_NAMESPACE_CASES {
+        assert_eq!(
+            partial_reload_mesh_sequence(kept, &accepted, 10).await,
+            12,
+            "{kept:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn all_namespaces_failed_returns_err_across_scopes() {
     let previous = full_load_consumer_config("alpha", "last-good", 10);
@@ -655,6 +780,7 @@ async fn all_namespaces_failed_returns_err_across_scopes() {
         &source,
         &["alpha".to_string()],
         &previous,
+        &HashMap::new(),
         &CpScope::Single("alpha".to_string()),
         None,
         0,
@@ -671,6 +797,7 @@ async fn all_namespaces_failed_returns_err_across_scopes() {
         &source,
         &["alpha".to_string(), "beta".to_string()],
         &previous,
+        &HashMap::new(),
         &set_scope,
         Some("db"),
         0,
@@ -686,6 +813,7 @@ async fn all_namespaces_failed_returns_err_across_scopes() {
         &source,
         &["alpha".to_string(), "beta".to_string()],
         &previous,
+        &HashMap::new(),
         &CpScope::All,
         None,
         0,
@@ -727,6 +855,7 @@ async fn partial_failover_with_lower_sequence_replacement_keeps_full_reload_arme
         &replacement,
         &["alpha".to_string(), "beta".to_string()],
         &previous,
+        &HashMap::new(),
         &scope,
         None,
         0,
@@ -765,6 +894,7 @@ async fn partial_failover_with_lower_sequence_replacement_keeps_full_reload_arme
         &recovered,
         &["alpha".to_string(), "beta".to_string()],
         &partial.config,
+        &HashMap::new(),
         &scope,
         None,
         0,

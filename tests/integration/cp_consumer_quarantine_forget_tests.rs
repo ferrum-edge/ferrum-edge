@@ -2,7 +2,7 @@
 //! that namespace's clean consumer-quarantine state, so its next consumer
 //! change escalates to an authoritative full reload (issue #6060).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -86,6 +86,7 @@ async fn rejected_namespace_is_forgotten_while_published_ones_keep_their_state()
         &source,
         &namespaces(),
         &GatewayConfig::default(),
+        &HashMap::new(),
         &scope,
         None,
         0,
@@ -105,6 +106,7 @@ async fn aborted_all_scope_reload_forgets_every_loaded_namespace() {
         &source,
         &namespaces(),
         &GatewayConfig::default(),
+        &HashMap::new(),
         &CpScope::All,
         Some("db"),
         0,
@@ -125,6 +127,7 @@ async fn published_reload_forgets_nothing() {
         &source,
         &namespaces(),
         &GatewayConfig::default(),
+        &HashMap::new(),
         &CpScope::All,
         Some("db"),
         0,
