@@ -99,9 +99,9 @@ pub(super) async fn slot() -> Result<OwnedSemaphorePermit, ScanFailed> {
     slots.acquire_owned().await.map_err(|_| ScanFailed)
 }
 
-/// A scan and its slot, until a thread of the blocking pool takes them. If the
-/// caller is cancelled, they are dropped. Tokio would keep the closure of an
-/// aborted task, and with it the memory of the body, until a thread comes to it.
+/// A scan until a thread of the blocking pool takes it. If the caller is
+/// cancelled, the scan is dropped. Tokio would keep the closure of an aborted
+/// task, and with it the memory of the body, until a thread comes to it.
 struct Waiting<S>(Arc<Mutex<Option<S>>>);
 
 impl<S> Drop for Waiting<S> {
@@ -119,17 +119,19 @@ fn take<S>(waiting: &Mutex<Option<S>>) -> Option<S> {
 
 /// Run `scan` on the blocking pool.
 ///
-/// If the caller is cancelled, a scan that still waits for a thread does not run,
-/// and gives back its slot and its memory at once. A scan that runs cannot be
-/// stopped, so it keeps them until it ends.
+/// If the caller is cancelled, a scan that still waits for a thread does not run
+/// and gives back its memory at once. It keeps its slot until a thread comes to
+/// its empty task, so that cancelled scans cannot fill the queue of the pool. A
+/// scan that runs cannot be stopped, so it keeps both until it ends.
 pub(super) async fn run<T: Send + 'static>(
     slot: OwnedSemaphorePermit,
     scan: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ScanFailed> {
-    let waiting = Waiting(Arc::new(Mutex::new(Some((slot, scan)))));
+    let waiting = Waiting(Arc::new(Mutex::new(Some(scan))));
     let for_thread = Arc::clone(&waiting.0);
     let task = tokio::task::spawn_blocking(move || {
-        let (_slot, scan) = take(&for_thread)?;
+        let _slot = slot;
+        let scan = take(&for_thread)?;
         Some(scan())
     });
     task.await.ok().flatten().ok_or(ScanFailed)
@@ -238,11 +240,13 @@ mod tests {
             assert_eq!(slots.available_permits(), 0);
             drop(scan);
 
-            // The only thread is still taken.
-            assert_eq!(slots.available_permits(), 1);
+            // The only thread is still taken. What the scan held is free, but its
+            // empty task still waits in the queue and counts.
             assert_eq!(has_run.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+            assert_eq!(slots.available_permits(), 0);
             release.send(()).expect("the blocker waits");
             blocker.await.expect("blocker").expect("released");
+            wait_for_free_slot(&slots).await;
         });
     }
 }
