@@ -5480,10 +5480,15 @@ impl AdminResource for PluginConfig {
 
         // Validate the graph the write will produce, including the proxy
         // association it attaches (issue #4611).
-        let attach_candidates = plugin_attach_proxy_candidates(db, namespace, resource)
-            .await
-            .map_err(AfterValidateError::Db)?;
-        if existing.is_none() && repairs_undecodable_target(namespace) {
+        let repairs = existing.is_none() && repairs_undecodable_target(namespace);
+        let attach_candidates = match plugin_attach_proxy_candidates(db, namespace, resource).await
+        {
+            // The proxy is damaged too. It can only be repaired after this one,
+            // because its own checks read all plugin configs.
+            Err(error) if repairs && is_undecodable_resource_error(&error) => Vec::new(),
+            candidates => candidates.map_err(AfterValidateError::Db)?,
+        };
+        if repairs {
             return validate_undecodable_plugin_repair(
                 db,
                 state,

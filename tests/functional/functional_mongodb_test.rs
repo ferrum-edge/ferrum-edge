@@ -2524,6 +2524,42 @@ async fn assert_undecodable_documents_are_repaired(
         .await;
     assert_eq!(status, 200, "its own credentials are no conflict: {reply}");
 
+    // Somebody changed the username too. The reserved one still counts, because
+    // an `access_control` names it.
+    let member = json!({"id": "retitled", "username": "original"});
+    let list = json!({"id": "retitled-acl", "plugin_name": "access_control",
+        "scope": "proxy_group", "config": {"allowed_consumers": ["original"]}});
+    for (path, body) in [("/consumers", &member), ("/plugins/config", &list)] {
+        let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+        assert_eq!(status, 201, "{reply}");
+    }
+    let replaced = observer
+        .collection::<Document>("consumers")
+        .update_one(
+            doc! { "_id": mongo_doc_id("ferrum", "retitled") },
+            doc! { "$set": { "username": "changed", "credentials": "damaged" } },
+        )
+        .await
+        .expect("damage the consumer");
+    assert_eq!(replaced.modified_count, 1);
+    let renamed = json!({"id": "retitled", "username": "changed"});
+    for (method, path, body, expected) in [
+        (Method::DELETE, "/consumers/retitled", None, 409),
+        (Method::PUT, "/consumers/retitled", Some(&renamed), 409),
+        (Method::PUT, "/consumers/retitled", Some(&member), 200),
+        (
+            Method::DELETE,
+            "/plugins/config/retitled-acl?expected_proxy_ids=",
+            None,
+            204,
+        ),
+        (Method::DELETE, "/consumers/retitled", None, 204),
+    ] {
+        let (status, reply) = api.call(method.clone(), path, body).await;
+        assert_eq!(status, expected, "{method} {path} {body:?}: {reply}");
+    }
+    assert_damaged_upstream_does_not_stop_proxy_delete(&api, &observer, replica_set, damage).await;
+
     assert_undecodable_resources_are_repaired(&api, "repair", |table, id| {
         let observer = &observer;
         async move { damage_stored_document(observer, "ferrum", table, &id, damage).await }
@@ -2531,6 +2567,74 @@ async fn assert_undecodable_documents_are_repaired(
     .await;
     drop(harness);
     observer.drop().await.expect("drop per-run database");
+}
+
+/// The upstream of a damaged proxy is damaged too. Its cleanup does not fail the
+/// `DELETE`, which on standalone MongoDB has already removed the proxy then.
+async fn assert_damaged_upstream_does_not_stop_proxy_delete(
+    api: &crate::common::undecodable_repair::RepairApi,
+    observer: &MongoDatabase,
+    replica_set: Option<&str>,
+    damage: StoredDamage,
+) {
+    use reqwest::Method;
+
+    let upstream = json!({"id": "routed-upstream",
+        "targets": [{"host": "backend.example.com", "port": 8080}]});
+    let routed = json!({"id": "routed", "listen_path": "/routed",
+        "upstream_id": "routed-upstream"});
+    let left = async |collection: &str, id: &str| {
+        observer
+            .collection::<Document>(collection)
+            .count_documents(doc! { "_id": mongo_doc_id("ferrum", id) })
+            .await
+            .expect("count documents")
+    };
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    // A damaged plugin config that could refer to the upstream, and none.
+    for hidden in [true, false] {
+        for (path, body) in [("/upstreams", &upstream), ("/proxies", &routed)] {
+            let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+            assert_eq!(status, 201, "{reply}");
+        }
+        let dispatch = doc! { "_id": mongo_doc_id("ferrum", "dispatch") };
+        if hidden {
+            let mut damaged = dispatch.clone();
+            damaged.extend(
+                doc! { "id": "dispatch", "namespace": "ferrum", "enabled": true,
+                "plugin_name": "mesh_route_dispatch", "scope": "damaged" },
+            );
+            plugin_configs
+                .insert_one(damaged)
+                .await
+                .expect("insert a damaged plugin config");
+        }
+        damage_stored_document(observer, "ferrum", "upstreams", "routed-upstream", damage).await;
+        damage_stored_document(observer, "ferrum", "proxies", "routed", damage).await;
+
+        let (status, reply) = api
+            .call(Method::DELETE, "/proxies/routed?apply=async", None)
+            .await;
+        // A transaction takes everything back instead.
+        let refused = hidden && replica_set.is_some();
+        assert_eq!(status >= 400, refused, "{status} {reply}");
+        assert_eq!(left("proxies", "routed").await, u64::from(refused));
+        assert_eq!(
+            left("upstreams", "routed-upstream").await,
+            u64::from(hidden)
+        );
+        for (collection, id) in [
+            ("plugin_configs", "dispatch"),
+            ("proxies", "routed"),
+            ("upstreams", "routed-upstream"),
+        ] {
+            observer
+                .collection::<Document>(collection)
+                .delete_one(doc! { "_id": mongo_doc_id("ferrum", id) })
+                .await
+                .expect("remove what is left");
+        }
+    }
 }
 
 #[tokio::test]

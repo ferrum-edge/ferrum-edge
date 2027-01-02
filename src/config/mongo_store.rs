@@ -6484,9 +6484,16 @@ mod inner {
                 }
             }
             let usernames = match stored.get_str("username") {
-                Ok(username) => vec![username.to_string()],
-                // The id too: a consumer can have its id as its username.
-                Err(_) => identity_values.clone(),
+                Ok(username) if identity_values.iter().any(|value| value == username) => {
+                    vec![username.to_string()]
+                }
+                // A username that is not reserved was changed in the database. The id
+                // counts too: a consumer can have its id as its username.
+                username => username
+                    .into_iter()
+                    .map(str::to_string)
+                    .chain(identity_values.iter().cloned())
+                    .collect(),
             };
             Ok(StoredConsumerIdentity {
                 usernames,
@@ -10705,19 +10712,27 @@ mod inner {
         match stored.get("api_spec_id") {
             Ok(None | Some(RawBsonRef::Null)) => Ok(None),
             Ok(Some(RawBsonRef::String(owner))) if !owner.is_empty() => Ok(Some(owner.to_string())),
-            Ok(Some(other)) => anyhow::bail!(
-                "{resource_type} {id} has non-string api_spec_id ownership tag: {other:?}"
-            ),
+            Ok(Some(_)) => {
+                anyhow::bail!("{resource_type} {id:?} has an invalid `api_spec_id` ownership tag")
+            }
             Err(_) => {
-                anyhow::bail!("{resource_type} {id} has an unreadable api_spec_id ownership tag")
+                anyhow::bail!(
+                    "{resource_type} {id:?} has an unreadable `api_spec_id` ownership tag"
+                )
             }
         }
     }
 
+    /// Whether an API spec can own a stored document. Every stored value but `null`
+    /// counts, also a damaged one, so that an owned resource is not deleted.
+    fn may_have_api_spec_owner(stored: &RawDocument) -> bool {
+        !matches!(stored.get("api_spec_id"), Ok(None | Some(RawBsonRef::Null)))
+    }
+
     /// See [`MongoStore::stored_consumer_identity`].
     struct StoredConsumerIdentity {
-        /// The username. Several values if the document does not show it and any
-        /// of them could be the username.
+        /// The username. Several values if the document does not show the reserved
+        /// one and any of them could be the username.
         usernames: Vec<String>,
         /// The values reserved for the consumer: id, username and custom id.
         identity_values: Vec<String>,
@@ -13857,17 +13872,16 @@ mod inner {
                                         && spec_owner.is_none()
                                         && let Some(ref uid) = upstream_id_to_check
                                     {
-                                        let spec_owned = this
-                                            .upstreams()
-                                            .find_one(mongodb::bson::doc! {
+                                        let spec_owned = find_stored_document(
+                                            &this.upstreams(),
+                                            mongodb::bson::doc! {
                                                 "_id": namespaced_doc_id(namespace.as_str(), uid.as_str()),
                                                 "namespace": namespace.as_str(),
-                                            })
-                                            .session(&mut *s)
-                                            .await?
-                                            .is_some_and(|doc| {
-                                                doc.get_str("api_spec_id").is_ok()
-                                            });
+                                            },
+                                            Some(&mut *s),
+                                        )
+                                        .await?
+                                        .is_some_and(|doc| may_have_api_spec_owner(&doc));
                                         if !spec_owned {
                                             let still_referenced = this
                                                 .proxies()
@@ -14040,15 +14054,23 @@ mod inner {
                 if cleanup_orphaned_upstream
                     && let Some(ref uid) = upstream_id_to_check
                 {
-                    let spec_owned = self
-                        .upstreams()
-                        .find_one(doc! {
-                            "_id": namespaced_doc_id(namespace, uid.as_str()),
-                            "namespace": namespace,
-                        })
+                    // The proxy is gone, and a retry would only answer `404`. So
+                    // nothing here may fail the delete: an upstream stays if another
+                    // damaged resource hides whether something still uses it.
+                    let orphaned = async {
+                        let spec_owned = find_stored_document(
+                            &self.upstreams(),
+                            doc! {
+                                "_id": namespaced_doc_id(namespace, uid.as_str()),
+                                "namespace": namespace,
+                            },
+                            None,
+                        )
                         .await?
-                        .is_some_and(|doc| doc.get_str("api_spec_id").is_ok());
-                    if !spec_owned {
+                        .is_some_and(|doc| may_have_api_spec_owner(&doc));
+                        if spec_owned {
+                            return Ok(false);
+                        }
                         let still_referenced = self
                             .proxies()
                             .count_documents(doc! {
@@ -14057,17 +14079,22 @@ mod inner {
                             })
                             .await?
                             > 0;
-                        let dispatch_ref = if !still_referenced {
-                            self.find_mesh_route_dispatch_upstream_ref_opt_session(
-                                None,
-                                namespace,
-                                uid,
-                            )
-                            .await?
-                        } else {
-                            None
-                        };
-                        if !still_referenced && dispatch_ref.is_none() {
+                        if still_referenced {
+                            return Ok(false);
+                        }
+                        let dispatch_ref = self
+                            .find_mesh_route_dispatch_upstream_ref_opt_session(None, namespace, uid)
+                            .await?;
+                        Ok::<_, anyhow::Error>(dispatch_ref.is_none())
+                    }
+                    .await;
+                    match orphaned {
+                        Ok(false) => {}
+                        Err(_error) => warn!(
+                            "MongoDB kept upstream {} of a deleted proxy: its owner or its other uses could not be read (details withheld)",
+                            crate::startup::sanitize_startup_scalar(uid)
+                        ),
+                        Ok(true) => {
                             info!(
                                 "Cascade-deleting orphaned upstream {}",
                                 crate::startup::sanitize_startup_scalar(uid)
@@ -22977,7 +23004,7 @@ mod inner {
                 .find("if *cleanup_orphaned_upstream")
                 .expect("replica-set path must consult cleanup_orphaned_upstream");
             let replica_spec = method
-                .find("doc.get_str(\"api_spec_id\").is_ok()")
+                .find("may_have_api_spec_owner(&doc)")
                 .expect("replica-set path must skip spec-owned upstreams");
             let replica_delete = method
                 .find("deleted_orphaned_upstream_id = Some(uid.clone())")
@@ -22996,7 +23023,7 @@ mod inner {
                 .find("if cleanup_orphaned_upstream")
                 .expect("standalone path must consult cleanup_orphaned_upstream");
             let standalone_spec = standalone
-                .find("doc.get_str(\"api_spec_id\").is_ok()")
+                .find("may_have_api_spec_owner(&doc)")
                 .expect("standalone path must skip spec-owned upstreams");
             let standalone_delete = standalone
                 .find("Cascade-deleting orphaned upstream")

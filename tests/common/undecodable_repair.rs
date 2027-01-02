@@ -424,6 +424,16 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         let mut valid = global("second-cors", plugin, config);
         valid["enabled"] = json!(enabled);
         accepted(Method::PUT, target(&second), Some(&valid)).await;
+        let stored = format!("/plugins/config/{}", id(&second));
+        let (status, stored) = api.call(Method::GET, &stored, None).await;
+        assert_eq!(status, 200, "{stored}");
+        for field in ["plugin_name", "enabled"] {
+            assert_eq!(stored[field], valid[field], "{stored}");
+        }
+        assert_eq!(
+            stored["config"]["schema_ref"], valid["config"]["schema_ref"],
+            "{stored}"
+        );
         damage("plugin_configs", id(&second)).await;
     }
     let logger = global("second-cors", "stdout_logging", logger["config"].clone());
@@ -478,6 +488,28 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         invalid["enabled"] = json!(enabled);
         refused(Method::PUT, target(&first), Some(&invalid), reason).await;
     }
+
+    // A plugin config can be repaired together with the proxy that it names.
+    let routed = json!({"id": format!("{label}-routed"), "listen_path": format!("/{label}-routed"),
+        "backend_host": "a.example.com", "backend_port": 8080});
+    api.create("/proxies", &routed).await;
+    let mut scoped = global("scoped-cors", "cors", cors.clone());
+    scoped["scope"] = json!("proxy");
+    scoped["proxy_id"] = routed["id"].clone();
+    api.create("/plugins/config", &scoped).await;
+    damage("plugin_configs", id(&scoped)).await;
+    damage("proxies", id(&routed)).await;
+    let scoped_target = format!(
+        "/plugins/config/{}{NO_PROXIES}{}&apply=async",
+        id(&scoped),
+        id(&routed)
+    );
+    accepted(Method::PUT, scoped_target.clone(), Some(&scoped)).await;
+    let mut repaired = routed.clone();
+    repaired["plugins"] = json!([{"plugin_config_id": scoped["id"]}]);
+    let routed = format!("/proxies/{}?apply=async", id(&routed));
+    accepted(Method::PUT, routed.clone(), Some(&repaired)).await;
+    accepted(Method::DELETE, routed, None).await;
 
     // The proxies can be read, so the plugin config has to suit those that it
     // applies to: the one that it names, every one, or the members of its group.
