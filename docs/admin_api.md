@@ -1021,8 +1021,8 @@ as for every write.
   that they have to follow. Repair it first. Two of them can block each other;
   then repair one of them in the database.
 - Without such a policy, the repair of a plugin config goes on beside another
-  damaged resource. It leaves out the checks that need to read that one, and the
-  gateway logs a warning for each
+  damaged resource. What the other resources allow to check is still checked. The
+  rest is left out, and the gateway logs a warning for each such check
   (`Repairing a plugin config without a check of ...`). Something may then
   still refer to what the repair took away, such as a log schema, or the new
   plugin config may not go together with the others, which can block the next

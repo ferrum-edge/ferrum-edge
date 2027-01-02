@@ -337,7 +337,8 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     let schema = global(
         "used-schema",
         "transaction_log_schema",
-        json!({"schemas": {"used": {"summary_type": "both"}}}),
+        json!({"schemas": {"used": {"summary_type": "both"},
+            "short": {"summary_type": "stream", "omit": ["protocol"]}}}),
     );
     let logger = global(
         "schema-user",
@@ -349,6 +350,10 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         "targets": [{"host": "a.example.com", "port": 8080}]});
     api.create("/plugins/config", &schema).await;
     api.create("/plugins/config", &logger).await;
+    let pricing = json!({"cleanup_interval_seconds": 0,
+        "pricing_tiers": [{"status_codes": [200], "price_per_call": 0.01}]});
+    let charges = global("charges", "api_chargeback", pricing.clone());
+    api.create("/plugins/config", &charges).await;
     let proxy = json!({"id": format!("{label}-bystander"),
         "listen_path": format!("/{label}-bystander"),
         "backend_host": "a.example.com", "backend_port": 8080});
@@ -361,12 +366,23 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     refused(Method::PUT, target(&schema), Some(&other), "unknown schema").await;
     refused(Method::DELETE, target(&schema), None, "unknown schema").await;
     accepted(Method::PUT, target(&schema), Some(&schema)).await;
+    // A second global instance is refused although the proxies cannot be read.
+    damage("plugin_configs", id(&logger)).await;
+    let second = global("schema-user", "api_chargeback", pricing);
+    let reason = "at most one enabled global";
+    refused(Method::PUT, target(&logger), Some(&second), reason).await;
+    // Its records are short enough only with the schema, which can be read.
+    let statsd = json!({"host": "statsd.example.com", "port": 8125, "prefix": "p".repeat(110),
+        "max_entry_bytes": 1024, "schema_ref": "short"});
+    let statsd = global("schema-user", "statsd_logging", statsd);
+    accepted(Method::PUT, target(&logger), Some(&statsd)).await;
     for path in ["/proxies", "/upstreams"] {
         let bystander = format!("{path}/{}?apply=async", id(&upstream));
         accepted(Method::DELETE, bystander, None).await;
     }
-    accepted(Method::DELETE, target(&logger), None).await;
-    accepted(Method::DELETE, target(&schema), None).await;
+    for plugin in [&logger, &schema, &charges] {
+        accepted(Method::DELETE, target(plugin), None).await;
+    }
 
     // A definition that is invalid by itself is refused although the graph
     // cannot be read, because it would then block the repair of the other one.
@@ -374,7 +390,9 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         global("first-cors", "cors", cors.clone()),
         global("second-cors", "correlation_id", json!({})),
     );
-    for plugin in [&first, &second] {
+    let group = json!({"id": format!("{label}-group"), "plugin_name": "stdout_logging",
+        "scope": "proxy_group", "enabled": true, "config": {}});
+    for plugin in [&schema, &first, &second, &group] {
         api.create("/plugins/config", plugin).await;
     }
     let port = crate::scaffolding::ports::reserve_port()
@@ -382,45 +400,90 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         .expect("reserve a port")
         .drop_and_take_port();
     let plaintext = json!({"id": format!("{label}-plaintext"), "backend_scheme": "tcp",
-        "backend_host": "backend.example.com", "backend_port": 9000, "listen_port": port});
+        "backend_host": "backend.example.com", "backend_port": 9000, "listen_port": port,
+        "plugins": [{"plugin_config_id": group["id"]}]});
     api.create("/proxies", &plaintext).await;
-    for plugin in [&first, &second] {
+    for plugin in [&first, &second, &group] {
         damage("plugin_configs", id(plugin)).await;
     }
-    for (plugin, config, reason) in [
-        ("transaction_log_schema", json!({}), "`schemas` is required"),
+    let logger = global("second-cors", "stdout_logging", logger["config"].clone());
+    accepted(Method::PUT, target(&second), Some(&logger)).await;
+    let used = json!({"used": {"summary_type": "both"}});
+    for (plugin, enabled, config, reason) in [
+        (
+            "transaction_log_schema",
+            true,
+            json!({}),
+            "`schemas` is required",
+        ),
+        (
+            "transaction_log_schema",
+            true,
+            json!({"schemas": used, "schema_ref": "used"}),
+            "schema_ref",
+        ),
+        (
+            "cors",
+            true,
+            json!({"allowed_origins": ["https://a.example.com"], "schema_ref": "used"}),
+            "schema_ref",
+        ),
         (
             "stdout_logging",
+            true,
             json!({"schema_ref": 42}),
             "must be a string",
         ),
         (
             "stdout_logging",
+            true,
+            json!({"schema_ref": ""}),
+            "1 to 128 bytes",
+        ),
+        (
+            "stdout_logging",
+            true,
             json!({"schema_ref": "used", "schema": {"summary_type": "both"}}),
             "mutually exclusive",
         ),
         (
             "stdout_logging",
+            true,
             json!({"schema_ref": "used", "colour": "red"}),
             "colour",
         ),
+        (
+            "kafka_logging",
+            false,
+            json!({"schema_ref": "used", "producer_config": {"plugin.library.paths": "/tmp/x.so"}}),
+            "plugin.library.paths",
+        ),
     ] {
-        let invalid = global("first-cors", plugin, config);
+        let mut invalid = global("first-cors", plugin, config);
+        invalid["enabled"] = json!(enabled);
         refused(Method::PUT, target(&first), Some(&invalid), reason).await;
     }
 
-    // The repair attaches the plugin config to its proxy, which can be read.
-    let mtls = json!({"id": first["id"], "plugin_name": "mtls_auth", "scope": "proxy",
-        "proxy_id": plaintext["id"], "enabled": true, "config": {"cert_field": "subject_cn"}});
-    refused(
-        Method::PUT,
-        target(&first),
-        Some(&mtls),
-        "cannot use `mtls_auth`",
-    )
-    .await;
-    accepted(Method::DELETE, target(&second), None).await;
+    // The proxies can be read, so the plugin config has to suit those that it
+    // applies to: the one that it names, every one, or the members of its group.
+    let group_target = format!(
+        "/plugins/config/{}{NO_PROXIES}{}&apply=async",
+        id(&group),
+        id(&plaintext)
+    );
+    for (path, scope, proxy) in [
+        (target(&first), "proxy", plaintext["id"].clone()),
+        (target(&first), "global", Value::Null),
+        (group_target.clone(), "proxy_group", Value::Null),
+    ] {
+        let mtls = json!({"plugin_name": "mtls_auth", "scope": scope, "proxy_id": proxy,
+            "enabled": true, "config": {"cert_field": "subject_cn"}});
+        refused(Method::PUT, path, Some(&mtls), "cannot use `mtls_auth`").await;
+    }
     accepted(Method::DELETE, target(&first), None).await;
+    accepted(Method::DELETE, group_target, None).await;
+    accepted(Method::DELETE, target(&second), None).await;
+    accepted(Method::DELETE, target(&schema), None).await;
     let plaintext = format!("/proxies/{}", id(&plaintext));
     accepted(Method::DELETE, plaintext, None).await;
 }

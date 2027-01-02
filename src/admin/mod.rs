@@ -10883,6 +10883,16 @@ pub(crate) fn validate_plugin_config_definition(
     pc: &PluginConfig,
     http_client: plugins::PluginHttpClient,
 ) -> Result<(), String> {
+    validate_plugin_config_rules(pc)?;
+    if !pc.enabled {
+        return Ok(());
+    }
+    plugins::validate_plugin_config_with_http_client(&pc.plugin_name, &pc.config, http_client)
+}
+
+/// The part of [`validate_plugin_config_definition`] that does not construct the
+/// plugin, for a config whose construction needs a log schema.
+pub(crate) fn validate_plugin_config_rules(pc: &PluginConfig) -> Result<(), String> {
     let known_plugins = plugins::available_plugins();
     if !known_plugins.contains(&pc.plugin_name.as_str()) {
         return Err(format!(
@@ -10906,9 +10916,7 @@ pub(crate) fn validate_plugin_config_definition(
     if !pc.enabled {
         return Ok(());
     }
-    crate::fips::policy::check_plugin_config(pc)
-        .map_err(|error| format!("FIPS policy: {error}"))?;
-    plugins::validate_plugin_config_with_http_client(&pc.plugin_name, &pc.config, http_client)
+    crate::fips::policy::check_plugin_config(pc).map_err(|error| format!("FIPS policy: {error}"))
 }
 
 // ---- Metrics ----

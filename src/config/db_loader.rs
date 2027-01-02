@@ -3449,6 +3449,29 @@ impl DatabaseStore {
         Ok(config)
     }
 
+    /// Load the proxies of a namespace, with their plugin associations, in one
+    /// primary snapshot, without the plugin configs of
+    /// [`Self::load_namespace_policy_graph`].
+    pub async fn load_namespace_proxies(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<Proxy>, anyhow::Error> {
+        let start = Instant::now();
+        let mut tx = self.pool().begin().await?;
+        self.configure_full_load_snapshot(&mut tx).await?;
+        let proxies = self
+            .load_proxies_tx(namespace, FullLoadPurpose::AdmissionValidation, &mut tx)
+            .await?;
+        tx.commit().await?;
+        let mut config = GatewayConfig {
+            proxies,
+            ..Default::default()
+        };
+        config.normalize_fields();
+        self.check_slow_query("load_namespace_proxies", start);
+        Ok(config.proxies)
+    }
+
     /// Load proxies, upstreams and plugin configs (the resources that can name
     /// a TLS source) in one primary snapshot, for the managed TLS / ACME
     /// delete guard (issue #7394). Consumers and trust bundles are not read.
@@ -14712,6 +14735,10 @@ impl DatabaseBackend for DatabaseStore {
         namespace: &str,
     ) -> Result<GatewayConfig, anyhow::Error> {
         DatabaseStore::load_namespace_plugin_configs(self, namespace).await
+    }
+
+    async fn load_namespace_proxies(&self, namespace: &str) -> Result<Vec<Proxy>, anyhow::Error> {
+        DatabaseStore::load_namespace_proxies(self, namespace).await
     }
 
     async fn load_namespace_tls_reference_graph(

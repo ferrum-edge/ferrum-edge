@@ -2988,6 +2988,13 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         self.load_namespace_policy_graph(namespace).await
     }
 
+    /// Load the proxies of [`Self::load_namespace_policy_graph`] without its
+    /// plugin configs, for a check that has to run although one of those cannot
+    /// be decoded. The default loads the plugin configs too.
+    async fn load_namespace_proxies(&self, namespace: &str) -> Result<Vec<Proxy>, anyhow::Error> {
+        Ok(self.load_namespace_policy_graph(namespace).await?.proxies)
+    }
+
     /// Load the resources that can name a TLS source (proxies, upstreams and
     /// plugin configs) from the primary, without consumers or trust bundles.
     ///

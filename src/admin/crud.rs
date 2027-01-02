@@ -5586,18 +5586,40 @@ impl AdminResource for PluginConfig {
 }
 
 /// Validate the definition of a plugin config that defines or uses a log schema,
-/// without looking up the schema that it names.
+/// for when the stored schemas cannot be read.
 async fn validate_log_schema_participant_alone(
     state: &AdminState,
     plugin: &PluginConfig,
 ) -> Result<(), String> {
-    if plugin.enabled {
-        let name = format!("plugin {:?}", plugin.plugin_name);
-        crate::plugins::utils::log_schema::schema_ref(&plugin.config, &name)?;
+    use crate::plugins::transaction_log_schema::MAX_SCHEMA_NAME_BYTES;
+    use crate::plugins::utils::log_schema::{
+        SchemaCapabilities, is_unknown_schema_error, resolve_schema,
+    };
+
+    let name = format!("plugin {:?}", plugin.plugin_name);
+    if plugin.enabled
+        && let Err(error) = resolve_schema(&plugin.config, &name, SchemaCapabilities::BASE)
+        && !is_unknown_schema_error(&error)
+    {
+        return Err(error);
     }
+    // A plugin without the field `schema_ref` refuses it here.
+    match validate_plugin_config_definition(state, plugin).await {
+        Err(error) if is_unknown_schema_error(&error) => {}
+        result => return result,
+    }
+    // Only the schema is missing. Check the rest without it.
     let mut alone = plugin.clone();
-    if let Some(config) = alone.config.as_object_mut() {
-        config.remove("schema_ref");
+    let schema = alone
+        .config
+        .as_object_mut()
+        .and_then(|config| config.remove("schema_ref"));
+    if let Some(schema) = schema.as_ref().and_then(|schema| schema.as_str())
+        && !(1..=MAX_SCHEMA_NAME_BYTES).contains(&schema.len())
+    {
+        return Err(format!(
+            "{name}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes"
+        ));
     }
     validate_plugin_config_definition(state, &alone).await
 }
@@ -5622,38 +5644,71 @@ async fn validate_undecodable_plugin_repair(
 ) -> Result<(), AfterValidateError> {
     let removed = replacement.is_none().then_some(id);
     let written = replacement.map_or(&[][..], std::slice::from_ref);
+    // Whether the check could run.
     let unless_damaged = |check: &str, result| match result {
         Err(AfterValidateError::Db(error)) if is_undecodable_resource_error(&error) => {
             tracing::warn!(
                 "Repairing a plugin config without a check of {check} in its namespace: {}",
                 crate::startup::sanitize_startup_cause(&error, &[])
             );
-            Ok(())
+            Ok(false)
         }
-        result => result,
+        result => result.map(|()| true),
+    };
+    let invalid = |error: String| {
+        AfterValidateError::BadRequest(vec![format!("Invalid plugin config: {error}")])
     };
     // The caller validated the definition of every other plugin config.
-    if let Some(plugin) = replacement
-        && crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+    let participant = replacement.filter(|plugin| {
+        crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+    });
+    if let Some(plugin) = participant {
+        super::validate_plugin_config_rules(plugin).map_err(invalid)?;
+    }
+    let schemas_checked = unless_damaged(
+        "log schema references",
+        validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await,
+    )?;
+    if let Some(plugin) = participant
+        && !schemas_checked
     {
         validate_log_schema_participant_alone(state, plugin)
             .await
-            .map_err(|error| {
-                AfterValidateError::BadRequest(vec![format!("Invalid plugin config: {error}")])
-            })?;
+            .map_err(invalid)?;
     }
-    // Needs no consumers or upstreams. If not even the graph can be read, the
-    // proxy that the write attaches the plugin config to is still checked.
-    let attached = overlay_plugin_graph_write(
-        GatewayConfig::default(),
-        namespace,
-        attach_candidates,
-        written,
-        None,
-    );
-    attached
-        .validate_mtls_auth_compatibility()
-        .map_err(AfterValidateError::BadRequest)?;
+    match replacement.map(|plugin| plugin.plugin_name.as_str()) {
+        // Another damaged plugin config hides the graph, but not the proxies.
+        Some("mtls_auth" | "spiffe_identity") => {
+            let proxies = match db.load_namespace_proxies(namespace).await {
+                Err(error) if is_undecodable_resource_error(&error) => Vec::new(),
+                proxies => proxies.map_err(AfterValidateError::Db)?,
+            };
+            let proxies = GatewayConfig {
+                proxies,
+                ..Default::default()
+            };
+            overlay_plugin_graph_write(proxies, namespace, attach_candidates, written, None)
+                .validate_mtls_auth_compatibility()
+                .map_err(AfterValidateError::BadRequest)?;
+        }
+        // A damaged proxy does not hide a second global instance.
+        Some("api_chargeback") => {
+            unless_damaged(
+                "other `api_chargeback` plugin configs",
+                db.load_namespace_plugin_configs(namespace)
+                    .await
+                    .map_err(AfterValidateError::Db)
+                    .and_then(|plugins| {
+                        crate::plugins::api_chargeback::validate_composition(
+                            &overlay_plugin_graph_write(plugins, namespace, &[], written, None),
+                        )
+                        .map_err(AfterValidateError::BadRequest)
+                    }),
+            )?;
+        }
+        _ => {}
+    }
+    // Needs no consumers or upstreams.
     unless_damaged(
         "the TLS termination of stream proxies",
         plugin_graph_admission_candidate(db, namespace, attach_candidates, written, removed)
@@ -5674,10 +5729,7 @@ async fn validate_undecodable_plugin_repair(
         validate_plugin_graph_candidates(db, state, namespace, attach_candidates, written, removed)
             .await,
     )?;
-    unless_damaged(
-        "log schema references",
-        validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await,
-    )
+    Ok(())
 }
 
 /// Check for an enabled Prometheus registry owner already persisted anywhere.
@@ -6456,14 +6508,7 @@ impl AdminResource for Proxy {
             // this gateway's own listener for its namespace) say nothing
             // about it (issue #7716). In-namespace port uniqueness is still
             // enforced by the stream-proxy validation above.
-            //
-            // The repair of an undecodable proxy does not know its stored port,
-            // but the running configuration does, and holds it.
-            let repairs_running_listener = existing.is_none()
-                && repairs_undecodable_target(namespace)
-                && running_proxy_listens_on(state, resource, port);
             let should_probe = (existing.is_none() || port_changed || transport_changed)
-                && !repairs_running_listener
                 && !shares_existing_stream_port
                 && super::namespace_served_by_local_data_plane(state, namespace);
             if should_probe
@@ -6473,6 +6518,11 @@ impl AdminResource for Proxy {
                     resource.dispatch_kind.is_udp(),
                 )
                 .await
+                // The repair of an undecodable proxy does not know its stored
+                // port, but the running configuration does, and holds it.
+                && !(existing.is_none()
+                    && repairs_undecodable_target(namespace)
+                    && running_proxy_listens_on(state, resource, port))
             {
                 return Err(AfterValidateError::Response(Box::new(
                     super::json_response(

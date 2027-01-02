@@ -1281,51 +1281,54 @@ pub fn resolve_schema(
     plugin_name: &str,
     caps: SchemaCapabilities,
 ) -> Result<Option<Arc<SummarySchema>>, String> {
-    if let Some(name) = schema_ref(config, plugin_name)? {
+    let inline = config.get("schema");
+    let by_ref = config.get("schema_ref");
+
+    if inline.is_some() && by_ref.is_some() {
+        return Err(format!(
+            "{plugin_name}: `schema` and `schema_ref` are mutually exclusive"
+        ));
+    }
+
+    if let Some(name) = by_ref {
+        let name = name
+            .as_str()
+            .ok_or_else(|| format!("{plugin_name}: `schema_ref` must be a string"))?;
         // BASE callers share the single compiled `Arc` registered by
         // `transaction_log_schema` — zero recompile, identical to before.
         if caps == SchemaCapabilities::BASE {
-            return registry::lookup_named(name).map(Some).ok_or_else(|| {
-                format!(
-                    "{plugin_name}: `schema_ref` references unknown schema {name:?} (define it in a `transaction_log_schema` plugin)"
-                )
-            });
+            return registry::lookup_named(name)
+                .map(Some)
+                .ok_or_else(|| unknown_schema_error(plugin_name, name));
         }
         // Capability-bearing caller (`ws_logging`): recompile the named
         // schema's raw definition under this capability so disconnect fields
         // apply. Recompilation happens once at plugin construction, not on the
         // hot path.
-        let raw = registry::lookup_named_raw(name).ok_or_else(|| {
-            format!(
-                "{plugin_name}: `schema_ref` references unknown schema {name:?} (define it in a `transaction_log_schema` plugin)"
-            )
-        })?;
+        let raw = registry::lookup_named_raw(name)
+            .ok_or_else(|| unknown_schema_error(plugin_name, name))?;
         return SummarySchema::compile(&raw, plugin_name, caps).map(Some);
     }
 
-    if let Some(inline) = config.get("schema") {
+    if let Some(inline) = inline {
         return SummarySchema::compile(inline, plugin_name, caps).map(Some);
     }
 
     Ok(None)
 }
 
-/// The name in `schema_ref`, whether or not such a schema exists.
-pub(crate) fn schema_ref<'a>(
-    config: &'a Value,
-    plugin_name: &str,
-) -> Result<Option<&'a str>, String> {
-    let Some(name) = config.get("schema_ref") else {
-        return Ok(None);
-    };
-    if config.get("schema").is_some() {
-        return Err(format!(
-            "{plugin_name}: `schema` and `schema_ref` are mutually exclusive"
-        ));
-    }
-    name.as_str()
-        .map(Some)
-        .ok_or_else(|| format!("{plugin_name}: `schema_ref` must be a string"))
+const UNKNOWN_SCHEMA: &str = "`schema_ref` references unknown schema";
+
+fn unknown_schema_error(plugin_name: &str, name: &str) -> String {
+    format!(
+        "{plugin_name}: {UNKNOWN_SCHEMA} {name:?} (define it in a `transaction_log_schema` plugin)"
+    )
+}
+
+/// Whether [`resolve_schema`], or a constructor that calls it, failed because
+/// the schema in `schema_ref` is not registered.
+pub(crate) fn is_unknown_schema_error(error: &str) -> bool {
+    error.contains(UNKNOWN_SCHEMA)
 }
 
 // ---------------------------------------------------------------------------

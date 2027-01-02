@@ -12703,6 +12703,20 @@ mod inner {
             self.load_policy_candidate(namespace, false).await
         }
 
+        async fn load_namespace_proxies(
+            &self,
+            namespace: &str,
+        ) -> Result<Vec<Proxy>, anyhow::Error> {
+            let mut config = GatewayConfig {
+                proxies: self
+                    .load_full_proxies_opt_session(namespace, None, true)
+                    .await?,
+                ..Default::default()
+            };
+            config.normalize_fields();
+            Ok(config.proxies)
+        }
+
         /// Proxies, upstreams and plugin configs only (issue #7394). The TLS
         /// delete guard calls this while it holds the namespace's admission
         /// lease, so no admin writer can change these rows between the three
