@@ -2357,6 +2357,421 @@ async fn assert_store_delete_expected_enforced(url: &str, replica_set: Option<&s
     observer.drop().await.unwrap();
 }
 
+/// How a stored document becomes undecodable.
+#[derive(Clone, Copy, Debug)]
+enum StoredDamage {
+    /// Valid BSON that is not a valid resource.
+    Shape,
+    /// A string that is not UTF-8, so the document itself is not valid BSON.
+    Bytes,
+}
+
+/// Takes the UTF-8 out of a stored string. In BSON that is its type, its name, four
+/// bytes for its length, and the text; `field` is the type and the name.
+async fn damage_stored_text(
+    observer: &MongoDatabase,
+    namespace: &str,
+    table: &str,
+    id: &str,
+    field: &[u8],
+) {
+    use mongodb::bson::RawDocumentBuf;
+
+    let filter = doc! { "_id": mongo_doc_id(namespace, id) };
+    let documents = observer.collection::<RawDocumentBuf>(table);
+    let stored = documents
+        .find_one(filter.clone())
+        .await
+        .expect("read the stored bytes")
+        .expect("the document to damage");
+    let mut bytes = stored.into_bytes();
+    let at = bytes
+        .windows(field.len())
+        .position(|window| window == field)
+        .expect("the value to damage")
+        + field.len()
+        + 4;
+    bytes[at] = 0xff;
+    let damaged = RawDocumentBuf::from_bytes(bytes).expect("the length is unchanged");
+    let replaced = documents
+        .replace_one(filter, damaged)
+        .await
+        .expect("damage a stored string");
+    assert_eq!(replaced.modified_count, 1, "{table} {id}");
+}
+
+async fn damage_stored_document(
+    observer: &MongoDatabase,
+    namespace: &str,
+    table: &str,
+    id: &str,
+    damage: StoredDamage,
+) {
+    let filter = doc! { "_id": mongo_doc_id(namespace, id) };
+    let replaced = match damage {
+        StoredDamage::Shape => {
+            let field = match table {
+                "proxies" => "hosts",
+                "consumers" => "credentials",
+                "upstreams" => "targets",
+                _ => "scope",
+            };
+            let update = doc! { "$set": { field: "damaged" } };
+            let documents = observer.collection::<Document>(table);
+            documents.update_one(filter, update).await
+        }
+        StoredDamage::Bytes => {
+            // The username is the value that a repair needs the most.
+            let field: &[u8] = match table {
+                "proxies" => b"\x02backend_host\0",
+                "consumers" => b"\x02username\0",
+                "upstreams" => b"\x02host\0",
+                _ => b"\x02plugin_name\0",
+            };
+            return damage_stored_text(observer, namespace, table, id, field).await;
+        }
+    }
+    .expect("damage a stored document");
+    assert_eq!(replaced.modified_count, 1, "{table} {id}");
+}
+
+/// Issues #8519 and #8520 through the real binary. Its poll loop meets the
+/// damage too, and must not close the Admin API that repairs it.
+async fn assert_undecodable_documents_are_repaired(
+    url: &str,
+    replica_set: Option<&str>,
+    damage: StoredDamage,
+) {
+    use crate::common::undecodable_repair::{RepairApi, assert_undecodable_resources_are_repaired};
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use reqwest::Method;
+
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    let mut harness = MongoTestHarness::new().await.expect("Create harness");
+    harness
+        .start_gateway_on_database(url, replica_set, observer.name())
+        .await
+        .expect("Start gateway");
+    let api = RepairApi {
+        base_url: harness.admin_base_url.clone(),
+        token: harness.generate_token().expect("token"),
+        namespace: "ferrum".to_string(),
+    };
+
+    let proxy = json!({"id": "polled", "listen_path": "/polled",
+        "backend_host": "backend.example.com", "backend_port": 8080});
+    let (status, reply) = api.call(Method::POST, "/proxies", Some(&proxy)).await;
+    assert_eq!(status, 201, "{reply}");
+    // A poll reads only changed documents. So the proxy is written again right
+    // before each damage, until a poll comes after both.
+    let mut polled = expected_ids_proxy("polled", &[]);
+    polled["backend_host"] = proxy["backend_host"].clone();
+    let polled = serde_json::from_value(polled).expect("proxy fixture");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(store.update_proxy(&polled).await.expect("write the proxy"));
+        damage_stored_document(&observer, "ferrum", "proxies", "polled", damage).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (_, health) = api.call(Method::GET, "/health", None).await;
+        if health["config_rejected"] == true {
+            assert_eq!(health["admin_writes_enabled"], true, "{health}");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no poll rejected the damaged document: {health}"
+        );
+    }
+    let (status, reply) = api.call(Method::PUT, "/proxies/polled", Some(&proxy)).await;
+    assert_eq!(
+        status, 200,
+        "a rejected poll must not block the repair: {reply}"
+    );
+
+    // The running gateway holds the port of a stream proxy. That must not count
+    // as a conflict when the proxy is repaired on the same port.
+    let port = crate::common::gateway_harness::ephemeral_port()
+        .await
+        .expect("a free port");
+    let stream = json!({"id": "stream", "backend_scheme": "tcp", "listen_port": port,
+        "backend_host": "127.0.0.1", "backend_port": 9});
+    let (status, reply) = api.call(Method::POST, "/proxies", Some(&stream)).await;
+    assert_eq!(status, 201, "{reply}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .is_err()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no listener on {port}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    damage_stored_document(&observer, "ferrum", "proxies", "stream", damage).await;
+    let (status, reply) = api
+        .call(Method::PUT, "/proxies/stream", Some(&stream))
+        .await;
+    assert_eq!(status, 200, "the repair keeps the port: {reply}");
+    // The `mtls_auth` policy below does not allow a stream proxy without TLS.
+    let (status, reply) = api.call(Method::DELETE, "/proxies/stream", None).await;
+    assert_eq!(status, 204, "{reply}");
+
+    // The stored `id` is no help to tell a consumer from the others.
+    let credentials = json!({"id": "renumbered", "username": "renumbered", "credentials": {
+        "mtls_auth": [{"identity": "renumbered.example.com"}],
+        "keyauth": [{"key": "key-of-renumbered-with-enough-length"}],
+    }});
+    let (status, reply) = api
+        .call(Method::POST, "/consumers", Some(&credentials))
+        .await;
+    assert_eq!(status, 201, "{reply}");
+    let replaced = observer
+        .collection::<Document>("consumers")
+        .update_one(
+            doc! { "_id": mongo_doc_id("ferrum", "renumbered") },
+            doc! { "$set": { "id": 7 } },
+        )
+        .await
+        .expect("damage the id");
+    assert_eq!(replaced.modified_count, 1);
+    let (status, reply) = api
+        .call(Method::PUT, "/consumers/renumbered", Some(&credentials))
+        .await;
+    assert_eq!(status, 200, "its own credentials are no conflict: {reply}");
+
+    // Somebody changed the username too. The original one still counts, because an
+    // `access_control` names it, also if it is the id or the custom id as well, or
+    // if the new one is the id.
+    for (original, changed) in [
+        ("original", "changed"),
+        ("original", "retitled"),
+        ("retitled", "changed"),
+    ] {
+        let member = json!({"id": "retitled", "username": original, "custom_id": "original"});
+        let list = json!({"id": "retitled-acl", "plugin_name": "access_control",
+            "scope": "proxy_group", "config": {"allowed_consumers": [original]}});
+        for (path, body) in [("/consumers", &member), ("/plugins/config", &list)] {
+            let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+            assert_eq!(status, 201, "{reply}");
+        }
+        let replaced = observer
+            .collection::<Document>("consumers")
+            .update_one(
+                doc! { "_id": mongo_doc_id("ferrum", "retitled") },
+                doc! { "$set": { "username": changed, "credentials": "damaged" } },
+            )
+            .await
+            .expect("damage the consumer");
+        assert_eq!(replaced.modified_count, 1);
+        let renamed = json!({"id": "retitled", "username": changed});
+        let list = "/plugins/config/retitled-acl?expected_proxy_ids=";
+        for (method, path, body, expected) in [
+            (Method::DELETE, "/consumers/retitled", None, 409),
+            (Method::PUT, "/consumers/retitled", Some(&renamed), 409),
+            (Method::PUT, "/consumers/retitled", Some(&member), 200),
+            (Method::DELETE, list, None, 204),
+            (Method::DELETE, "/consumers/retitled", None, 204),
+        ] {
+            let (status, reply) = api.call(method.clone(), path, body).await;
+            assert_eq!(
+                status, expected,
+                "{method} {path} {original} {changed}: {reply}"
+            );
+        }
+    }
+    // The damage of a proxy is in its id. Its key still shows which one it is.
+    let numbered = json!({"id": "numbered", "listen_path": "/numbered",
+        "backend_host": "backend.example.com", "backend_port": 8080});
+    let cors = json!({"id": "numbered-cors", "plugin_name": "cors", "scope": "proxy",
+        "proxy_id": "numbered", "enabled": true, "config": {"allowed_origins": ["https://a.example.com"]}});
+    for (path, body) in [("/proxies", &numbered), ("/plugins/config", &cors)] {
+        let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+        assert_eq!(status, 201, "{reply}");
+    }
+    match damage {
+        StoredDamage::Shape => {
+            let replaced = observer
+                .collection::<Document>("proxies")
+                .update_one(
+                    doc! { "_id": mongo_doc_id("ferrum", "numbered") },
+                    doc! { "$set": { "id": 7 } },
+                )
+                .await
+                .expect("damage the id of the proxy");
+            assert_eq!(replaced.modified_count, 1);
+        }
+        StoredDamage::Bytes => {
+            damage_stored_text(&observer, "ferrum", "proxies", "numbered", b"\x02id\0").await;
+        }
+    }
+    damage_stored_document(
+        &observer,
+        "ferrum",
+        "plugin_configs",
+        "numbered-cors",
+        damage,
+    )
+    .await;
+    let mut repaired = numbered.clone();
+    repaired["plugins"] = json!([{"plugin_config_id": "numbered-cors"}]);
+    let config = "/plugins/config/numbered-cors?expected_proxy_ids=numbered&apply=async";
+    let proxy = "/proxies/numbered?apply=async";
+    for (method, path, body) in [
+        (Method::PUT, config, Some(&cors)),
+        (Method::PUT, proxy, Some(&repaired)),
+        (Method::GET, "/proxies/numbered", None),
+        (Method::DELETE, proxy, None),
+    ] {
+        let (status, reply) = api.call(method.clone(), path, body).await;
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {reply}"
+        );
+        if method == Method::GET {
+            assert_eq!(reply["id"], "numbered", "{reply}");
+            assert_eq!(
+                reply["plugins"][0]["plugin_config_id"], "numbered-cors",
+                "{reply}"
+            );
+        }
+    }
+    assert_damaged_upstream_does_not_stop_proxy_delete(&api, &observer, replica_set, damage).await;
+
+    assert_undecodable_resources_are_repaired(&api, "repair", |table, id| {
+        let observer = &observer;
+        async move { damage_stored_document(observer, "ferrum", table, &id, damage).await }
+    })
+    .await;
+    drop(harness);
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// The upstream of a damaged proxy is damaged too. Its cleanup does not fail the
+/// `DELETE`, which on standalone MongoDB has already removed the proxy then.
+async fn assert_damaged_upstream_does_not_stop_proxy_delete(
+    api: &crate::common::undecodable_repair::RepairApi,
+    observer: &MongoDatabase,
+    replica_set: Option<&str>,
+    damage: StoredDamage,
+) {
+    use reqwest::Method;
+
+    let upstream = json!({"id": "routed-upstream",
+        "targets": [{"host": "backend.example.com", "port": 8080}]});
+    let routed = json!({"id": "routed", "listen_path": "/routed",
+        "backend_host": "backend.example.com", "backend_port": 8080,
+        "upstream_id": "routed-upstream"});
+    let left = async |collection: &str, id: &str| {
+        observer
+            .collection::<Document>(collection)
+            .count_documents(doc! { "_id": mongo_doc_id("ferrum", id) })
+            .await
+            .expect("count documents")
+    };
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    // The upstream stays if a damaged plugin config could refer to it, or if its
+    // own damage is in the tag of the API spec that owns it.
+    for (hidden, tagged) in [(true, false), (false, true), (false, false)] {
+        for (path, body) in [("/upstreams", &upstream), ("/proxies", &routed)] {
+            let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+            assert_eq!(status, 201, "{reply}");
+        }
+        let dispatch = doc! { "_id": mongo_doc_id("ferrum", "dispatch") };
+        if hidden {
+            let mut damaged = dispatch.clone();
+            damaged.extend(
+                doc! { "id": "dispatch", "namespace": "ferrum", "enabled": true,
+                "plugin_name": "mesh_route_dispatch", "scope": "damaged" },
+            );
+            plugin_configs
+                .insert_one(damaged)
+                .await
+                .expect("insert a damaged plugin config");
+        }
+        if tagged {
+            let owner = doc! { "$set": { "api_spec_id": 7 } };
+            observer
+                .collection::<Document>("upstreams")
+                .update_one(
+                    doc! { "_id": mongo_doc_id("ferrum", "routed-upstream") },
+                    owner,
+                )
+                .await
+                .expect("damage the owner");
+        }
+        damage_stored_document(observer, "ferrum", "upstreams", "routed-upstream", damage).await;
+        damage_stored_document(observer, "ferrum", "proxies", "routed", damage).await;
+
+        let (status, reply) = api
+            .call(Method::DELETE, "/proxies/routed?apply=async", None)
+            .await;
+        // A transaction takes everything back instead.
+        let refused = hidden && replica_set.is_some();
+        assert_eq!(status >= 400, refused, "{status} {reply}");
+        assert_eq!(left("proxies", "routed").await, u64::from(refused));
+        assert_eq!(
+            left("upstreams", "routed-upstream").await,
+            u64::from(hidden || tagged)
+        );
+        for (collection, id) in [
+            ("plugin_configs", "dispatch"),
+            ("proxies", "routed"),
+            ("upstreams", "routed-upstream"),
+        ] {
+            observer
+                .collection::<Document>(collection)
+                .delete_one(doc! { "_id": mongo_doc_id("ferrum", id) })
+                .await
+                .expect("remove what is left");
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_repairs_undecodable_documents() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    tokio::join!(
+        assert_undecodable_documents_are_repaired(&url, None, StoredDamage::Shape),
+        assert_undecodable_documents_are_repaired(&url, None, StoredDamage::Bytes),
+    );
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_replica_set_repairs_undecodable_documents() {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    ) {
+        return;
+    }
+    tokio::join!(
+        assert_undecodable_documents_are_repaired(&url, Some(&replica_set), StoredDamage::Shape),
+        assert_undecodable_documents_are_repaired(&url, Some(&replica_set), StoredDamage::Bytes),
+    );
+}
+
 /// The admission recheck inside a write reads the whole policy graph only when
 /// a stored or written plugin config needs it. Every refusal must survive that,
 /// and a write that needs no graph must not decode one.

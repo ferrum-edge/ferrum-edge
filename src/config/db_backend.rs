@@ -2644,6 +2644,55 @@ pub(crate) fn route_key_groups(keys: &[RouteKey]) -> Vec<(BTreeSet<u16>, BTreeSe
     groups
 }
 
+/// The stored resource that an admin write replaces or deletes because the store
+/// cannot decode it (issue #2997).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UndecodableTarget {
+    /// `"proxy"`, `"consumer"`, `"upstream"` or `"plugin_config"`.
+    pub resource_type: &'static str,
+    pub namespace: String,
+    pub id: String,
+}
+
+tokio::task_local! {
+    static UNDECODABLE_TARGET: UndecodableTarget;
+}
+
+/// Run the admission checks of a repair: while `checks` runs, the loads and
+/// lists of the store leave `target` out.
+///
+/// Those checks judge the configuration that the write leaves behind, and the
+/// write replaces or removes `target`, so its stored content never matters to
+/// them. Every other resource is still read, and still fails the write when it
+/// cannot be decoded. Do not run the write itself in here: afterwards `target`
+/// is a good resource that must be read.
+pub(crate) async fn without_undecodable_target<C: Future>(
+    target: UndecodableTarget,
+    checks: C,
+) -> C::Output {
+    UNDECODABLE_TARGET.scope(target, checks).await
+}
+
+/// The id to leave out of a load of `resource_type` in `namespace`, if the
+/// current task runs the checks of [`without_undecodable_target`] for it.
+pub(crate) fn undecodable_target_id(resource_type: &str, namespace: &str) -> Option<String> {
+    UNDECODABLE_TARGET
+        .try_with(|target| {
+            (target.resource_type == resource_type && target.namespace == namespace)
+                .then(|| target.id.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+/// Whether the current task runs the checks of [`without_undecodable_target`]
+/// for a resource of `namespace`.
+pub(crate) fn repairs_undecodable_target(namespace: &str) -> bool {
+    UNDECODABLE_TARGET
+        .try_with(|target| target.namespace == namespace)
+        .unwrap_or(false)
+}
+
 /// A stored proxy that routes to a named subset of an upstream.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProxySubsetReference {
@@ -2935,6 +2984,23 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         &self,
         namespace: &str,
     ) -> Result<GatewayConfig, anyhow::Error>;
+
+    /// Load [`Self::load_namespace_policy_graph`] without its proxies, for a
+    /// check that reads plugin configs only: a proxy that cannot be decoded then
+    /// does not make it fail. The default loads the proxies too.
+    async fn load_namespace_plugin_configs(
+        &self,
+        namespace: &str,
+    ) -> Result<GatewayConfig, anyhow::Error> {
+        self.load_namespace_policy_graph(namespace).await
+    }
+
+    /// Load the proxies of [`Self::load_namespace_policy_graph`] without its
+    /// plugin configs, for a check that has to run although one of those cannot
+    /// be decoded. The default loads the plugin configs too.
+    async fn load_namespace_proxies(&self, namespace: &str) -> Result<Vec<Proxy>, anyhow::Error> {
+        Ok(self.load_namespace_policy_graph(namespace).await?.proxies)
+    }
 
     /// Load the resources that can name a TLS source (proxies, upstreams and
     /// plugin configs) from the primary, without consumers or trust bundles.

@@ -506,8 +506,8 @@ pub(crate) fn apply_config_validation_rejection(
 }
 
 /// Raise the config-rejection signal for a full load rejected by the
-/// runtime-config validation contract or by typed SQL row decoding (issues
-/// #2158 / #2997). Either rejection is positive proof the backend is REACHABLE,
+/// runtime-config validation contract or by decoding a stored row or document
+/// (issues #2158 / #2997 / #8520). Either rejection is positive proof the backend is REACHABLE,
 /// so re-enable admin writes so the offending resource can be repaired in-band
 /// — but gate that on [`DatabaseBackend::maybe_apply_deferred_migrations`] first
 /// so a reachable backend with a still-pending schema never enables writes
@@ -855,6 +855,7 @@ mod tests {
 
     fn row_decode_rejection_error() -> anyhow::Error {
         anyhow::Error::new(crate::config::db_loader::RowDecodeRejection {
+            stored_as: crate::config::db_loader::SQL_ROW,
             resource_type: "consumer",
             resource_id: Some("bad".to_string()),
             reason: "Consumer bad: failed to parse credentials JSON: EOF".to_string(),

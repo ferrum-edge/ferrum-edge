@@ -898,11 +898,15 @@ async fn proxy_write_with_mtls_plugins_is_still_checked_against_the_namespace() 
         }))
         .unwrap()
     };
+    let port = crate::scaffolding::ports::reserve_port()
+        .await
+        .unwrap()
+        .drop_and_take_port();
     let tcp_proxy = |plugin_ids: &[&str]| {
         let mut proxy = http_proxy("tcp", plugin_ids);
         proxy.as_object_mut().unwrap().remove("listen_path");
         proxy["backend_scheme"] = json!("tcp");
-        proxy["listen_port"] = json!(19002);
+        proxy["listen_port"] = json!(port);
         proxy
     };
 
@@ -915,6 +919,18 @@ async fn proxy_write_with_mtls_plugins_is_still_checked_against_the_namespace() 
         status, 400,
         "plaintext TCP under a global mtls_auth: {body}"
     );
+    assert!(
+        errors_text(&body).contains("cannot use `mtls_auth`"),
+        "{body}"
+    );
+
+    // A plugin config that the write attaches to the proxy, the other way round.
+    let (status, body) = post(&base, "/proxies", "attached-mtls", &tcp_proxy(&[])).await;
+    assert_eq!(status, 201, "{body}");
+    let attached = json!({"id": "policy", "plugin_name": "mtls_auth", "scope": "proxy",
+        "proxy_id": "tcp", "enabled": true, "config": {"cert_field": "subject_cn"}});
+    let (status, body) = post(&base, "/plugins/config", "attached-mtls", &attached).await;
+    assert_eq!(status, 400, "mtls_auth for a plaintext TCP proxy: {body}");
     assert!(
         errors_text(&body).contains("cannot use `mtls_auth`"),
         "{body}"

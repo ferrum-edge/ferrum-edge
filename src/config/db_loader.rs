@@ -30,7 +30,7 @@ use crate::config::db_backend::{
     route_key_groups,
 };
 use crate::config::db_backend::{
-    ConsumerQuarantineTracker, consumer_change_requires_authoritative_reload,
+    ConsumerQuarantineTracker, consumer_change_requires_authoritative_reload, undecodable_target_id,
 };
 use crate::config::deployment_mutation::{
     DeploymentGraphInvalid, DeploymentPrecondition, DeploymentSnapshot,
@@ -445,7 +445,12 @@ impl FullLoadPurpose {
     }
 }
 
-/// Marker for a reachable-SQL row whose column values could not be decoded into
+/// [`RowDecodeRejection::stored_as`] of the SQL stores.
+pub(crate) const SQL_ROW: &str = "SQL row";
+/// [`RowDecodeRejection::stored_as`] of MongoDB.
+pub(crate) const MONGO_DOCUMENT: &str = "MongoDB document";
+
+/// Marker for a stored SQL row or MongoDB document that could not be decoded into
 /// the domain model (malformed JSON, `ColumnDecode`, etc.).
 ///
 /// Distinct from connectivity/driver failures and from
@@ -462,6 +467,8 @@ impl FullLoadPurpose {
 /// bodies.
 #[derive(Debug)]
 pub(crate) struct RowDecodeRejection {
+    /// What could not be decoded: [`SQL_ROW`] or [`MONGO_DOCUMENT`].
+    pub stored_as: &'static str,
     pub resource_type: &'static str,
     pub resource_id: Option<String>,
     pub reason: String,
@@ -472,13 +479,13 @@ impl std::fmt::Display for RowDecodeRejection {
         match &self.resource_id {
             Some(id) => write!(
                 f,
-                "SQL row decode rejected for {} {:?}: {}",
-                self.resource_type, id, self.reason
+                "{} decode rejected for {} {:?}: {}",
+                self.stored_as, self.resource_type, id, self.reason
             ),
             None => write!(
                 f,
-                "SQL row decode rejected for {}: {}",
-                self.resource_type, self.reason
+                "{} decode rejected for {}: {}",
+                self.stored_as, self.resource_type, self.reason
             ),
         }
     }
@@ -512,7 +519,25 @@ pub(crate) fn is_undecodable_sql_value(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Attach a [`RowDecodeRejection`] marker unless one is already present.
+/// Returns `true` when a read failed because a stored resource cannot be decoded.
+/// An outage, a refused query or a failed task is not such a failure, and neither
+/// is a plugin association that decodes but refers to nothing.
+pub(crate) fn is_undecodable_resource_error(error: &anyhow::Error) -> bool {
+    if is_undecodable_sql_value(error) {
+        return true;
+    }
+    !error
+        .chain()
+        .any(|cause| cause.is::<ProxyPluginAssociationLoadError>())
+        && error.chain().any(|cause| {
+            cause.is::<RowDecodeRejection>()
+                || cause.is::<SnapshotDataIntegrityError>()
+                || cause.is::<UndecodableAdmissionRow>()
+        })
+}
+
+/// Attach a [`RowDecodeRejection`] marker of a SQL row unless one is already
+/// present.
 ///
 /// Builds a self-contained marker via [`anyhow::Error::new`] (not
 /// `.context(...)`) so top-level `Display` / `to_string()` carry the decode
@@ -523,17 +548,49 @@ pub(crate) fn mark_row_decode_rejection(
     resource_id: Option<String>,
     error: anyhow::Error,
 ) -> anyhow::Error {
+    mark_decode_rejection(SQL_ROW, resource_type, resource_id, error)
+}
+
+/// [`mark_row_decode_rejection`] for a MongoDB document.
+pub(crate) fn mark_document_decode_rejection(
+    resource_type: &'static str,
+    resource_id: Option<String>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    mark_decode_rejection(MONGO_DOCUMENT, resource_type, resource_id, error)
+}
+
+fn mark_decode_rejection(
+    stored_as: &'static str,
+    resource_type: &'static str,
+    resource_id: Option<String>,
+    error: anyhow::Error,
+) -> anyhow::Error {
     if is_row_decode_rejection(&error) {
         error
     } else {
         let reason = error.to_string();
         anyhow::Error::new(RowDecodeRejection {
+            stored_as,
             resource_type,
             resource_id,
             reason,
         })
     }
 }
+
+/// The decode reason of a row that a synchronous admission check met, without
+/// the poll-loop meaning of [`RowDecodeRejection`].
+#[derive(Debug)]
+struct UndecodableAdmissionRow(String);
+
+impl std::fmt::Display for UndecodableAdmissionRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UndecodableAdmissionRow {}
 
 /// Drop a [`RowDecodeRejection`] marker, preserving the actionable decode
 /// reason. Used by synchronous admission validation so admin-write failures
@@ -543,7 +600,7 @@ fn demote_row_decode_rejection(error: anyhow::Error) -> anyhow::Error {
         return error;
     }
     match error.downcast::<RowDecodeRejection>() {
-        Ok(rejection) => anyhow::Error::msg(rejection.reason),
+        Ok(rejection) => anyhow::Error::new(UndecodableAdmissionRow(rejection.reason)),
         Err(error) => error,
     }
 }
@@ -3374,6 +3431,54 @@ impl DatabaseStore {
         Ok(config)
     }
 
+    /// Load the plugin configs of a namespace in one primary snapshot, without
+    /// the proxies of [`Self::load_namespace_policy_graph`].
+    pub async fn load_namespace_plugin_configs(
+        &self,
+        namespace: &str,
+    ) -> Result<GatewayConfig, anyhow::Error> {
+        let start = Instant::now();
+        let loaded_at = UtcTimestamp::now();
+        let mut tx = self.pool().begin().await?;
+        self.configure_full_load_snapshot(&mut tx).await?;
+        let plugin_configs = self
+            .load_plugin_configs_tx(namespace, FullLoadPurpose::AdmissionValidation, &mut tx)
+            .await?;
+        tx.commit().await?;
+        let mut config = GatewayConfig {
+            version: crate::config::types::CURRENT_CONFIG_VERSION.to_string(),
+            plugin_configs,
+            loaded_at,
+            ..Default::default()
+        };
+        config.normalize_fields();
+        self.check_slow_query("load_namespace_plugin_configs", start);
+        Ok(config)
+    }
+
+    /// Load the proxies of a namespace, with their plugin associations, in one
+    /// primary snapshot, without the plugin configs of
+    /// [`Self::load_namespace_policy_graph`].
+    pub async fn load_namespace_proxies(
+        &self,
+        namespace: &str,
+    ) -> Result<Vec<Proxy>, anyhow::Error> {
+        let start = Instant::now();
+        let mut tx = self.pool().begin().await?;
+        self.configure_full_load_snapshot(&mut tx).await?;
+        let proxies = self
+            .load_proxies_tx(namespace, FullLoadPurpose::AdmissionValidation, &mut tx)
+            .await?;
+        tx.commit().await?;
+        let mut config = GatewayConfig {
+            proxies,
+            ..Default::default()
+        };
+        config.normalize_fields();
+        self.check_slow_query("load_namespace_proxies", start);
+        Ok(config.proxies)
+    }
+
     /// Load proxies, upstreams and plugin configs (the resources that can name
     /// a TLS source) in one primary snapshot, for the managed TLS / ACME
     /// delete guard (issue #7394). Consumers and trust bundles are not read.
@@ -4211,6 +4316,7 @@ impl DatabaseStore {
         // Load proxies in chunks to avoid unbounded SELECT * at scale.
         let mut proxies = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("proxy", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -4234,6 +4340,10 @@ impl DatabaseStore {
                     purpose.map_row_error("proxy", None, anyhow::Error::new(error))
                 })?;
                 let plugins = plugins_by_proxy.remove(&id).unwrap_or_default();
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 let proxy = row_to_proxy(&row, id.clone(), plugins)
                     .map_err(|error| purpose.map_row_error("proxy", Some(id.clone()), error))?;
                 proxies.push(proxy);
@@ -4268,6 +4378,7 @@ impl DatabaseStore {
         let start = Instant::now();
         let mut consumers = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("consumer", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -4290,6 +4401,10 @@ impl DatabaseStore {
                 let id: String = row.try_get("id").map_err(|error| {
                     purpose.map_row_error("consumer", None, anyhow::Error::new(error))
                 })?;
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 consumers.push(
                     row_to_consumer(&row).map_err(|error| {
                         purpose.map_row_error("consumer", Some(id.clone()), error)
@@ -4315,6 +4430,7 @@ impl DatabaseStore {
         let start = Instant::now();
         let mut configs = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("plugin_config", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -4337,6 +4453,10 @@ impl DatabaseStore {
                 let id: String = row.try_get("id").map_err(|error| {
                     purpose.map_row_error("plugin_config", None, anyhow::Error::new(error))
                 })?;
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 configs.push(row_to_plugin_config(&row).map_err(|error| {
                     purpose.map_row_error("plugin_config", Some(id.clone()), error)
                 })?);
@@ -5878,6 +5998,7 @@ impl DatabaseStore {
         let start = Instant::now();
         let mut upstreams = Vec::new();
         let mut last_id: Option<String> = None;
+        let repaired_id = undecodable_target_id("upstream", namespace);
 
         loop {
             let sql = if last_id.is_some() {
@@ -5900,6 +6021,10 @@ impl DatabaseStore {
                 let id: String = row.try_get("id").map_err(|error| {
                     purpose.map_row_error("upstream", None, anyhow::Error::new(error))
                 })?;
+                if repaired_id.as_ref() == Some(&id) {
+                    last_id = Some(id);
+                    continue;
+                }
                 upstreams.push(
                     row_to_upstream(&row).map_err(|error| {
                         purpose.map_row_error("upstream", Some(id.clone()), error)
@@ -6780,8 +6905,12 @@ impl DatabaseStore {
             )
             .await?;
 
+        let repaired_id = undecodable_target_id("plugin_config", namespace);
         let mut configs = Vec::new();
         for row in rows {
+            if repaired_id.is_some() && row.try_get::<String, _>("id").ok() == repaired_id {
+                continue;
+            }
             configs.push(row_to_plugin_config(&row)?);
         }
 
@@ -14635,6 +14764,17 @@ impl DatabaseBackend for DatabaseStore {
         DatabaseStore::load_namespace_policy_graph(self, namespace).await
     }
 
+    async fn load_namespace_plugin_configs(
+        &self,
+        namespace: &str,
+    ) -> Result<GatewayConfig, anyhow::Error> {
+        DatabaseStore::load_namespace_plugin_configs(self, namespace).await
+    }
+
+    async fn load_namespace_proxies(&self, namespace: &str) -> Result<Vec<Proxy>, anyhow::Error> {
+        DatabaseStore::load_namespace_proxies(self, namespace).await
+    }
+
     async fn load_namespace_tls_reference_graph(
         &self,
         namespace: &str,
@@ -16983,7 +17123,7 @@ mod proxy_insert_sql_drift_tests {
 mod row_decode_rejection_classification_tests {
     use super::{
         FullLoadPurpose, ProxyPluginAssociationLoadError, is_row_decode_rejection,
-        is_transient_database_error, mark_row_decode_rejection,
+        is_transient_database_error, is_undecodable_resource_error, mark_row_decode_rejection,
     };
 
     #[test]
@@ -17047,6 +17187,21 @@ mod row_decode_rejection_classification_tests {
             !is_row_decode_rejection(&mapped),
             "admission must demote the poll marker: {mapped:#}"
         );
+        assert!(
+            is_undecodable_resource_error(&mapped),
+            "a repair must still tell it from a failed query: {mapped:#}"
+        );
+        for failed in [
+            sqlx::Error::Protocol("permission denied for table consumers".into()),
+            sqlx::Error::PoolTimedOut,
+        ] {
+            let failed = anyhow::Error::new(failed).context("load consumers");
+            assert!(!is_undecodable_resource_error(&failed), "{failed:#}");
+        }
+        // Loaded for a snapshot, an orphan association is an integrity error too.
+        let orphan = ProxyPluginAssociationLoadError::new("no such proxy".to_string());
+        let orphan = FullLoadPurpose::RestoreSnapshot.map_row_error("proxy", None, orphan.into());
+        assert!(!is_undecodable_resource_error(&orphan), "{orphan:#}");
         assert!(
             mapped
                 .to_string()

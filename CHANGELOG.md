@@ -135,6 +135,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that fails the whole query, no row gives an id, so only a registry record and a verified consumer have one. An
   unavailable database still answers `503`. See
   [Undecodable stored resources](docs/deployment_mutations.md#undecodable-stored-resources).
+- **MongoDB: `PUT` and `DELETE` repair a stored resource that cannot be decoded (issue #8520).** This worked for
+  proxies only. For a consumer, an upstream or a plugin config both answered `503`, so the document had to be repaired
+  in the database. Now all four types can be repaired, as on the SQL databases, and also a document that the MongoDB
+  driver refuses as invalid BSON, such as a string that is not valid UTF-8. The checks of other resources before the
+  write no longer fail because of the resource that is being repaired. This also applies to the SQL databases, where the
+  repair failed when a plugin config with a policy such as `mtls_auth` with `san_dns` needed the whole namespace. See
+  [Repairing a stored resource](docs/admin_api.md#repairing-a-stored-resource-that-cannot-be-decoded).
+- **A proxy-scoped `mtls_auth` is refused on a stream proxy without TLS termination.** `POST` and `PUT /plugins/config`
+  did not see that the write attaches the plugin config to its proxy. They stored it, and the gateways then refused the
+  whole configuration. The answer is now `400`, as when the proxy is written last.
+- **MongoDB: invalid BSON in a namespace record or a verified consumer is named (issue #8519).** The conditional backup
+  and restore, the deployment answers and `GET /consumers/{id}/verification` answered an unnamed `503` for it, like an
+  unavailable database. They now answer `500` with `failure_class: "data_integrity"` and the type and id.
+- **MongoDB: a damaged document no longer blocks admin writes as if the database were down.** A poll that cannot decode
+  a document now keeps the last good configuration, reports `config_rejected` and leaves the Admin API writable, as on
+  the SQL databases.
 
 ## [1.7.0] - 2026-12-31
 

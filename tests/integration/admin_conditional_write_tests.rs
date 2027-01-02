@@ -2729,6 +2729,118 @@ async fn seed_every_snapshot_resource(
     imported.body["id"].as_str().unwrap().to_string()
 }
 
+/// Issue #8519: a stored document whose bytes are not valid BSON, here a string
+/// that is not UTF-8, gets the same `500` as one that is not a valid resource.
+/// The driver refuses it while it reads, so it must not look like an outage.
+async fn assert_mongo_invalid_bson_is_named(db: Arc<dyn DatabaseBackend>, raw: &mongodb::Database) {
+    use mongodb::bson::{RawDocumentBuf, doc};
+
+    let namespace = format!("invalid-bson-{}", uuid::Uuid::new_v4());
+    let (base, _shutdown) = start_admin(admin_state(db.clone(), JWT_SECRET)).await;
+    register_namespace(&base, &namespace).await;
+    seed_every_snapshot_resource(db.as_ref(), &base, &namespace).await;
+    let opened = get_ns(&base, "/backup?conditional=true", &namespace).await;
+    assert_eq!(opened.status, 200, "{}", opened.body);
+    let authority = get_ns(&base, "/deployment-snapshot", &namespace).await;
+    assert_eq!(authority.status, 200, "{}", authority.body);
+
+    // A record that is read by its key keeps its id. One that is read with the
+    // whole collection does not show which document it is.
+    let consumer = "stored-consumer";
+    for (table, id, value, resource_type, named) in [
+        (
+            "namespaces",
+            namespace.as_str(),
+            "created_at",
+            "namespace",
+            Some(namespace.as_str()),
+        ),
+        ("consumers", consumer, "username", "consumer", None),
+    ] {
+        let (namespace_key, id_key) = stored_key(table);
+        let filter = doc! { namespace_key: &namespace, id_key: id };
+        let documents = raw.collection::<RawDocumentBuf>(table);
+        let intact = documents.find_one(filter.clone()).await.unwrap().unwrap();
+        // The first byte of the field's string value: type, name, NUL, length.
+        let mut bytes = intact.clone().into_bytes();
+        let name = [b"\x02", value.as_bytes(), b"\0"].concat();
+        let at = bytes
+            .windows(name.len())
+            .position(|window| window == name)
+            .unwrap_or_else(|| panic!("{table} has no string {value}"));
+        bytes[at + name.len() + 4] = 0xff;
+        let damaged = RawDocumentBuf::from_bytes(bytes).unwrap();
+        // The damaged username no longer matches a filter on the document key.
+        let key = doc! { "_id": intact.get("_id").unwrap().unwrap().as_str().unwrap() };
+        documents.replace_one(key.clone(), &damaged).await.unwrap();
+
+        for if_match in [opened.etag.as_deref(), None] {
+            let restored = restore_ns(&base, &namespace, if_match, &opened.body).await;
+            assert_eq!(restored.status, 500, "{table}: {}", restored.body);
+            assert_eq!(
+                restored.body,
+                restore_data_integrity_body(resource_type, named),
+                "{table}"
+            );
+        }
+        let backup = get_ns(&base, "/backup?conditional=true", &namespace).await;
+        assert_eq!(backup.status, 500, "{table}: {}", backup.body);
+        assert_eq!(
+            backup.body,
+            backup_data_integrity_body(resource_type, named),
+            "{table}"
+        );
+        let refused = deployment_data_integrity_body(resource_type, named, "not_started");
+        let snapshot = get_ns(&base, "/deployment-snapshot", &namespace).await;
+        assert_eq!(snapshot.status, 500, "{table}: {}", snapshot.body);
+        assert_eq!(snapshot.body, refused, "{table}");
+        let removal = remove_stored_deployment(&base, &namespace, authority.etag.as_deref()).await;
+        assert_eq!(removal.status, 500, "{table}: {}", removal.body);
+        assert_eq!(removal.body, refused, "{table}");
+
+        let path = "/consumers/stored-consumer/verification";
+        let verification = get_ns(&base, path, &namespace).await;
+        if table == "consumers" {
+            assert_eq!(verification.status, 500, "{table}: {}", verification.body);
+            assert_eq!(verification.body, verification_data_integrity_body(id));
+        } else {
+            assert_eq!(verification.status, 200, "{table}: {}", verification.body);
+        }
+
+        let stored = documents.find_one(key.clone()).await.unwrap().unwrap();
+        assert_eq!(stored, damaged, "{table}: nothing may be written");
+        documents.replace_one(key, &intact).await.unwrap();
+        let repaired = get_ns(&base, "/backup?conditional=true", &namespace).await;
+        assert_eq!(repaired.etag, opened.etag, "{table}: nothing else changed");
+    }
+}
+
+/// The Admin API repairs each kind of undecodable resource in band.
+async fn assert_undecodable_resources_are_repaired(db: Arc<dyn DatabaseBackend>, raw: RawStore) {
+    use crate::common::undecodable_repair::{self, RepairApi};
+
+    let (base_url, _shutdown) = start_admin(admin_state(db, JWT_SECRET)).await;
+    let api = RepairApi {
+        base_url,
+        token: admin_token(),
+        namespace: format!("repair-{}", uuid::Uuid::new_v4()),
+    };
+    undecodable_repair::assert_undecodable_resources_are_repaired(&api, "repair", |table, id| {
+        let (raw, namespace) = (&raw, api.namespace.as_str());
+        async move {
+            let field = match table {
+                "proxies" => "hosts",
+                "consumers" => "credentials",
+                "upstreams" => "targets",
+                _ => "scope",
+            };
+            let damage = raw.text(STORED_SECRET);
+            raw.write(table, field, namespace, &id, &damage).await;
+        }
+    })
+    .await;
+}
+
 /// A stored resource that cannot be decoded stops a conditional restore with the
 /// `500` an unconditional restore gives, and the conditional backup before it
 /// names the same resource. So do the deployment snapshot and a conditional
@@ -3399,6 +3511,7 @@ async fn sqlite_conditional_restore_checks_state_and_lease_inside_the_transactio
     assert_batch_admission_sees_implied_proxy_associations(db.as_ref()).await;
     assert_conditional_restore_checks_plugin_attachments(db.as_ref()).await;
     assert_undecodable_resources_are_named(db.clone(), RawStore::Sql(db.clone())).await;
+    assert_undecodable_resources_are_repaired(db.clone(), RawStore::Sql(db.clone())).await;
     assert_sql_deployment_raw_preservation(db.clone(), "sqlite", &url).await;
     assert_deployment_mutation_contract(db.clone()).await;
     assert_deployment_cancellation_and_live_ack(db.clone()).await;
@@ -4423,6 +4536,8 @@ async fn mongo_replica_set_conditional_restore_checks_state_and_lease_in_transac
         .unwrap()
         .database(&database);
     assert_undecodable_resources_are_named(db.clone(), RawStore::Mongo(raw.clone())).await;
+    assert_undecodable_resources_are_repaired(db.clone(), RawStore::Mongo(raw.clone())).await;
+    assert_mongo_invalid_bson_is_named(db.clone(), &raw).await;
     let consumers_raw = raw.collection::<mongodb::bson::Document>("consumers");
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
         db.as_ref(),
@@ -4567,6 +4682,7 @@ async fn postgres_conditional_restore_checks_state_and_lease_in_transaction() {
     assert_conditional_restore_checks_plugin_attachments(&db).await;
     let db = Arc::new(db);
     assert_undecodable_resources_are_named(db.clone(), RawStore::Sql(db.clone())).await;
+    assert_undecodable_resources_are_repaired(db.clone(), RawStore::Sql(db.clone())).await;
     assert_postgres_names_a_resource_damaged_after_the_first_read(db.clone()).await;
     assert_sql_deployment_raw_preservation(db.clone(), "postgres", &url).await;
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
@@ -4619,6 +4735,7 @@ async fn mysql_conditional_restore_checks_state_and_lease_in_transaction() {
     assert_mysql_refuses_values_too_long_for_a_column(&db, &url).await;
     let db = Arc::new(db);
     assert_undecodable_resources_are_named(db.clone(), RawStore::Sql(db.clone())).await;
+    assert_undecodable_resources_are_repaired(db.clone(), RawStore::Sql(db.clone())).await;
     assert_sql_deployment_raw_preservation(db.clone(), "mysql", &url).await;
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
         db.as_ref(),

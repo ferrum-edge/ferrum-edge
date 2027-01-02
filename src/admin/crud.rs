@@ -23,12 +23,15 @@ use crate::config::config_pattern;
 use crate::config::db_backend::{
     BatchConfigWriteMode, DatabaseBackend, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE,
     PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
-    is_mtls_dns_admission_unavailable, is_mtls_dns_identity_conflict,
+    UndecodableTarget, is_mtls_dns_admission_unavailable, is_mtls_dns_identity_conflict,
     mark_mtls_dns_admission_unavailable, mtls_dns_identity_conflict,
-    plugin_association_precondition_failed, tcp_connection_throttle_attachment_conflict,
-    validate_api_spec_proxy_plugin_association, validate_api_spec_restore_inputs,
+    plugin_association_precondition_failed, repairs_undecodable_target,
+    tcp_connection_throttle_attachment_conflict, validate_api_spec_proxy_plugin_association,
+    validate_api_spec_restore_inputs, without_undecodable_target,
 };
-use crate::config::db_loader::{is_proxy_plugin_association_load_error, is_row_decode_rejection};
+use crate::config::db_loader::{
+    is_proxy_plugin_association_load_error, is_row_decode_rejection, is_undecodable_resource_error,
+};
 use crate::config::gateway_trust::GatewayTrustBundleRecord;
 use crate::config::policy_graph_scope::{PolicyGraphScope, requires_full_policy_graph};
 use crate::config::runtime_config_apply::LiveApplyMode;
@@ -97,6 +100,23 @@ pub(crate) fn process_global_frontend_conflict(
         proxy,
         &frontends,
     )
+}
+
+/// Whether this process, and not another one, holds `port` for this stream
+/// proxy: the running configuration has it there, and a listener serves it.
+fn running_proxy_listens_on(state: &AdminState, proxy: &Proxy, port: u16) -> bool {
+    state.proxy_state.as_ref().is_some_and(|proxy_state| {
+        let epoch = proxy_state.request_epoch.load();
+        epoch.config().proxies.iter().any(|running| {
+            running.namespace == proxy.namespace
+                && running.id == proxy.id
+                && running.listen_port == Some(port)
+                && running.dispatch_kind.is_stream()
+                && running.dispatch_kind.is_udp() == proxy.dispatch_kind.is_udp()
+        }) && proxy_state
+            .stream_listener_manager
+            .serves_port(port, proxy.dispatch_kind.is_udp())
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2049,6 +2069,23 @@ async fn validate_spiffe_identity_candidate(
         .load_namespace_snapshot(namespace)
         .await
         .map_err(AfterValidateError::Db)?;
+    overlay_plugin_write(db, namespace, &mut config, plugin)
+        .await
+        .map_err(AfterValidateError::Db)?;
+    config
+        .validate_mtls_auth_compatibility()
+        .map_err(AfterValidateError::BadRequest)
+}
+
+/// Apply a plugin config write to `config`. The Admin API appends a proxy-scoped
+/// write's association in the same transaction (issue #4611), so the proxy gets
+/// it here too.
+async fn overlay_plugin_write(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    config: &mut GatewayConfig,
+    plugin: &PluginConfig,
+) -> DbResult<()> {
     if let Some(existing) = config
         .plugin_configs
         .iter_mut()
@@ -2058,21 +2095,14 @@ async fn validate_spiffe_identity_candidate(
     } else {
         config.plugin_configs.push(plugin.clone());
     }
-    // The Admin API appends a proxy-scoped write's association in the same
-    // transaction (issue #4611), so judge the graph that write produces.
-    for proxy in plugin_attach_proxy_candidates(db, namespace, plugin)
-        .await
-        .map_err(AfterValidateError::Db)?
-    {
+    for proxy in plugin_attach_proxy_candidates(db, namespace, plugin).await? {
         if let Some(existing) = config.proxies.iter_mut().find(|item| item.id == proxy.id) {
             *existing = proxy;
         } else {
             config.proxies.push(proxy);
         }
     }
-    config
-        .validate_mtls_auth_compatibility()
-        .map_err(AfterValidateError::BadRequest)
+    Ok(())
 }
 
 async fn validate_mtls_auth_candidate(
@@ -2108,15 +2138,9 @@ async fn validate_mtls_auth_candidate(
         }
     }
     if let Some(plugin) = plugin {
-        if let Some(existing) = config
-            .plugin_configs
-            .iter_mut()
-            .find(|item| item.id == plugin.id)
-        {
-            *existing = plugin.clone();
-        } else {
-            config.plugin_configs.push(plugin.clone());
-        }
+        overlay_plugin_write(db, namespace, &mut config, plugin)
+            .await
+            .map_err(AfterValidateError::Db)?;
     }
     if let Some(removed_plugin_id) = removed_plugin_id {
         config
@@ -2254,7 +2278,12 @@ pub(crate) async fn plugin_graph_admission_candidate(
     // Global plugin scope is global within one runtime namespace. CP snapshots
     // are filtered before broadcast and file/database modes load one namespace,
     // so cross-namespace plugins must never create false admission conflicts.
-    if let Some(scope) = PolicyGraphScope::for_write(proxies, plugins, removed_plugin_id) {
+    //
+    // A repair does not see the damaged resource in the neighborhood, so it
+    // cannot tell whether that was a global plugin config: it uses the full graph.
+    if let Some(scope) = PolicyGraphScope::for_write(proxies, plugins, removed_plugin_id)
+        && !repairs_undecodable_target(namespace)
+    {
         let neighborhood = db
             .load_namespace_policy_neighborhood(namespace, &scope)
             .await?;
@@ -2552,9 +2581,10 @@ async fn validate_direct_api_spec_proxy_delete_restore_ownership(
 
 /// Validate the post-mutation named log-schema graph for one namespace.
 ///
-/// The authoritative snapshot is overlaid exactly as plugin CRUD/batch
-/// persistence will change it, then definitions and referrers are validated in
-/// an isolated registry bracket. No live registry state participates.
+/// The authoritative plugin configs are overlaid exactly as plugin CRUD/batch
+/// persistence will change them, then definitions and referrers are validated in
+/// an isolated registry bracket. No live registry state participates. Nothing
+/// else is read, so a damaged resource of another type is no obstacle.
 pub(crate) async fn validate_transaction_log_schema_candidates(
     db: &dyn DatabaseBackend,
     state: &AdminState,
@@ -2563,7 +2593,7 @@ pub(crate) async fn validate_transaction_log_schema_candidates(
     removed_plugin_id: Option<&str>,
 ) -> Result<(), AfterValidateError> {
     let mut candidate = db
-        .load_namespace_snapshot(namespace)
+        .load_namespace_plugin_configs(namespace)
         .await
         .map_err(AfterValidateError::Db)?;
 
@@ -2939,6 +2969,8 @@ pub(crate) trait AdminResource:
     Send + Sync + Serialize + DeserializeOwned + Clone + Sized + 'static
 {
     const RESOURCE_NAME: &'static str;
+    /// The type of this resource in decode errors and in [`UndecodableTarget`].
+    const STORED_TYPE: &'static str;
     const RESOURCE_LABEL: &'static str;
     const VALIDATION_ERROR_LABEL: &'static str;
     const NOT_FOUND_MESSAGE: &'static str;
@@ -3295,6 +3327,17 @@ pub(crate) trait AdminResource:
         _id: &str,
         _previous_snapshot: Option<&GatewayConfig>,
         _opts: &Self::DeleteQuery,
+    ) -> Result<(), AfterValidateError> {
+        Ok(())
+    }
+
+    /// Like `before_delete`, for a stored resource that cannot be decoded. It runs
+    /// inside [`without_undecodable_target`].
+    async fn before_undecodable_delete(
+        _db: &dyn DatabaseBackend,
+        _state: &AdminState,
+        _namespace: &str,
+        _id: &str,
     ) -> Result<(), AfterValidateError> {
         Ok(())
     }
@@ -3813,6 +3856,15 @@ pub(crate) async fn handle_delete<R: AdminResource>(
             {
                 return Ok(map_after_validate_error::<R>(error));
             }
+            let target = UndecodableTarget {
+                resource_type: R::STORED_TYPE,
+                namespace: namespace.to_string(),
+                id: id.to_string(),
+            };
+            let checks = R::before_undecodable_delete(db, state, namespace, id);
+            if let Err(error) = without_undecodable_target(target, checks).await {
+                return Ok(map_after_validate_error::<R>(error));
+            }
             // Issue #2997: the target row exists but cannot be decoded. Skip
             // namespace-snapshot recovery (that load fails for the same row) and
             // delete by id so admin remains the in-band repair path.
@@ -4060,6 +4112,7 @@ async fn validate_openapi_validator_precondition(
     db: &dyn DatabaseBackend,
     namespace: &str,
     resource: &PluginConfig,
+    repairs: bool,
 ) -> Result<(), AfterValidateError> {
     if resource.plugin_name != "openapi_validator" {
         return Ok(());
@@ -4077,13 +4130,19 @@ async fn validate_openapi_validator_precondition(
     // The lookup is namespace-predicated, so a proxy living in another
     // namespace is indistinguishable from a missing one — cross-namespace
     // references are rejected without disclosing other tenants' resources.
-    match db.get_proxy(namespace, proxy_id).await {
-        Ok(Some(proxy)) if proxy.api_spec_id.is_none() => {
-            Err(AfterValidateError::BadRequest(vec![
-                "openapi_validator requires a proxy with an attached api_spec".to_string(),
-            ]))
-        }
-        Ok(Some(_)) => Ok(()),
+    let has_spec = match db.get_proxy(namespace, proxy_id).await {
+        // The proxy is damaged too, but the spec names it.
+        Err(error) if repairs && is_undecodable_resource_error(&error) => db
+            .get_api_spec_by_proxy(namespace, proxy_id)
+            .await
+            .map(|spec| Some(spec.is_some())),
+        proxy => proxy.map(|proxy| proxy.map(|proxy| proxy.api_spec_id.is_some())),
+    };
+    match has_spec {
+        Ok(Some(false)) => Err(AfterValidateError::BadRequest(vec![
+            "openapi_validator requires a proxy with an attached api_spec".to_string(),
+        ])),
+        Ok(Some(true)) => Ok(()),
         Ok(None) => Err(AfterValidateError::BadRequest(vec![format!(
             "proxy_id '{}' does not exist in namespace '{}'",
             proxy_id, namespace
@@ -4466,6 +4525,7 @@ impl AdminResource for Upstream {
     }
 
     const RESOURCE_NAME: &'static str = "upstream";
+    const STORED_TYPE: &'static str = "upstream";
     const RESOURCE_LABEL: &'static str = "Upstream";
     const VALIDATION_ERROR_LABEL: &'static str = "upstream fields";
     const NOT_FOUND_MESSAGE: &'static str = "Upstream not found";
@@ -4706,6 +4766,7 @@ impl AdminResource for GatewayTrustBundleRecord {
     type ListFilter = ();
 
     const RESOURCE_NAME: &'static str = "gateway trust bundle";
+    const STORED_TYPE: &'static str = "gateway_trust_bundle";
     const RESOURCE_LABEL: &'static str = "Gateway trust bundle";
     const VALIDATION_ERROR_LABEL: &'static str = "gateway trust bundle fields";
     const NOT_FOUND_MESSAGE: &'static str = "Gateway trust bundle not found";
@@ -4919,6 +4980,7 @@ impl AdminResource for PluginConfig {
     }
 
     const RESOURCE_NAME: &'static str = "plugin config";
+    const STORED_TYPE: &'static str = "plugin_config";
     const RESOURCE_LABEL: &'static str = "Plugin config";
     const VALIDATION_ERROR_LABEL: &'static str = "plugin config fields";
     const NOT_FOUND_MESSAGE: &'static str = "Plugin config not found";
@@ -5413,7 +5475,8 @@ impl AdminResource for PluginConfig {
             ));
         }
 
-        validate_openapi_validator_precondition(db, namespace, resource).await?;
+        let repairs = existing.is_none() && repairs_undecodable_target(namespace);
+        validate_openapi_validator_precondition(db, namespace, resource, repairs).await?;
 
         let upstream_errors =
             validate_mesh_route_dispatch_plugin_upstream_references(db, namespace, resource, None)
@@ -5421,6 +5484,27 @@ impl AdminResource for PluginConfig {
                 .map_err(AfterValidateError::Db)?;
         if !upstream_errors.is_empty() {
             return Err(AfterValidateError::BadRequest(upstream_errors));
+        }
+
+        // Validate the graph the write will produce, including the proxy
+        // association it attaches (issue #4611).
+        let attach_candidates = match plugin_attach_proxy_candidates(db, namespace, resource).await
+        {
+            // The proxy is damaged too. It can only be repaired after this one,
+            // because its own checks read all plugin configs.
+            Err(error) if repairs && is_undecodable_resource_error(&error) => Vec::new(),
+            candidates => candidates.map_err(AfterValidateError::Db)?,
+        };
+        if repairs {
+            return validate_undecodable_plugin_repair(
+                db,
+                state,
+                namespace,
+                &resource.id,
+                Some(resource),
+                &attach_candidates,
+            )
+            .await;
         }
 
         if resource.plugin_name == "mtls_auth"
@@ -5434,11 +5518,6 @@ impl AdminResource for PluginConfig {
             // instance is exempt (it no-ops on plaintext listeners).
             validate_spiffe_identity_candidate(db, namespace, resource).await?;
         }
-        // Validate the graph the write will produce, including the proxy
-        // association it attaches (issue #4611).
-        let attach_candidates = plugin_attach_proxy_candidates(db, namespace, resource)
-            .await
-            .map_err(AfterValidateError::Db)?;
         validate_plugin_graph_candidates(
             db,
             state,
@@ -5466,6 +5545,15 @@ impl AdminResource for PluginConfig {
         Ok(())
     }
 
+    async fn before_undecodable_delete(
+        db: &dyn DatabaseBackend,
+        state: &AdminState,
+        namespace: &str,
+        id: &str,
+    ) -> Result<(), AfterValidateError> {
+        validate_undecodable_plugin_repair(db, state, namespace, id, None, &[]).await
+    }
+
     async fn before_delete(
         db: &dyn DatabaseBackend,
         state: &AdminState,
@@ -5490,6 +5578,174 @@ impl AdminResource for PluginConfig {
         }
         Ok(())
     }
+}
+
+/// Validate the definition of a plugin config that defines or uses a log schema,
+/// for when the stored schemas cannot be read.
+///
+/// Stand-ins take the place of the schema that it names, and one of them has to
+/// suit it. An empty one suits every plugin, except one that needs a schema to
+/// keep its records short enough. So the other one omits every field, which some
+/// plugins refuse. The running configuration is no help: its schema with this
+/// name can belong to another namespace.
+async fn validate_log_schema_participant_alone(
+    state: &AdminState,
+    plugin: &PluginConfig,
+) -> Result<(), AfterValidateError> {
+    use crate::plugins::transaction_log_schema::MAX_SCHEMA_NAME_BYTES;
+    use crate::plugins::utils::log_schema::{SchemaCapabilities, SummaryType, fields};
+
+    let schema_ref = plugin.config.get("schema_ref").and_then(Value::as_str);
+    if let Some(name) = schema_ref
+        && !(1..=MAX_SCHEMA_NAME_BYTES).contains(&name.len())
+    {
+        return Err(AfterValidateError::BadRequest(vec![format!(
+            "Invalid plugin config: plugin {:?}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes",
+            plugin.plugin_name
+        )]));
+    }
+    let validate = async |schema: Value| {
+        let mut alone = GatewayConfig {
+            plugin_configs: vec![plugin.clone()],
+            ..Default::default()
+        };
+        if let Some(name) = schema_ref {
+            let mut stand_in = plugin.clone();
+            stand_in.plugin_name = "transaction_log_schema".to_string();
+            stand_in.scope = PluginScope::Global;
+            stand_in.config = json!({"schemas": {name: schema}});
+            alone.plugin_configs.push(stand_in);
+        }
+        let http_client = super::plugin_validation_http_client(state)
+            .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
+        validate_transaction_log_schema_graph_on_blocking_pool(
+            alone,
+            std::slice::from_ref(plugin),
+            http_client,
+        )
+        .await
+    };
+    let refused = match validate(json!({})).await {
+        Err(AfterValidateError::BadRequest(errors)) if schema_ref.is_some() => errors,
+        result => return result,
+    };
+    let omit: Vec<&str> = fields::fields_for(SummaryType::Both, SchemaCapabilities::BASE)
+        .iter()
+        .map(|field| field.name)
+        .collect();
+    match validate(json!({"summary_type": "both", "omit": omit})).await {
+        // The errors of the second stand-in can be about that one.
+        Err(AfterValidateError::BadRequest(_)) => Err(AfterValidateError::BadRequest(refused)),
+        result => result,
+    }
+}
+
+/// Check the namespace as it will be after the repair of the undecodable plugin
+/// config `id`: `replacement` replaces it and is attached to `attach_candidates`,
+/// or a `DELETE` removes it.
+///
+/// Nobody can tell what the damaged config was: a log schema that others
+/// reference, or an `mtls_auth` policy. So the checks that depend on the type
+/// of a removed config all apply. A check that cannot run because yet another
+/// stored resource is damaged is left out: the gateway cannot load the namespace
+/// anyway until that one is repaired too. The definition of the replacement is
+/// checked in any case. If it does not go together with the other resources, it
+/// can still block the repair of the other one.
+async fn validate_undecodable_plugin_repair(
+    db: &dyn DatabaseBackend,
+    state: &AdminState,
+    namespace: &str,
+    id: &str,
+    replacement: Option<&PluginConfig>,
+    attach_candidates: &[Proxy],
+) -> Result<(), AfterValidateError> {
+    let removed = replacement.is_none().then_some(id);
+    let written = replacement.map_or(&[][..], std::slice::from_ref);
+    // Whether the check could run.
+    let unless_damaged = |check: &str, result| match result {
+        Err(AfterValidateError::Db(error)) if is_undecodable_resource_error(&error) => {
+            tracing::warn!(
+                "Repairing a plugin config without a check of {check} in its namespace: {}",
+                crate::startup::sanitize_startup_cause(&error, &[])
+            );
+            Ok(false)
+        }
+        result => result.map(|()| true),
+    };
+    let invalid = |error: String| {
+        AfterValidateError::BadRequest(vec![format!("Invalid plugin config: {error}")])
+    };
+    // The caller validated the definition of every other plugin config.
+    let participant = replacement.filter(|plugin| {
+        crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+    });
+    if let Some(plugin) = participant {
+        super::validate_plugin_config_rules(plugin).map_err(invalid)?;
+    }
+    let schemas_checked = unless_damaged(
+        "log schema references",
+        validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await,
+    )?;
+    // A disabled one is not in the graph.
+    if let Some(plugin) = participant.filter(|plugin| plugin.enabled)
+        && !schemas_checked
+    {
+        validate_log_schema_participant_alone(state, plugin).await?;
+    }
+    match replacement.map(|plugin| plugin.plugin_name.as_str()) {
+        // Another damaged plugin config hides the graph, but not the proxies.
+        Some("mtls_auth" | "spiffe_identity") => {
+            let proxies = match db.load_namespace_proxies(namespace).await {
+                Err(error) if is_undecodable_resource_error(&error) => Vec::new(),
+                proxies => proxies.map_err(AfterValidateError::Db)?,
+            };
+            let proxies = GatewayConfig {
+                proxies,
+                ..Default::default()
+            };
+            overlay_plugin_graph_write(proxies, namespace, attach_candidates, written, None)
+                .validate_mtls_auth_compatibility()
+                .map_err(AfterValidateError::BadRequest)?;
+        }
+        // A damaged proxy does not hide a second global instance.
+        Some("api_chargeback") => {
+            unless_damaged(
+                "other `api_chargeback` plugin configs",
+                db.load_namespace_plugin_configs(namespace)
+                    .await
+                    .map_err(AfterValidateError::Db)
+                    .and_then(|plugins| {
+                        crate::plugins::api_chargeback::validate_composition(
+                            &overlay_plugin_graph_write(plugins, namespace, &[], written, None),
+                        )
+                        .map_err(AfterValidateError::BadRequest)
+                    }),
+            )?;
+        }
+        _ => {}
+    }
+    // Needs no consumers or upstreams.
+    unless_damaged(
+        "the TLS termination of stream proxies",
+        plugin_graph_admission_candidate(db, namespace, attach_candidates, written, removed)
+            .await
+            .map_err(AfterValidateError::Db)
+            .and_then(|graph| {
+                graph
+                    .validate_mtls_auth_compatibility()
+                    .map_err(AfterValidateError::BadRequest)
+            }),
+    )?;
+    unless_damaged(
+        "mTLS identities",
+        validate_mtls_auth_candidate(db, namespace, None, replacement, removed).await,
+    )?;
+    unless_damaged(
+        "the plugin chains",
+        validate_plugin_graph_candidates(db, state, namespace, attach_candidates, written, removed)
+            .await,
+    )?;
+    Ok(())
 }
 
 /// Check for an enabled Prometheus registry owner already persisted anywhere.
@@ -5574,6 +5830,7 @@ impl AdminResource for Proxy {
     }
 
     const RESOURCE_NAME: &'static str = "proxy";
+    const STORED_TYPE: &'static str = "proxy";
     const RESOURCE_LABEL: &'static str = "Proxy";
     const VALIDATION_ERROR_LABEL: &'static str = "proxy fields";
     const NOT_FOUND_MESSAGE: &'static str = "Proxy not found";
@@ -6159,9 +6416,16 @@ impl AdminResource for Proxy {
             match db.get_upstream(namespace, upstream_id).await {
                 Ok(Some(upstream)) => {
                     if let Some(owner_spec_id) = upstream.api_spec_id.as_deref() {
-                        let same_spec_proxy = existing
-                            .and_then(|proxy| proxy.api_spec_id.as_deref())
-                            == Some(owner_spec_id);
+                        let same_spec_proxy = match existing {
+                            Some(proxy) => proxy.api_spec_id.as_deref() == Some(owner_spec_id),
+                            // The stored proxy cannot be decoded, but its spec names it.
+                            None if repairs_undecodable_target(namespace) => db
+                                .get_api_spec_by_proxy(namespace, &resource.id)
+                                .await
+                                .map_err(AfterValidateError::Db)?
+                                .is_some_and(|spec| spec.id == owner_spec_id),
+                            None => false,
+                        };
                         if !same_spec_proxy {
                             return Err(AfterValidateError::BadRequest(vec![format!(
                                 "upstream_id '{}' is owned by api_spec '{}' and cannot be attached to proxy '{}'; create a hand-managed upstream or update the owning API spec",
@@ -6270,6 +6534,11 @@ impl AdminResource for Proxy {
                     resource.dispatch_kind.is_udp(),
                 )
                 .await
+                // The repair of an undecodable proxy does not know its stored
+                // port, but the running configuration does, and holds it.
+                && !(existing.is_none()
+                    && repairs_undecodable_target(namespace)
+                    && running_proxy_listens_on(state, resource, port))
             {
                 return Err(AfterValidateError::Response(Box::new(
                     super::json_response(
@@ -6340,6 +6609,7 @@ impl AdminResource for Consumer {
     }
 
     const RESOURCE_NAME: &'static str = "consumer";
+    const STORED_TYPE: &'static str = "consumer";
     const RESOURCE_LABEL: &'static str = "Consumer";
     const VALIDATION_ERROR_LABEL: &'static str = "consumer fields";
     const NOT_FOUND_MESSAGE: &'static str = "Consumer not found";
@@ -6931,37 +7201,52 @@ async fn handle_write<R: AdminResource>(
         WriteAction::Create => None,
         WriteAction::Update { id } => Some(id),
     };
-    match R::check_uniqueness(db, namespace, &resource, exclude_id).await {
-        Ok(Some(message)) => {
-            return Ok(super::json_response(
-                StatusCode::CONFLICT,
-                &json!({"error": message}),
-            ));
+    let admission = async {
+        match R::check_uniqueness(db, namespace, &resource, exclude_id).await {
+            Ok(Some(message)) => {
+                return Err(super::json_response(
+                    StatusCode::CONFLICT,
+                    &json!({"error": message}),
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => return Err(R::map_precheck_db_error(&error)),
         }
-        Ok(None) => {}
-        Err(error) => return Ok(R::map_precheck_db_error(&error)),
-    }
 
-    if let Err(error) = R::after_validate(
-        db,
-        state,
-        namespace,
-        &resource,
-        existing.as_ref(),
-        &validation_ctx,
-    )
-    .await
-    {
-        return Ok(map_after_validate_error::<R>(error));
-    }
+        R::after_validate(
+            db,
+            state,
+            namespace,
+            &resource,
+            existing.as_ref(),
+            &validation_ctx,
+        )
+        .await
+        .map_err(map_after_validate_error::<R>)?;
 
-    // Caller-supplied state precondition, still under the admission lease
-    // this write commits under (forge-ops #569).
-    if matches!(action, WriteAction::Update { .. })
-        && let Err(error) =
-            R::check_update_precondition(db, namespace, &resource, &update_query).await
-    {
-        return Ok(map_after_validate_error::<R>(error));
+        // Caller-supplied state precondition, still under the admission lease
+        // this write commits under (forge-ops #569).
+        if matches!(action, WriteAction::Update { .. }) {
+            R::check_update_precondition(db, namespace, &resource, &update_query)
+                .await
+                .map_err(map_after_validate_error::<R>)?;
+        }
+        Ok(())
+    };
+    let admitted = if undecodable_update_repair {
+        // The checks read the namespace, and the damaged resource that this
+        // PUT replaces must not fail them (issue #8520).
+        let target = UndecodableTarget {
+            resource_type: R::STORED_TYPE,
+            namespace: namespace.to_string(),
+            id: resource.id().to_string(),
+        };
+        without_undecodable_target(target, admission).await
+    } else {
+        admission.await
+    };
+    if let Err(response) = admitted {
+        return Ok(response);
     }
 
     if let Err(error) = resource.prepare_for_write() {

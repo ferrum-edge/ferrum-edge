@@ -564,7 +564,7 @@ authenticated `/health` and `/metrics` expose the process-static bounded phase
 and reason needed for node-local repair while HBONE/TCP control remains
 diagnosable.
 
-In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or by typed SQL row decoding** (a reachable backend served an undecodable row — e.g. malformed JSON in a column) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows (backup bootstrap is not eligible), matching the non-transient decode policy.
+In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or because a stored row or document cannot be decoded** (a reachable backend served damaged data — e.g. malformed JSON in a SQL column or invalid BSON in MongoDB; see [Repairing a stored resource](#repairing-a-stored-resource-that-cannot-be-decoded)) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows and documents (backup bootstrap is not eligible), matching the non-transient decode policy.
 
 While `admin_writes_enabled` is false because a database poll failed, every config-database mutation (CRUD, API specs, `POST /batch`, `POST /restore`) is refused before its handler runs with `503 {"error": "Database is currently unavailable — admin API is temporarily read-only", "failure_class": "connectivity"}`. Nothing was written; retry once a poll succeeds. `failure_class` is the same retryable class restore uses for its own connectivity aborts ([admin_backup_restore.md](admin_backup_restore.md)).
 
@@ -991,6 +991,61 @@ pauses admin writes fleet-wide. Nodes without
 a store (file and data-plane modes) check only their own configuration, and
 no node can see another process's environment, so a record named only by
 another gateway's `FERRUM_*` TLS settings is not protected by this check.
+
+## Repairing a stored resource that cannot be decoded
+
+A direct change in the database can leave a proxy, consumer, upstream or plugin
+config that the gateway cannot decode: malformed JSON in a SQL column, a field of
+the wrong type, or a MongoDB document that is not valid BSON. The gateway then
+keeps its last good configuration and reports `config_rejected`, and answers that
+need the resource return an error, in most cases one that names it.
+
+Repair it with an ordinary `PUT` or `DELETE` of its id. Neither needs the damaged
+content: the `PUT` body replaces the resource completely, and the checks before
+the write ignore the stored version. So send the whole resource, also the `labels`
+and, for a proxy, the `plugins`, which an ordinary `PUT` keeps when they are
+omitted. Without `plugins`, the repaired proxy has no plugin config attached, also
+no authentication plugin. A plugin config needs its
+[`expected_proxy_ids`](#plugin-config-association-precondition-expected_proxy_ids),
+as for every write.
+
+- The write is refused, as for an intact resource, if something still refers to
+  what it takes away: a plugin config that uses a log schema, or an
+  `access_control` that names the consumer. For a `DELETE`, only its
+  `allowed_consumers` counts. For a `PUT` with another `username`, its
+  `disallowed_consumers` counts too. On MongoDB, an entry with the id or the
+  `custom_id` of a damaged consumer also counts, because the stored username may
+  not be the original one.
+- Other resources are still read where a check needs them. With a policy that is
+  checked against the whole namespace, such as `mtls_auth` with
+  `cert_field: san_dns`, two damaged consumers block each other's repair and the
+  removal of the policy, and so do two damaged plugin configs. Then repair one of
+  them in the database.
+- A damaged `mtls_auth`, `tcp_connection_throttle` or `udp_rate_limiting` plugin
+  config can block other repairs, because nobody can tell whether it is a policy
+  that they have to follow. Repair it first. Two of them can block each other;
+  then repair one of them in the database.
+- Without such a policy, the repair of a plugin config goes on beside another
+  damaged resource. It leaves out the checks that cannot read everything they
+  need, and the gateway logs a warning for each
+  (`Repairing a plugin config without a check of ...`). Something may then
+  still refer to what the repair took away, such as a log schema, or the new
+  plugin config may not go together with the others, which can block the next
+  repair. So write back what was stored before where you can, and look after the
+  last repair whether the gateway still reports `config_rejected`.
+- Until the last damaged resource is repaired, a repair can answer `503` with
+  `"applied": false`. It is stored then, but the gateway cannot load the
+  configuration yet.
+- On MongoDB, some damage has to be repaired in the database: a namespace record
+  or a gateway trust bundle that cannot be decoded, and a document whose `_id` is
+  not `<namespace>:<id>`.
+- On MongoDB, an upstream or plugin config whose ownership tag (`api_spec_id`) is
+  an empty string, or neither a string nor `null`, can only be deleted. A `PUT`
+  is refused, because it would take the resource away from its API spec.
+- On standalone MongoDB, `DELETE` answers `501` for a proxy with any stored
+  ownership tag, also a damaged one. Repair the proxy with `PUT` first: that
+  takes the tag from the API spec that owns the proxy, or removes it. A proxy
+  that an API spec owns still cannot be deleted there.
 
 ## Cached-config read fallback
 
@@ -1739,8 +1794,10 @@ The one exception is `labels`: an omitted key keeps the stored labels, and
 `"labels": {}` clears them (see
 [Resource labels](#resource-labels-and-application-attribution)).
 
-A `PUT` that repairs a stored upstream or consumer which can no longer be decoded
-does not keep omitted `labels`. Send them explicitly in that case.
+A `PUT` that [repairs a stored resource](#repairing-a-stored-resource-that-cannot-be-decoded)
+which can no longer be decoded keeps nothing that it omits. Send `labels`
+explicitly in that case and, for a proxy, `plugins` too: an omitted `plugins`
+then detaches every plugin config, including an authentication plugin.
 
 A secret that the caller's own read masks is **not** an exception: a `PUT` that
 omits the field clears the stored secret. Only sending the placeholder back is
