@@ -2644,6 +2644,13 @@ pub(crate) fn route_key_groups(keys: &[RouteKey]) -> Vec<(BTreeSet<u16>, BTreeSe
     groups
 }
 
+/// A stored proxy that routes to a named subset of an upstream.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProxySubsetReference {
+    pub proxy_id: String,
+    pub subset: String,
+}
+
 /// Unified database backend trait.
 ///
 /// This trait defines all operations needed by the admin API, operating modes,
@@ -3170,6 +3177,19 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         namespace: &str,
         ids: &[String],
     ) -> Result<Vec<Upstream>, anyhow::Error>;
+    /// The proxies of `namespace` that name `upstream_id` together with a
+    /// subset, ordered by proxy id. The upstream need not exist.
+    ///
+    /// The database looks the proxies up by `upstream_id`, so the cost follows
+    /// the number of proxies that name the upstream, with or without a subset,
+    /// and not the size of the namespace. Only the id and subset of a match are
+    /// read, so another proxy that cannot be decoded does not fail the query. It
+    /// guards a write, so it reads the authoritative primary.
+    async fn list_proxy_subset_references(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> Result<Vec<ProxySubsetReference>, anyhow::Error>;
     async fn cleanup_orphaned_upstream(
         &self,
         namespace: &str,
