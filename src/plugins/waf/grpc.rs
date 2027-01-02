@@ -137,6 +137,34 @@ impl GrpcMessages<'_> {
     }
 }
 
+/// The charge for the decoded transport of one gRPC-Web text body.
+pub(super) struct DecodeCharge {
+    budget: BudgetRef<'static>,
+    held: ResponseBufferReservation,
+}
+
+impl DecodeCharge {
+    pub(super) fn new(budget: BudgetRef<'static>) -> Self {
+        Self {
+            budget,
+            held: ResponseBufferReservation::new(),
+        }
+    }
+
+    /// Take the room for the decode of `body` ahead of it, so that nothing else
+    /// can take it before the decode runs. `false` means there is none. A body
+    /// that needs no decode needs no room.
+    pub(super) fn reserve(&mut self, body: &[u8], content_type: Option<&str>) -> bool {
+        !content_type.is_some_and(crate::plugins::grpc_web::is_grpc_web_text)
+            || self.cover(body.len())
+    }
+
+    /// Base64 decodes to at most three quarters of its input.
+    fn cover(&mut self, encoded: usize) -> bool {
+        self.held.reserve_in(self.budget, encoded / 4 * 3)
+    }
+}
+
 /// Split a framed gRPC / gRPC-Web body into its message payloads.
 ///
 /// Returns `None` only when `content_type` is not a framed gRPC media type.
@@ -146,7 +174,7 @@ impl GrpcMessages<'_> {
 /// `max_scan_bytes`, so a frame (or base64 group) running into the end of it
 /// is a scan-window boundary rather than a client defect.
 ///
-/// A gRPC-Web text body's decoded transport is charged to `budget` before it is
+/// A gRPC-Web text body's decoded transport is added to `decode` before it is
 /// allocated and stays charged for as long as the returned messages live (the
 /// scan can yield in between). A refused charge decodes nothing and reports
 /// [`GrpcUninspectable::DecodeCapacity`].
@@ -154,7 +182,7 @@ pub(super) fn split_messages<'a>(
     body: &'a [u8],
     content_type: Option<&str>,
     truncated: bool,
-    budget: BudgetRef<'_>,
+    mut decode: DecodeCharge,
 ) -> Option<GrpcMessages<'a>> {
     let content_type = content_type?;
     if !crate::plugins::utils::body_transform::is_framed_grpc_content_type(content_type) {
@@ -162,7 +190,6 @@ pub(super) fn split_messages<'a>(
     }
     let grpc_web = crate::plugins::grpc_web::is_grpc_web_content_type(content_type);
     let text = crate::plugins::grpc_web::is_grpc_web_text(content_type);
-    let mut decode_charge = ResponseBufferReservation::new();
     let source: Cow<'a, [u8]> = if text {
         // A retained prefix may end inside a 4-character base64 group; only
         // whole groups are decodable, and the cut group is past the window.
@@ -172,11 +199,10 @@ pub(super) fn split_messages<'a>(
         } else {
             body
         };
-        // Base64 decodes to at most three quarters of its input.
-        if !decode_charge.reserve_in(budget, encoded.len() / 4 * 3) {
+        if !decode.cover(encoded.len()) {
             return Some(GrpcMessages {
                 source: Cow::Borrowed(&[]),
-                _decode_charge: decode_charge,
+                _decode_charge: decode.held,
                 messages: Vec::new(),
                 uninspectable: Some(GrpcUninspectable::DecodeCapacity),
                 text,
@@ -188,7 +214,7 @@ pub(super) fn split_messages<'a>(
             None => {
                 return Some(GrpcMessages {
                     source: Cow::Borrowed(&[]),
-                    _decode_charge: decode_charge,
+                    _decode_charge: decode.held,
                     messages: Vec::new(),
                     uninspectable: Some(GrpcUninspectable::MalformedFraming),
                     text,
@@ -201,7 +227,7 @@ pub(super) fn split_messages<'a>(
     let (messages, uninspectable) = frame_ranges(&source, grpc_web, truncated);
     Some(GrpcMessages {
         source,
-        _decode_charge: decode_charge,
+        _decode_charge: decode.held,
         messages,
         uninspectable,
         text,

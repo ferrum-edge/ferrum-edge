@@ -1022,6 +1022,8 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
     // built so the first relay already observes the derived value; only
     // `EnvConfig` knows how much of the pool the relay path may claim.
     proxy::tcp_proxy::initialize_io_uring_splice_limit(env_config.blocking_threads);
+    // WAF scans of large bodies draw from that pool too (issue #8489).
+    plugins::waf::initialize_scan_slots(env_config.blocking_threads);
     let rt = match rt_builder.build() {
         Ok(rt) => rt,
         Err(e) => {

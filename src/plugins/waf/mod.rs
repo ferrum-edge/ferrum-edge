@@ -22,6 +22,7 @@ mod exemptions;
 mod grpc;
 mod json_doc;
 mod normalize;
+mod offload;
 pub(crate) use normalize::html_entity_decode;
 mod rules;
 mod scan;
@@ -32,11 +33,11 @@ mod xml_text;
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use self::config_values::{
     optional_bool, optional_string, optional_string_vec, optional_u8, optional_u16, optional_u64,
@@ -44,11 +45,15 @@ use self::config_values::{
 };
 use self::defaults::default_rules;
 use self::exemptions::CompiledExemptions;
+use self::grpc::DecodeCharge;
+use self::offload::ScanFailed;
 use self::rules::{
     CompiledRule, CompiledRules, ParanoiaLevels, RuleAction, RuleHit, RuleTarget, Severity,
     WafRule, compile_rules, parse_custom_rule, parse_rule_action, parse_rule_overrides,
 };
-use self::scan::{BodyExtent, ScanOutcome};
+use self::scan::{
+    HttpBody, HttpBodyScan, RuleVerdicts, ScanBudget, ScanEngine, ScanOutcome, ScanSubject,
+};
 use self::stream::{
     StreamWafConfig, TLS_CLIENT_HELLO_MIN_PREFIX, looks_like_tls_client_hello, parse_stream_config,
 };
@@ -63,7 +68,7 @@ use super::{
     WebSocketFrameDirection,
 };
 use crate::config::types::BackendScheme;
-use crate::proxy::response_buffer_budget::BudgetRef;
+use crate::proxy::response_buffer_budget::{BudgetRef, charged_copy};
 use crate::util::unknown_keys::reject_unknown_keys;
 
 /// Exhaustive top-level WAF config keys. Unknown properties are rejected before
@@ -221,7 +226,6 @@ struct WafConfig {
     body_content_types: Vec<String>,
     inspect_multipart: bool,
     inspect_binary_body: bool,
-    disallowed_methods: Vec<String>,
     reject_status_code: u16,
     reject_content_type: String,
     reject_body: String,
@@ -265,9 +269,7 @@ struct SpecialRuleIndices {
 #[derive(Debug)]
 pub struct Waf {
     config: WafConfig,
-    compiled: CompiledRules,
-    exemptions: CompiledExemptions,
-    specials: SpecialRuleIndices,
+    engine: Arc<ScanEngine>,
     active: bool,
     /// Optional raw-stream (TCP/UDP) inspection. `None` keeps the plugin
     /// HTTP-only and untouched.
@@ -284,11 +286,28 @@ pub struct Waf {
     /// `global_exemptions.header_present` names. Their values are shared
     /// secrets, so diagnostics and policy calls must never see them.
     request_headers_to_redact: Vec<String>,
-    /// Budget a gRPC-Web text body's decode is charged to. `None` in
-    /// production: request bodies charge the request-decode budget and
-    /// response bodies the retained-response budget. Tests bind an isolated
-    /// budget.
-    grpc_decode_budget: Option<BudgetRef<'static>>,
+    /// Budget for a gRPC-Web text body's decode and for the copy of a body that
+    /// another thread scans. `None` in production, see
+    /// [`Self::grpc_decode_budget`] and [`Self::scan_copy_budget`]. Tests bind an
+    /// isolated budget.
+    test_body_budget: Option<BudgetRef<'static>>,
+}
+
+/// Size the off-worker body scans from the configured blocking pool. Called once
+/// at startup, before a listener is bound.
+pub fn initialize_scan_slots(blocking_threads: Option<usize>) {
+    offload::initialize(blocking_threads);
+}
+
+/// Run `future` with its own scan slots. Not a production API: external tests
+/// use it to hold every slot, or to close them, which fails a scan.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn with_scan_slots_for_test<F: Future>(
+    slots: Arc<tokio::sync::Semaphore>,
+    future: F,
+) -> F::Output {
+    offload::with_test_slots(slots, future).await
 }
 
 static NEXT_WAF_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -330,15 +349,17 @@ fn grpc_decode_capacity_refusal(
 
 impl Waf {
     fn body_encoding_specials_active(&self) -> bool {
-        self.specials.encoding.is_some() || self.specials.overlong_utf8.is_some()
+        self.engine.specials.encoding.is_some() || self.engine.specials.overlong_utf8.is_some()
     }
 
     fn has_enforcing_response_header_policy(&self) -> bool {
-        if self.config.mode != GlobalMode::Enforce || !self.compiled.response_header_rules_active {
+        if self.config.mode != GlobalMode::Enforce
+            || !self.engine.compiled.response_header_rules_active
+        {
             return false;
         }
         let scoring_enabled = self.config.scoring.is_some();
-        self.compiled.rules.iter().any(|rule| {
+        self.engine.compiled.rules.iter().any(|rule| {
             matches!(&rule.target, self::rules::RuleTarget::ResponseHeaders)
                 && !rule.detection_only
                 && (scoring_enabled || rule.action == RuleAction::Enforce)
@@ -355,36 +376,42 @@ impl Waf {
     /// protection-mechanism failure or merely a lost observation.
     fn has_enforcing_body_policy(&self, direction: BodyDirection, ctx: &RequestContext) -> bool {
         if self.config.mode != GlobalMode::Enforce
-            || self.exemptions.suppresses_rule_for_request(ctx)
+            || self.engine.exemptions.suppresses_rule_for_request(ctx)
         {
             return false;
         }
         let scoring = self.config.scoring.as_ref();
-        let encoding = self.specials.encoding;
-        let overlong_utf8 = self.specials.overlong_utf8;
-        self.compiled.rules.iter().enumerate().any(|(index, rule)| {
-            if !rule.matches_conditions(ctx) {
-                return false;
-            }
-            let reads_body = match direction {
-                BodyDirection::Request => matches!(
-                    rule.target,
-                    self::rules::RuleTarget::BodyText | self::rules::RuleTarget::BodyJsonPath(_)
-                ),
-                BodyDirection::Response => {
-                    matches!(rule.target, self::rules::RuleTarget::ResponseBody)
+        let encoding = self.engine.specials.encoding;
+        let overlong_utf8 = self.engine.specials.overlong_utf8;
+        self.engine
+            .compiled
+            .rules
+            .iter()
+            .enumerate()
+            .any(|(index, rule)| {
+                if !rule.matches_conditions(ctx) {
+                    return false;
                 }
-            };
-            let reads_direction =
-                reads_body || encoding == Some(index) || overlong_utf8 == Some(index);
-            // A rule that neither enforces nor adds to the anomaly score can
-            // never refuse this body, so it does not make the body policy
-            // enforcing even when scoring is on.
-            reads_direction
-                && !rule.detection_only
-                && (rule.action == RuleAction::Enforce
-                    || scoring.is_some_and(|scoring| scoring.contribution(rule) > 0))
-        })
+                let reads_body = match direction {
+                    BodyDirection::Request => matches!(
+                        rule.target,
+                        self::rules::RuleTarget::BodyText
+                            | self::rules::RuleTarget::BodyJsonPath(_)
+                    ),
+                    BodyDirection::Response => {
+                        matches!(rule.target, self::rules::RuleTarget::ResponseBody)
+                    }
+                };
+                let reads_direction =
+                    reads_body || encoding == Some(index) || overlong_utf8 == Some(index);
+                // A rule that neither enforces nor adds to the anomaly score can
+                // never refuse this body, so it does not make the body policy
+                // enforcing even when scoring is on.
+                reads_direction
+                    && !rule.detection_only
+                    && (rule.action == RuleAction::Enforce
+                        || scoring.is_some_and(|scoring| scoring.contribution(rule) > 0))
+            })
     }
 
     fn has_enforcing_response_body_policy(&self, ctx: &RequestContext) -> bool {
@@ -402,7 +429,8 @@ impl Waf {
     /// honor the same exemption so one request is never trusted by one
     /// disposition and refused by its stricter sibling.
     fn strict_block_applies(&self, ctx: &RequestContext) -> bool {
-        self.config.mode == GlobalMode::Enforce && !self.exemptions.suppresses_rule_for_request(ctx)
+        self.config.mode == GlobalMode::Enforce
+            && !self.engine.exemptions.suppresses_rule_for_request(ctx)
     }
 
     fn handle_unbounded_response_stream(&self, ctx: &mut RequestContext) -> PluginResult {
@@ -645,11 +673,6 @@ impl Waf {
                 .collect(),
             inspect_multipart,
             inspect_binary_body,
-            disallowed_methods: optional_string_vec(object, "disallowed_methods")?
-                .unwrap_or_default()
-                .into_iter()
-                .map(|method| method.to_ascii_uppercase())
-                .collect(),
             reject_status_code: optional_u16(object, "reject_status_code")?.unwrap_or(403),
             reject_content_type: optional_string(object, "reject_content_type")?
                 .unwrap_or_else(|| "application/json".to_string()),
@@ -694,9 +717,16 @@ impl Waf {
         let request_headers_to_redact = exemptions.header_present_names();
         Ok(Self {
             config,
-            compiled,
-            exemptions,
-            specials,
+            engine: Arc::new(ScanEngine {
+                compiled,
+                exemptions,
+                specials,
+                disallowed_methods: optional_string_vec(object, "disallowed_methods")?
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|method| method.to_ascii_uppercase())
+                    .collect(),
+            }),
             active,
             stream,
             supported_protocols,
@@ -704,26 +734,34 @@ impl Waf {
             identity,
             score_metadata_key,
             request_headers_to_redact,
-            grpc_decode_budget: None,
+            test_body_budget: None,
         })
     }
 
     /// Charge this instance's gRPC-Web text decodes, in both directions, to
     /// `budget`. Test-only binding.
     #[doc(hidden)]
-    pub(crate) fn bind_grpc_decode_budget_for_test(&mut self, budget: BudgetRef<'static>) {
-        self.grpc_decode_budget = Some(budget);
+    pub(crate) fn bind_body_budget_for_test(&mut self, budget: BudgetRef<'static>) {
+        self.test_body_budget = Some(budget);
     }
 
     fn grpc_decode_budget(&self, direction: BodyDirection) -> BudgetRef<'static> {
-        self.grpc_decode_budget.unwrap_or(match direction {
+        self.test_body_budget.unwrap_or(match direction {
             BodyDirection::Request => BudgetRef::request_decode(),
             BodyDirection::Response => BudgetRef::global(),
         })
     }
 
+    /// The copy of a body counts against the budget of the body itself.
+    fn scan_copy_budget(&self, direction: BodyDirection) -> BudgetRef<'static> {
+        self.test_body_budget.unwrap_or(match direction {
+            BodyDirection::Request => BudgetRef::request_buffer(),
+            BodyDirection::Response => BudgetRef::global(),
+        })
+    }
+
     fn request_is_exempt(&self, ctx: &RequestContext) -> bool {
-        self.exemptions.request_short_circuits(ctx)
+        self.engine.exemptions.request_short_circuits(ctx)
     }
 
     /// Whether a body carrying this `Content-Type` is inside the configured
@@ -861,7 +899,7 @@ impl Waf {
     fn unlisted_content_type_policy_applies(&self, ctx: &RequestContext) -> bool {
         self.config.on_unlisted_content_type != UnlistedContentTypeAction::Allow
             && self.requires_request_body_buffering()
-            && !self.exemptions.request_short_circuits(ctx)
+            && !self.engine.exemptions.request_short_circuits(ctx)
     }
 
     /// Whether a non-empty unlisted body would be REFUSED on this request, as
@@ -1080,9 +1118,9 @@ impl Waf {
         &self,
         ctx: &mut RequestContext,
         direction: BodyDirection,
-        grpc_messages: Option<&grpc::GrpcMessages<'_>>,
+        uninspectable: Option<grpc::GrpcUninspectable>,
     ) -> Option<PluginResult> {
-        let reason = grpc_messages?.uninspectable()?;
+        let reason = uninspectable?;
         if reason != grpc::GrpcUninspectable::DecodeCapacity {
             return None;
         }
@@ -1103,13 +1141,13 @@ impl Waf {
         &self,
         ctx: &mut RequestContext,
         direction: BodyDirection,
-        grpc_messages: Option<&grpc::GrpcMessages<'_>>,
+        uninspectable: Option<grpc::GrpcUninspectable>,
         result: PluginResult,
     ) -> PluginResult {
         if !matches!(result, PluginResult::Continue) {
             return result;
         }
-        match grpc_messages.and_then(|messages| messages.uninspectable()) {
+        match uninspectable {
             Some(reason) => match self.decide_uninspectable_grpc_body(ctx, direction, reason) {
                 Ok(()) => result,
                 Err(refusal) => refusal,
@@ -1118,61 +1156,94 @@ impl Waf {
         }
     }
 
-    /// Run the body/message scan under the scan budget.
-    ///
-    /// The budget is POST-HOC ONLY: the scan always runs, and an over-budget
-    /// scan is flagged `timed_out` so `on_scan_timeout` decides what to do with
-    /// a CLEAN result. Hits are never discarded, so an enforcing rule that
-    /// matched still rejects.
-    ///
-    /// This deliberately does not bail out before the scan (issue #5528). It
-    /// used to: the pre-scan `elapsed() >= budget` check meant that when the
-    /// scheduler alone took longer than `scan_budget_ms` to re-poll the task
-    /// after the yield below, the body was never inspected at all and the
-    /// then-default fail-open timeout forwarded it. Scheduler latency is
-    /// attacker-influenceable with a cheap request flood, so that turned a
-    /// wall-clock deadline into an on-demand way to retire an enforcing body
-    /// rule. The scan is already cost-bounded without it: Rust's regex crate
-    /// guarantees O(n) matching and the input is capped by `max_scan_bytes`, so
-    /// execution time is bounded by O(active_rules × max_scan_bytes) with no
-    /// pathological backtracking.
-    ///
-    /// The clock starts AFTER the fairness yield, so the budget measures the
-    /// scan's own cost and never the scheduler's re-poll delay. That delay is
-    /// attacker-influenceable with a cheap request flood, and `scan_budget_ms`
-    /// is the operator's sizing knob for `O(active_rules × max_scan_bytes)` —
-    /// the only term they can actually size.
-    #[cfg(test)]
-    async fn run_body_scan_with_budget<F>(&self, scan: F) -> ScanOutcome
-    where
-        F: FnOnce() -> ScanOutcome,
-    {
-        self.run_body_scan_with_budget_for_len(usize::MAX, scan)
-            .await
+    fn scan_budget(&self) -> ScanBudget {
+        ScanBudget::from_millis(self.config.scan_budget_ms)
     }
 
-    async fn run_body_scan_with_budget_for_len<F>(&self, body_len: usize, scan: F) -> ScanOutcome
-    where
-        F: FnOnce() -> ScanOutcome,
-    {
-        // Only yield cooperatively before scanning large bodies (>= 16 KiB).
-        // Unconditional `yield_now()` on small JSON/WebSocket payloads forces a
-        // full Tokio scheduler park/reschedule round-trip on every request even
-        // when the scan itself finishes in single-digit microseconds.
-        const BODY_SCAN_YIELD_THRESHOLD_BYTES: usize = 16 * 1024;
-
-        if self.config.scan_budget_ms == 0 {
-            return scan();
+    /// Scan one HTTP body, on the blocking pool when it is large (see
+    /// [`offload`]).
+    ///
+    /// `shared` is the buffer that `body.bytes` is the start of, if the caller
+    /// has it in shared form. Otherwise a scan on another thread needs a copy. It
+    /// is made only with a scan slot in hand, so the copies never hold more than
+    /// `max_scan_bytes` for each slot, and it is charged to the budget of buffered
+    /// bodies until the scan ends. The room for a gRPC-Web text decode is taken
+    /// first, because the scan needs it on either thread. If a budget has no room
+    /// for one of them, the scan runs in place.
+    async fn scan_http_body(
+        &self,
+        ctx: &RequestContext,
+        body: HttpBody<'_>,
+        shared: Option<&Bytes>,
+    ) -> Result<HttpBodyScan, ScanFailed> {
+        let decode_budget = self.grpc_decode_budget(body.direction);
+        let scan_budget = self.scan_budget();
+        let mut decode = DecodeCharge::new(decode_budget);
+        let scan_in_place = |decode| {
+            let subject = ScanSubject::Http(ctx);
+            self.engine
+                .scan_http_body(subject, body, decode, scan_budget)
+        };
+        if !offload::applies(body.bytes.len()) {
+            return Ok(scan_in_place(decode));
         }
-        if body_len >= BODY_SCAN_YIELD_THRESHOLD_BYTES {
+        let slot = offload::slot().await?;
+        let bytes = if !decode.reserve(body.bytes, body.content_type) {
+            None
+        } else if let Some(shared) = shared {
+            Some(shared.slice_ref(body.bytes))
+        } else {
+            charged_copy(self.scan_copy_budget(body.direction), body.bytes)
+        };
+        let Some(bytes) = bytes else {
+            // The other requests of this worker get a turn before the long scan,
+            // which keeps the slot and the room for the decode like any other.
             tokio::task::yield_now().await;
+            return Ok(scan_in_place(decode));
+        };
+        let engine = Arc::clone(&self.engine);
+        let verdicts = RuleVerdicts::of_request(&engine, ctx);
+        let content_type = body.content_type.map(str::to_owned);
+        let (direction, truncated) = (body.direction, body.truncated);
+        offload::run(slot, move || {
+            let body = HttpBody {
+                direction,
+                bytes: &bytes,
+                content_type: content_type.as_deref(),
+                truncated,
+            };
+            let subject = ScanSubject::Resolved(&verdicts);
+            engine.scan_http_body(subject, body, decode, scan_budget)
+        })
+        .await
+    }
+
+    /// Refuse a body whose scan did not run to completion. Nothing is known about
+    /// the body, so no mode or disposition lets it pass.
+    fn refuse_unscanned_body(
+        &self,
+        ctx: &mut RequestContext,
+        direction: BodyDirection,
+    ) -> PluginResult {
+        if self.config.log_to_metadata {
+            ctx.set_waf_metadata("waf.body_uninspected", "scan_failed");
+            ctx.set_waf_metadata(
+                "waf.body_uninspected_target",
+                direction.as_metadata_target(),
+            );
+            ctx.set_waf_metadata("waf.action", "blocked");
+            ctx.set_waf_metadata_if_absent("waf.block_reason", "scan_failed");
         }
-        let start = std::time::Instant::now();
-        let mut outcome = scan();
-        if start.elapsed() >= Duration::from_millis(self.config.scan_budget_ms) {
-            outcome.timed_out = true;
+        warn_sampled!(
+            target: "waf",
+            body_target = %direction.as_metadata_target(),
+            "WAF refused a body: its scan did not complete"
+        );
+        PluginResult::Reject {
+            status_code: 503,
+            body: r#"{"error":"Service Unavailable"}"#.to_string(),
+            headers: HashMap::from([("content-type".to_string(), "application/json".to_string())]),
         }
-        outcome
     }
 
     /// Run a synchronous (header/query/path/response-header) scan under the
@@ -1183,15 +1254,7 @@ impl Waf {
     where
         F: FnOnce() -> ScanOutcome,
     {
-        if self.config.scan_budget_ms == 0 {
-            return scan();
-        }
-        let start = std::time::Instant::now();
-        let mut outcome = scan();
-        if start.elapsed() >= Duration::from_millis(self.config.scan_budget_ms) {
-            outcome.timed_out = true;
-        }
-        outcome
+        self.scan_budget().time(scan)
     }
 
     /// Turn one scan outcome into this instance's decision for `phase`.
@@ -1447,14 +1510,14 @@ impl Waf {
     /// operator can measure what raising `paranoia_level` would flag before
     /// doing it.
     fn record_detection_hits(&self, ctx: &mut RequestContext, outcome: &mut ScanOutcome) {
-        if !self.compiled.detection_rules_active {
+        if !self.engine.compiled.detection_rules_active {
             return;
         }
         let mut detection_ids: Vec<&str> = Vec::new();
         {
             let observer: &RequestContext = ctx;
             outcome.hits.retain(|hit| {
-                let rule = &self.compiled.rules[hit.rule_index];
+                let rule = &self.engine.compiled.rules[hit.rule_index];
                 if !rule.detection_only {
                     return true;
                 }
@@ -1495,7 +1558,7 @@ impl Waf {
         let mut targets = Vec::with_capacity(outcome.hits.len());
         let mut phase_score: u32 = 0;
         for hit in &outcome.hits {
-            let rule = &self.compiled.rules[hit.rule_index];
+            let rule = &self.engine.compiled.rules[hit.rule_index];
             highest = highest.max(rule.severity);
             rule_ids.push(rule.id.as_str());
             if !targets.contains(&hit.target_name) {
@@ -1639,7 +1702,7 @@ impl Waf {
     /// `on_scan_timeout` for a scan that completed over budget without a
     /// confirmed blocking hit.
     ///
-    /// The scan itself always ran (`run_body_scan_with_budget` /
+    /// The scan itself always ran (`scan_http_body` /
     /// `run_cheap_with_budget` are both post-hoc), so this decides only the
     /// CLEAN-but-late case — the WAF inspected the surface end to end and
     /// nothing matched. `enforces` is the caller's answer to "could this surface
@@ -1652,7 +1715,7 @@ impl Waf {
             // `global_exemptions.header_present` secret suppresses every rule
             // and every other refusing disposition, so a clean but late scan
             // of its request is not refused either.
-            TimeoutAction::Block => !self.exemptions.suppresses_rule_for_request(ctx),
+            TimeoutAction::Block => !self.engine.exemptions.suppresses_rule_for_request(ctx),
             TimeoutAction::FailClosed => enforces,
             TimeoutAction::Allow | TimeoutAction::LogAndAllow => false,
         };
@@ -1690,7 +1753,7 @@ impl Waf {
         if !self.config.log_to_stdout {
             return;
         }
-        let rule = &self.compiled.rules[hit.rule_index];
+        let rule = &self.engine.compiled.rules[hit.rule_index];
         let globally_enforcing = self.config.mode == GlobalMode::Enforce;
         warn_sampled!(
             target: "waf",
@@ -1741,7 +1804,7 @@ impl Waf {
         body: &[u8],
     ) -> bool {
         self.requires_request_body_buffering()
-            && !self.exemptions.request_short_circuits(ctx)
+            && !self.engine.exemptions.request_short_circuits(ctx)
             && self.request_body_is_governed(ctx, body)
             && self.request_body_eligible_for_scan(headers.get("content-type").map(String::as_str))
     }
@@ -1830,8 +1893,8 @@ impl Waf {
     fn response_header_policy_applies(&self, ctx: &RequestContext) -> bool {
         self.active
             && self.config.response_inspection
-            && self.compiled.response_header_rules_active
-            && !self.exemptions.request_short_circuits(ctx)
+            && self.engine.compiled.response_header_rules_active
+            && !self.engine.exemptions.request_short_circuits(ctx)
     }
 }
 
@@ -2239,14 +2302,14 @@ impl Plugin for Waf {
         }
         if !self.active
             || !self.config.request_inspection
-            || !self.compiled.request_cheap_rules_active
+            || !self.engine.compiled.request_cheap_rules_active
         {
             return PluginResult::Continue;
         }
         if self.request_is_exempt(ctx) {
             return PluginResult::Continue;
         }
-        let outcome = self.run_cheap_with_budget(|| self.run_cheap_scan(ctx));
+        let outcome = self.run_cheap_with_budget(|| self.engine.run_cheap_scan(ctx));
         // Metadata/header/query/path scans are not disposition-aware on
         // timeout: `on_scan_timeout: fail_closed` mirrors
         // `on_body_too_large: fail_closed`, which is a BODY sizing control. This
@@ -2262,11 +2325,14 @@ impl Plugin for Waf {
         self.active
             && self.config.request_inspection
             && self.config.request_body_inspection
-            && (self.compiled.request_body_rules_active || self.body_encoding_specials_active())
+            && (self.engine.compiled.request_body_rules_active
+                || self.body_encoding_specials_active())
     }
 
     fn should_buffer_request_body(&self, ctx: &RequestContext) -> bool {
-        if !self.requires_request_body_buffering() || self.exemptions.request_short_circuits(ctx) {
+        if !self.requires_request_body_buffering()
+            || self.engine.exemptions.request_short_circuits(ctx)
+        {
             return false;
         }
         if !self.request_may_carry_governed_body(ctx) {
@@ -2347,31 +2413,29 @@ impl Plugin for Waf {
             Err(result) => return result,
         };
         let content_type = headers.get("content-type").map(String::as_str);
-        // A framed gRPC / gRPC-Web body is inspected message by message (see
-        // `waf::grpc`); a part the WAF cannot read is decided after the scan
-        // (`finish_grpc_body`).
-        let grpc_messages = grpc::split_messages(
-            body,
+        let to_scan = HttpBody {
+            direction: BodyDirection::Request,
+            bytes: body,
             content_type,
             truncated,
-            self.grpc_decode_budget(BodyDirection::Request),
-        );
+        };
+        // A part of a framed gRPC body that the WAF cannot read is decided after
+        // the scan (`finish_grpc_body`).
+        let HttpBodyScan {
+            mut outcome,
+            uninspectable,
+        } = match self
+            .scan_http_body(ctx, to_scan, decoded_view.as_ref())
+            .await
+        {
+            Ok(scan) => scan,
+            Err(ScanFailed) => return self.refuse_unscanned_body(ctx, BodyDirection::Request),
+        };
         if let Some(result) =
-            self.grpc_decode_capacity_terminal(ctx, BodyDirection::Request, grpc_messages.as_ref())
+            self.grpc_decode_capacity_terminal(ctx, BodyDirection::Request, uninspectable)
         {
             return result;
         }
-        let mut outcome = self
-            .run_body_scan_with_budget_for_len(body.len(), || {
-                self.run_request_body_scan(
-                    ctx,
-                    body,
-                    content_type,
-                    BodyExtent::of(truncated),
-                    grpc_messages.as_ref(),
-                )
-            })
-            .await;
         outcome.truncated = truncated;
         // Read only by `on_scan_timeout: fail_closed`, and evaluated only on the
         // timeout path: the same question that decides whether an unscannable
@@ -2380,7 +2444,7 @@ impl Plugin for Waf {
         let timeout_enforces =
             outcome.timed_out && self.request_body_policy_enforces(ctx, headers, body);
         let result = self.finish_scan(ctx, outcome, WafScorePhase::Accumulating, timeout_enforces);
-        self.finish_grpc_body(ctx, BodyDirection::Request, grpc_messages.as_ref(), result)
+        self.finish_grpc_body(ctx, BodyDirection::Request, uninspectable, result)
     }
 
     async fn after_proxy(
@@ -2394,13 +2458,14 @@ impl Plugin for Waf {
         }
         if !self.active
             || !self.config.response_inspection
-            || self.exemptions.request_short_circuits(ctx)
+            || self.engine.exemptions.request_short_circuits(ctx)
         {
             return PluginResult::Continue;
         }
-        if self.compiled.response_header_rules_active {
-            let outcome =
-                self.run_cheap_with_budget(|| self.run_response_header_scan(ctx, response_headers));
+        if self.engine.compiled.response_header_rules_active {
+            let outcome = self.run_cheap_with_budget(|| {
+                self.engine.run_response_header_scan(ctx, response_headers)
+            });
             // Record exactly what this instance scanned. The final client-visible
             // phase re-asserts policy only if a later hook changed the map, so an
             // untouched header set is neither rescanned nor rescored
@@ -2464,21 +2529,22 @@ impl Plugin for Waf {
     fn requires_buffered_grpc_web_trailer_policy(&self, ctx: &RequestContext) -> bool {
         self.active
             && self.config.response_inspection
-            && self.compiled.response_header_rules_active
-            && !self.exemptions.request_short_circuits(ctx)
+            && self.engine.compiled.response_header_rules_active
+            && !self.engine.exemptions.request_short_circuits(ctx)
     }
 
     fn requires_response_body_buffering(&self) -> bool {
         self.active
             && self.config.response_inspection
             && self.config.response_body_inspection
-            && (self.compiled.response_body_rules_active || self.body_encoding_specials_active())
+            && (self.engine.compiled.response_body_rules_active
+                || self.body_encoding_specials_active())
     }
 
     fn should_buffer_response_body(&self, ctx: &RequestContext) -> bool {
         self.requires_response_body_buffering()
             && !request_method_omits_response_body(&ctx.method)
-            && !self.exemptions.request_short_circuits(ctx)
+            && !self.engine.exemptions.request_short_circuits(ctx)
     }
 
     fn may_release_response_body_under_retries(&self, ctx: &RequestContext) -> bool {
@@ -2633,8 +2699,8 @@ impl Plugin for Waf {
         {
             return PluginResult::Continue;
         }
-        let outcome =
-            self.run_cheap_with_budget(|| self.run_response_header_scan(ctx, response_headers));
+        let outcome = self
+            .run_cheap_with_budget(|| self.engine.run_response_header_scan(ctx, response_headers));
         let result = self.finish_scan(ctx, outcome, WafScorePhase::FinalResponseHeaders, false);
         // Do not memoize refused maps: the final response pipeline deliberately
         // rechecks a rebuilt rejection, which can be byte-for-byte identical.
@@ -2706,22 +2772,24 @@ impl Plugin for Waf {
         // The origin media type also decides framing and charset for a
         // relabeled body: a header-only relabel leaves the origin bytes as
         // they were.
-        let grpc_messages = grpc::split_messages(
-            body,
-            scope_content_type,
+        let to_scan = HttpBody {
+            direction: BodyDirection::Response,
+            bytes: body,
+            content_type: scope_content_type,
             truncated,
-            self.grpc_decode_budget(BodyDirection::Response),
-        );
+        };
+        let HttpBodyScan {
+            mut outcome,
+            uninspectable,
+        } = match self.scan_http_body(ctx, to_scan, None).await {
+            Ok(scan) => scan,
+            Err(ScanFailed) => return self.refuse_unscanned_body(ctx, BodyDirection::Response),
+        };
         if let Some(result) =
-            self.grpc_decode_capacity_terminal(ctx, BodyDirection::Response, grpc_messages.as_ref())
+            self.grpc_decode_capacity_terminal(ctx, BodyDirection::Response, uninspectable)
         {
             return result;
         }
-        let mut outcome = self
-            .run_body_scan_with_budget_for_len(body.len(), || {
-                self.run_response_body_scan(ctx, body, scope_content_type, grpc_messages.as_ref())
-            })
-            .await;
         outcome.truncated = truncated;
         // Response-side counterpart of the request-body predicate, evaluated
         // only on the timeout path.
@@ -2733,7 +2801,7 @@ impl Plugin for Waf {
             WafScorePhase::FinalResponseBody,
             timeout_enforces,
         );
-        self.finish_grpc_body(ctx, BodyDirection::Response, grpc_messages.as_ref(), result)
+        self.finish_grpc_body(ctx, BodyDirection::Response, uninspectable, result)
     }
 
     /// Preserve the established final-body hook contract for direct callers.
@@ -3155,6 +3223,7 @@ fn push_decimal_u32(buf: &mut String, value: u32) {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
 
     fn body_ctx() -> RequestContext {
         let mut ctx = RequestContext::new("203.0.113.10".into(), "POST".into(), "/submit".into());
@@ -3229,12 +3298,10 @@ mod tests {
         .unwrap();
         let mut ctx = body_ctx();
 
-        let outcome = plugin
-            .run_body_scan_with_budget(|| {
-                std::thread::sleep(Duration::from_millis(5));
-                ScanOutcome::default()
-            })
-            .await;
+        let outcome = plugin.scan_budget().time(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            ScanOutcome::default()
+        });
         let result = plugin.finish_scan(&mut ctx, outcome, WafScorePhase::Accumulating, false);
 
         assert!(matches!(
@@ -3284,43 +3351,21 @@ mod tests {
         assert_eq!(plugin.config.on_scan_timeout, TimeoutAction::LogAndAllow);
     }
 
-    /// The budget clock starts AFTER the fairness yield, so `scan_budget_ms`
-    /// measures the scan's own cost and never the scheduler's re-poll delay.
-    /// That delay is attacker-influenceable with a cheap request flood, while
-    /// `O(active_rules × max_scan_bytes)` is the term the operator can size.
-    #[tokio::test]
-    async fn scan_budget_excludes_the_pre_scan_yield_delay() {
-        let plugin = Waf::new(&timeout_config("log_and_allow")).unwrap();
-        // A ready sibling task on this single-threaded runtime is what the
-        // wrapper's fairness yield hands the worker to, and it holds the thread
-        // well past the 1 ms budget. The scan itself is instantaneous.
-        let _blocker = tokio::spawn(async { std::thread::sleep(Duration::from_millis(5)) });
-
-        let outcome = plugin.run_body_scan_with_budget(ScanOutcome::default).await;
-
-        assert!(
-            !outcome.timed_out,
-            "scheduler delay before the scan must not count against scan_budget_ms"
-        );
-    }
-
     /// The body-scan wrapper is POST-HOC ONLY (issue #5528): a scan that blows
     /// the budget still runs, and its hits still reach the decision.
     #[tokio::test]
     async fn over_budget_body_scan_still_runs_and_keeps_its_hits() {
         let plugin = Waf::new(&timeout_config("log_and_allow")).unwrap();
 
-        let outcome = plugin
-            .run_body_scan_with_budget(|| {
-                std::thread::sleep(Duration::from_millis(5));
-                let mut outcome = ScanOutcome::default();
-                outcome.push(RuleHit {
-                    rule_index: 0,
-                    target_name: "request_body",
-                });
-                outcome
-            })
-            .await;
+        let outcome = plugin.scan_budget().time(|| {
+            std::thread::sleep(Duration::from_millis(5));
+            let mut outcome = ScanOutcome::default();
+            outcome.push(RuleHit {
+                rule_index: 0,
+                target_name: "request_body",
+            });
+            outcome
+        });
 
         assert!(outcome.timed_out, "an over-budget scan is still flagged");
         assert_eq!(

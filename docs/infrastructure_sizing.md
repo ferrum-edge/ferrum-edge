@@ -319,7 +319,7 @@ Leave the default unless uploads from such clients use a large share of the CPU.
 
 **`FERRUM_ACCEPT_THREADS`** — The number of parallel accept() loops per proxy listener port. Ferrum binds **one exclusive listen socket** and duplicates that fd for extra workers, so tokio can poll `accept()` on several tasks without setting `SO_REUSEPORT`. A second unrelated process therefore cannot bind the same TCP proxy address/port and split traffic. This is **orthogonal** to `FERRUM_WORKER_THREADS` — worker threads control the tokio runtime thread pool for all async work (request handling, plugin execution, backend calls), while accept threads specifically parallelize **connection intake**. The default of `0` auto-detects available CPU cores. Set to `1` to disable multi-accept. Only effective on Unix; non-Unix platforms warn and run one accept loop.
 
-**`FERRUM_BLOCKING_THREADS`** — The upper bound on threads for blocking I/O (file reads, DNS fallback, etc.). The proxy hot path is fully async, so these threads are rarely used. The tokio default of 512 is generous and safe to leave unchanged.
+**`FERRUM_BLOCKING_THREADS`** — The upper bound on threads for blocking I/O (file reads, DNS fallback, etc.). The proxy hot path is fully async, so these threads are rarely used, except for [WAF scans of large bodies](waf.md#scans-of-large-bodies). The tokio default of 512 is generous and safe to leave unchanged.
 
 ### Memory Allocator
 

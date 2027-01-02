@@ -130,6 +130,7 @@ mod unit {
         mod waf_body_charset_parity_tests;
         mod waf_declared_encoding_tests;
         mod waf_normalization_evasion_tests;
+        mod waf_offload_tests;
         mod waf_review_hardening_tests;
         mod waf_rule_pack_coverage_tests;
         mod waf_tests;
