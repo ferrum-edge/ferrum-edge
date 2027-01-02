@@ -2524,39 +2524,85 @@ async fn assert_undecodable_documents_are_repaired(
         .await;
     assert_eq!(status, 200, "its own credentials are no conflict: {reply}");
 
-    // Somebody changed the username too. The reserved one still counts, because
-    // an `access_control` names it.
-    let member = json!({"id": "retitled", "username": "original"});
+    // Somebody changed the username too, also to the id, which is reserved as
+    // well. The original one still counts, because an `access_control` names it.
+    let member = json!({"id": "retitled", "username": "original", "custom_id": "custom"});
     let list = json!({"id": "retitled-acl", "plugin_name": "access_control",
         "scope": "proxy_group", "config": {"allowed_consumers": ["original"]}});
     for (path, body) in [("/consumers", &member), ("/plugins/config", &list)] {
         let (status, reply) = api.call(Method::POST, path, Some(body)).await;
         assert_eq!(status, 201, "{reply}");
     }
+    for changed in ["changed", "retitled"] {
+        let replaced = observer
+            .collection::<Document>("consumers")
+            .update_one(
+                doc! { "_id": mongo_doc_id("ferrum", "retitled") },
+                doc! { "$set": { "username": changed, "credentials": "damaged" } },
+            )
+            .await
+            .expect("damage the consumer");
+        assert_eq!(replaced.modified_count, 1);
+        let renamed = json!({"id": "retitled", "username": changed});
+        for (method, body, expected) in [
+            (Method::DELETE, None, 409),
+            (Method::PUT, Some(&renamed), 409),
+            (Method::PUT, Some(&member), 200),
+        ] {
+            let (status, reply) = api.call(method.clone(), "/consumers/retitled", body).await;
+            assert_eq!(status, expected, "{method} {changed} {body:?}: {reply}");
+        }
+    }
+    for path in [
+        "/plugins/config/retitled-acl?expected_proxy_ids=",
+        "/consumers/retitled",
+    ] {
+        let (status, reply) = api.call(Method::DELETE, path, None).await;
+        assert_eq!(status, 204, "{path}: {reply}");
+    }
+    // The damage of a proxy is in its id. Its key still shows which one it is.
+    let numbered = json!({"id": "numbered", "listen_path": "/numbered",
+        "backend_host": "backend.example.com", "backend_port": 8080});
+    let cors = json!({"id": "numbered-cors", "plugin_name": "cors", "scope": "proxy",
+        "proxy_id": "numbered", "enabled": true, "config": {"allowed_origins": ["https://a.example.com"]}});
+    for (path, body) in [("/proxies", &numbered), ("/plugins/config", &cors)] {
+        let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+        assert_eq!(status, 201, "{reply}");
+    }
     let replaced = observer
-        .collection::<Document>("consumers")
+        .collection::<Document>("proxies")
         .update_one(
-            doc! { "_id": mongo_doc_id("ferrum", "retitled") },
-            doc! { "$set": { "username": "changed", "credentials": "damaged" } },
+            doc! { "_id": mongo_doc_id("ferrum", "numbered") },
+            doc! { "$set": { "id": 7 } },
         )
         .await
-        .expect("damage the consumer");
+        .expect("damage the id of the proxy");
     assert_eq!(replaced.modified_count, 1);
-    let renamed = json!({"id": "retitled", "username": "changed"});
-    for (method, path, body, expected) in [
-        (Method::DELETE, "/consumers/retitled", None, 409),
-        (Method::PUT, "/consumers/retitled", Some(&renamed), 409),
-        (Method::PUT, "/consumers/retitled", Some(&member), 200),
+    damage_stored_document(
+        &observer,
+        "ferrum",
+        "plugin_configs",
+        "numbered-cors",
+        damage,
+    )
+    .await;
+    let mut repaired = numbered.clone();
+    repaired["plugins"] = json!([{"plugin_config_id": "numbered-cors"}]);
+    let config = "/plugins/config/numbered-cors?expected_proxy_ids=numbered&apply=async";
+    for (method, path, body) in [
+        (Method::PUT, config, Some(&cors)),
         (
-            Method::DELETE,
-            "/plugins/config/retitled-acl?expected_proxy_ids=",
-            None,
-            204,
+            Method::PUT,
+            "/proxies/numbered?apply=async",
+            Some(&repaired),
         ),
-        (Method::DELETE, "/consumers/retitled", None, 204),
+        (Method::DELETE, "/proxies/numbered?apply=async", None),
     ] {
         let (status, reply) = api.call(method.clone(), path, body).await;
-        assert_eq!(status, expected, "{method} {path} {body:?}: {reply}");
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {reply}"
+        );
     }
     assert_damaged_upstream_does_not_stop_proxy_delete(&api, &observer, replica_set, damage).await;
 
@@ -2582,6 +2628,7 @@ async fn assert_damaged_upstream_does_not_stop_proxy_delete(
     let upstream = json!({"id": "routed-upstream",
         "targets": [{"host": "backend.example.com", "port": 8080}]});
     let routed = json!({"id": "routed", "listen_path": "/routed",
+        "backend_host": "backend.example.com", "backend_port": 8080,
         "upstream_id": "routed-upstream"});
     let left = async |collection: &str, id: &str| {
         observer
@@ -2591,8 +2638,9 @@ async fn assert_damaged_upstream_does_not_stop_proxy_delete(
             .expect("count documents")
     };
     let plugin_configs = observer.collection::<Document>("plugin_configs");
-    // A damaged plugin config that could refer to the upstream, and none.
-    for hidden in [true, false] {
+    // The upstream stays if a damaged plugin config could refer to it, or if its
+    // own damage is in the tag of the API spec that owns it.
+    for (hidden, tagged) in [(true, false), (false, true), (false, false)] {
         for (path, body) in [("/upstreams", &upstream), ("/proxies", &routed)] {
             let (status, reply) = api.call(Method::POST, path, Some(body)).await;
             assert_eq!(status, 201, "{reply}");
@@ -2609,6 +2657,17 @@ async fn assert_damaged_upstream_does_not_stop_proxy_delete(
                 .await
                 .expect("insert a damaged plugin config");
         }
+        if tagged {
+            let owner = doc! { "$set": { "api_spec_id": 7 } };
+            observer
+                .collection::<Document>("upstreams")
+                .update_one(
+                    doc! { "_id": mongo_doc_id("ferrum", "routed-upstream") },
+                    owner,
+                )
+                .await
+                .expect("damage the owner");
+        }
         damage_stored_document(observer, "ferrum", "upstreams", "routed-upstream", damage).await;
         damage_stored_document(observer, "ferrum", "proxies", "routed", damage).await;
 
@@ -2621,7 +2680,7 @@ async fn assert_damaged_upstream_does_not_stop_proxy_delete(
         assert_eq!(left("proxies", "routed").await, u64::from(refused));
         assert_eq!(
             left("upstreams", "routed-upstream").await,
-            u64::from(hidden)
+            u64::from(hidden || tagged)
         );
         for (collection, id) in [
             ("plugin_configs", "dispatch"),

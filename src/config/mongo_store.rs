@@ -5364,19 +5364,19 @@ mod inner {
                     "namespace": namespace,
                     "plugins.plugin_config_id": plugin_id,
                 })
-                .projection(doc! { "_id": 0, "id": 1 });
+                .projection(doc! { "_id": 1, "id": 1 });
             let mut attached = BTreeSet::new();
             if let Some(session) = session {
                 let mut cursor = find.session(&mut *session).await?;
                 while cursor.advance(&mut *session).await? {
                     let doc = cursor.deserialize_current()?;
-                    attached.insert(Self::attached_plugin_proxy_id(&doc)?);
+                    attached.insert(Self::attached_plugin_proxy_id(namespace, &doc)?);
                 }
             } else {
                 let mut cursor = find.await?;
                 while cursor.advance().await? {
                     let doc = cursor.deserialize_current()?;
-                    attached.insert(Self::attached_plugin_proxy_id(&doc)?);
+                    attached.insert(Self::attached_plugin_proxy_id(namespace, &doc)?);
                 }
             }
             Ok(attached)
@@ -5394,23 +5394,35 @@ mod inner {
                     "namespace": namespace,
                     "proxy_id": proxy_id,
                 })
-                .projection(doc! { "_id": 0, "id": 1 })
+                .projection(doc! { "_id": 1, "id": 1 })
                 .await?;
             let mut ids = BTreeSet::new();
             while cursor.advance().await? {
                 let doc = cursor.deserialize_current()?;
-                ids.insert(Self::attached_plugin_proxy_id(&doc)?);
+                ids.insert(Self::attached_plugin_proxy_id(namespace, &doc)?);
             }
             Ok(ids)
         }
 
-        fn attached_plugin_proxy_id(doc: &Document) -> mongodb::error::Result<String> {
-            // Do not skip damaged association-bearing proxies.
-            doc.get_str("id").map(str::to_string).map_err(|_| {
-                mongodb::error::Error::custom(
+        /// The id in an association projection of `_id` and `id`.
+        fn attached_plugin_proxy_id(
+            namespace: &str,
+            doc: &Document,
+        ) -> mongodb::error::Result<String> {
+            // Do not skip damaged association-bearing proxies. A damaged `id` is
+            // also in the key of the document.
+            let key = || {
+                doc.get_str("_id")
+                    .ok()?
+                    .strip_prefix(namespace)?
+                    .strip_prefix(':')
+            };
+            match doc.get_str("id").ok().or_else(key) {
+                Some(id) => Ok(id.to_string()),
+                None => Err(mongodb::error::Error::custom(
                     "failed to decode proxy id holding plugin association",
-                )
-            })
+                )),
+            }
         }
 
         /// Plan the proxy-association reconciliation for a proxy-scoped plugin
@@ -6484,16 +6496,19 @@ mod inner {
                 }
             }
             let usernames = match stored.get_str("username") {
-                Ok(username) if identity_values.iter().any(|value| value == username) => {
-                    vec![username.to_string()]
+                // A reserved value that the document does not show can be the
+                // username from before a change in the database.
+                Ok(username) => {
+                    let shown = [Ok(id), Ok(username), stored.get_str("custom_id")];
+                    let hidden = identity_values
+                        .iter()
+                        .filter(|value| !shown.iter().flatten().any(|shown| shown == value));
+                    std::iter::once(username.to_string())
+                        .chain(hidden.cloned())
+                        .collect()
                 }
-                // A username that is not reserved was changed in the database. The id
-                // counts too: a consumer can have its id as its username.
-                username => username
-                    .into_iter()
-                    .map(str::to_string)
-                    .chain(identity_values.iter().cloned())
-                    .collect(),
+                // The id too: a consumer can have its id as its username.
+                Err(_) => identity_values.clone(),
             };
             Ok(StoredConsumerIdentity {
                 usernames,
@@ -10731,7 +10746,7 @@ mod inner {
 
     /// See [`MongoStore::stored_consumer_identity`].
     struct StoredConsumerIdentity {
-        /// The username. Several values if the document does not show the reserved
+        /// The username. Several values if the document does not show every reserved
         /// one and any of them could be the username.
         usernames: Vec<String>,
         /// The values reserved for the consumer: id, username and custom id.

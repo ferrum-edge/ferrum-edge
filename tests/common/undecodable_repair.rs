@@ -427,13 +427,9 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         let stored = format!("/plugins/config/{}", id(&second));
         let (status, stored) = api.call(Method::GET, &stored, None).await;
         assert_eq!(status, 200, "{stored}");
-        for field in ["plugin_name", "enabled"] {
+        for field in ["plugin_name", "enabled", "config"] {
             assert_eq!(stored[field], valid[field], "{stored}");
         }
-        assert_eq!(
-            stored["config"]["schema_ref"], valid["config"]["schema_ref"],
-            "{stored}"
-        );
         damage("plugin_configs", id(&second)).await;
     }
     let logger = global("second-cors", "stdout_logging", logger["config"].clone());
@@ -489,28 +485,6 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
         refused(Method::PUT, target(&first), Some(&invalid), reason).await;
     }
 
-    // A plugin config can be repaired together with the proxy that it names.
-    let routed = json!({"id": format!("{label}-routed"), "listen_path": format!("/{label}-routed"),
-        "backend_host": "a.example.com", "backend_port": 8080});
-    api.create("/proxies", &routed).await;
-    let mut scoped = global("scoped-cors", "cors", cors.clone());
-    scoped["scope"] = json!("proxy");
-    scoped["proxy_id"] = routed["id"].clone();
-    api.create("/plugins/config", &scoped).await;
-    damage("plugin_configs", id(&scoped)).await;
-    damage("proxies", id(&routed)).await;
-    let scoped_target = format!(
-        "/plugins/config/{}{NO_PROXIES}{}&apply=async",
-        id(&scoped),
-        id(&routed)
-    );
-    accepted(Method::PUT, scoped_target.clone(), Some(&scoped)).await;
-    let mut repaired = routed.clone();
-    repaired["plugins"] = json!([{"plugin_config_id": scoped["id"]}]);
-    let routed = format!("/proxies/{}?apply=async", id(&routed));
-    accepted(Method::PUT, routed.clone(), Some(&repaired)).await;
-    accepted(Method::DELETE, routed, None).await;
-
     // The proxies can be read, so the plugin config has to suit those that it
     // applies to: the one that it names, every one, or the members of its group.
     let group_target = format!(
@@ -533,6 +507,35 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     accepted(Method::DELETE, target(&schema), None).await;
     let plaintext = format!("/proxies/{}", id(&plaintext));
     accepted(Method::DELETE, plaintext, None).await;
+
+    // A plugin config can be repaired together with the proxy that it names.
+    let routed = json!({"id": format!("{label}-routed"), "listen_path": format!("/{label}-routed"),
+        "backend_host": "a.example.com", "backend_port": 8080});
+    api.create("/proxies", &routed).await;
+    let mut scoped = global("scoped-cors", "cors", cors.clone());
+    scoped["scope"] = json!("proxy");
+    scoped["proxy_id"] = routed["id"].clone();
+    api.create("/plugins/config", &scoped).await;
+    damage("plugin_configs", id(&scoped)).await;
+    damage("proxies", id(&routed)).await;
+    let scoped_target = format!(
+        "/plugins/config/{}{NO_PROXIES}{}&apply=async",
+        id(&scoped),
+        id(&routed)
+    );
+    accepted(Method::PUT, scoped_target.clone(), Some(&scoped)).await;
+    let mut repaired = routed.clone();
+    repaired["plugins"] = json!([{"plugin_config_id": scoped["id"]}]);
+    let stored = format!("/proxies/{}", id(&routed));
+    let routed = format!("{stored}?apply=async");
+    accepted(Method::PUT, routed.clone(), Some(&repaired)).await;
+    let (status, stored) = api.call(Method::GET, &stored, None).await;
+    assert_eq!(status, 200, "{stored}");
+    assert_eq!(
+        stored["plugins"][0]["plugin_config_id"], scoped["id"],
+        "{stored}"
+    );
+    accepted(Method::DELETE, routed, None).await;
 }
 
 /// A proxy that an API spec owns keeps its owner, and with it the right to use
@@ -565,6 +568,23 @@ where
     assert_eq!(status, 200, "{reply}");
     assert_eq!(reply["upstream_id"], upstream.as_str(), "{reply}");
     assert_eq!(reply["api_spec_id"], spec["id"], "{reply}");
+
+    // A validator needs the spec of its proxy, also while the proxy is damaged.
+    let validator = json!({"id": format!("{label}-validator"), "plugin_name": "openapi_validator",
+    "scope": "proxy", "proxy_id": proxy, "enabled": true, "config": {"operations": [
+        {"method": "GET", "path_template": "/items", "path_regex": "^/items$"}
+    ]}});
+    api.create("/plugins/config", &validator).await;
+    damage("plugin_configs", format!("{label}-validator")).await;
+    damage("proxies", proxy.clone()).await;
+    let target = format!("/plugins/config/{label}-validator{NO_PROXIES}{proxy}&apply=async");
+    let (status, reply) = api.call(Method::PUT, &target, Some(&validator)).await;
+    assert!((200..300).contains(&status), "PUT {target}: {reply}");
+    body["plugins"] = json!([{"plugin_config_id": validator["id"]}]);
+    let (status, reply) = api.call(Method::PUT, &path, Some(&body)).await;
+    assert_eq!(status, 200, "PUT {path}: {reply}");
+    let (status, reply) = api.call(Method::DELETE, &target, None).await;
+    assert!((200..300).contains(&status), "DELETE {target}: {reply}");
 
     let target = format!("/api-specs/{}", spec["id"].as_str().expect("spec id"));
     let (status, reply) = api.call(Method::DELETE, &target, None).await;

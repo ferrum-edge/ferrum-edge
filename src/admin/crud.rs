@@ -4112,6 +4112,7 @@ async fn validate_openapi_validator_precondition(
     db: &dyn DatabaseBackend,
     namespace: &str,
     resource: &PluginConfig,
+    repairs: bool,
 ) -> Result<(), AfterValidateError> {
     if resource.plugin_name != "openapi_validator" {
         return Ok(());
@@ -4129,13 +4130,19 @@ async fn validate_openapi_validator_precondition(
     // The lookup is namespace-predicated, so a proxy living in another
     // namespace is indistinguishable from a missing one — cross-namespace
     // references are rejected without disclosing other tenants' resources.
-    match db.get_proxy(namespace, proxy_id).await {
-        Ok(Some(proxy)) if proxy.api_spec_id.is_none() => {
-            Err(AfterValidateError::BadRequest(vec![
-                "openapi_validator requires a proxy with an attached api_spec".to_string(),
-            ]))
-        }
-        Ok(Some(_)) => Ok(()),
+    let has_spec = match db.get_proxy(namespace, proxy_id).await {
+        // The proxy is damaged too, but the spec names it.
+        Err(error) if repairs && is_undecodable_resource_error(&error) => db
+            .get_api_spec_by_proxy(namespace, proxy_id)
+            .await
+            .map(|spec| Some(spec.is_some())),
+        proxy => proxy.map(|proxy| proxy.map(|proxy| proxy.api_spec_id.is_some())),
+    };
+    match has_spec {
+        Ok(Some(false)) => Err(AfterValidateError::BadRequest(vec![
+            "openapi_validator requires a proxy with an attached api_spec".to_string(),
+        ])),
+        Ok(Some(true)) => Ok(()),
         Ok(None) => Err(AfterValidateError::BadRequest(vec![format!(
             "proxy_id '{}' does not exist in namespace '{}'",
             proxy_id, namespace
@@ -5468,7 +5475,8 @@ impl AdminResource for PluginConfig {
             ));
         }
 
-        validate_openapi_validator_precondition(db, namespace, resource).await?;
+        let repairs = existing.is_none() && repairs_undecodable_target(namespace);
+        validate_openapi_validator_precondition(db, namespace, resource, repairs).await?;
 
         let upstream_errors =
             validate_mesh_route_dispatch_plugin_upstream_references(db, namespace, resource, None)
@@ -5480,7 +5488,6 @@ impl AdminResource for PluginConfig {
 
         // Validate the graph the write will produce, including the proxy
         // association it attaches (issue #4611).
-        let repairs = existing.is_none() && repairs_undecodable_target(namespace);
         let attach_candidates = match plugin_attach_proxy_candidates(db, namespace, resource).await
         {
             // The proxy is damaged too. It can only be repaired after this one,
