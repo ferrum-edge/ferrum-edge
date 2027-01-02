@@ -412,6 +412,10 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     for plugin in [&first, &second, &group] {
         damage("plugin_configs", id(plugin)).await;
     }
+    // Nobody can read how much the schema shortens the records.
+    let statsd = global("second-cors", "statsd_logging", statsd["config"].clone());
+    accepted(Method::PUT, target(&second), Some(&statsd)).await;
+    damage("plugin_configs", id(&second)).await;
     let logger = global("second-cors", "stdout_logging", logger["config"].clone());
     accepted(Method::PUT, target(&second), Some(&logger)).await;
     let used = json!({"used": {"summary_type": "both"}});

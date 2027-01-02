@@ -5587,44 +5587,47 @@ impl AdminResource for PluginConfig {
 
 /// Validate the definition of a plugin config that defines or uses a log schema,
 /// for when the stored schemas cannot be read.
+///
+/// A stand-in takes the place of the schema that it names. It omits every field,
+/// because a plugin can need such a schema to keep its records short enough. The
+/// running configuration is no help: its schema with this name can belong to
+/// another namespace.
 async fn validate_log_schema_participant_alone(
     state: &AdminState,
     plugin: &PluginConfig,
-) -> Result<(), String> {
+) -> Result<(), AfterValidateError> {
     use crate::plugins::transaction_log_schema::MAX_SCHEMA_NAME_BYTES;
-    use crate::plugins::utils::log_schema::{
-        SchemaCapabilities, is_unknown_schema_error, resolve_schema,
-    };
+    use crate::plugins::utils::log_schema::{SchemaCapabilities, SummaryType, fields};
 
-    let name = format!("plugin {:?}", plugin.plugin_name);
-    let mut alone = plugin.clone();
-    if plugin.enabled {
-        if let Some(serde_json::Value::String(schema)) = alone.config.get_mut("schema_ref") {
-            if !(1..=MAX_SCHEMA_NAME_BYTES).contains(&schema.len()) {
-                return Err(format!(
-                    "{name}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes"
-                ));
-            }
-            // No schema has this name. The running configuration can have one with
-            // the other name, but perhaps of another namespace.
-            schema.clear();
+    let mut alone = GatewayConfig {
+        plugin_configs: vec![plugin.clone()],
+        ..Default::default()
+    };
+    if let Some(name) = plugin.config.get("schema_ref").and_then(Value::as_str) {
+        if !(1..=MAX_SCHEMA_NAME_BYTES).contains(&name.len()) {
+            return Err(AfterValidateError::BadRequest(vec![format!(
+                "Invalid plugin config: plugin {:?}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes",
+                plugin.plugin_name
+            )]));
         }
-        if let Err(error) = resolve_schema(&alone.config, &name, SchemaCapabilities::BASE)
-            && !is_unknown_schema_error(&error)
-        {
-            return Err(error);
-        }
+        let omit: Vec<&str> = fields::fields_for(SummaryType::Both, SchemaCapabilities::BASE)
+            .iter()
+            .map(|field| field.name)
+            .collect();
+        let mut stand_in = plugin.clone();
+        stand_in.plugin_name = "transaction_log_schema".to_string();
+        stand_in.scope = PluginScope::Global;
+        stand_in.config = json!({"schemas": {name: {"summary_type": "both", "omit": omit}}});
+        alone.plugin_configs.push(stand_in);
     }
-    // A plugin without the field `schema_ref` refuses it here.
-    match validate_plugin_config_definition(state, &alone).await {
-        Err(error) if is_unknown_schema_error(&error) => {}
-        result => return result,
-    }
-    // Only the schema is missing. Check the rest without it.
-    if let Some(config) = alone.config.as_object_mut() {
-        config.remove("schema_ref");
-    }
-    validate_plugin_config_definition(state, &alone).await
+    let http_client = super::plugin_validation_http_client(state)
+        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
+    validate_transaction_log_schema_graph_on_blocking_pool(
+        alone,
+        std::slice::from_ref(plugin),
+        http_client,
+    )
+    .await
 }
 
 /// Check the namespace as it will be after the repair of the undecodable plugin
@@ -5676,9 +5679,7 @@ async fn validate_undecodable_plugin_repair(
     if let Some(plugin) = participant
         && !schemas_checked
     {
-        validate_log_schema_participant_alone(state, plugin)
-            .await
-            .map_err(invalid)?;
+        validate_log_schema_participant_alone(state, plugin).await?;
     }
     match replacement.map(|plugin| plugin.plugin_name.as_str()) {
         // Another damaged plugin config hides the graph, but not the proxies.

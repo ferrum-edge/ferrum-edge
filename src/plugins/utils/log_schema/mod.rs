@@ -1297,16 +1297,21 @@ pub fn resolve_schema(
         // BASE callers share the single compiled `Arc` registered by
         // `transaction_log_schema` — zero recompile, identical to before.
         if caps == SchemaCapabilities::BASE {
-            return registry::lookup_named(name)
-                .map(Some)
-                .ok_or_else(|| unknown_schema_error(plugin_name, name));
+            return registry::lookup_named(name).map(Some).ok_or_else(|| {
+                format!(
+                    "{plugin_name}: `schema_ref` references unknown schema {name:?} (define it in a `transaction_log_schema` plugin)"
+                )
+            });
         }
         // Capability-bearing caller (`ws_logging`): recompile the named
         // schema's raw definition under this capability so disconnect fields
         // apply. Recompilation happens once at plugin construction, not on the
         // hot path.
-        let raw = registry::lookup_named_raw(name)
-            .ok_or_else(|| unknown_schema_error(plugin_name, name))?;
+        let raw = registry::lookup_named_raw(name).ok_or_else(|| {
+            format!(
+                "{plugin_name}: `schema_ref` references unknown schema {name:?} (define it in a `transaction_log_schema` plugin)"
+            )
+        })?;
         return SummarySchema::compile(&raw, plugin_name, caps).map(Some);
     }
 
@@ -1315,20 +1320,6 @@ pub fn resolve_schema(
     }
 
     Ok(None)
-}
-
-const UNKNOWN_SCHEMA: &str = "`schema_ref` references unknown schema";
-
-fn unknown_schema_error(plugin_name: &str, name: &str) -> String {
-    format!(
-        "{plugin_name}: {UNKNOWN_SCHEMA} {name:?} (define it in a `transaction_log_schema` plugin)"
-    )
-}
-
-/// Whether [`resolve_schema`], or a constructor that calls it, failed because
-/// the schema in `schema_ref` is not registered.
-pub(crate) fn is_unknown_schema_error(error: &str) -> bool {
-    error.contains(UNKNOWN_SCHEMA)
 }
 
 // ---------------------------------------------------------------------------
