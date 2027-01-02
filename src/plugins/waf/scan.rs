@@ -3,32 +3,148 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 
 use super::BodyDirection;
-use super::Waf;
+use super::SpecialRuleIndices;
 use super::decode;
-use super::grpc::GrpcMessages;
+use super::exemptions::CompiledExemptions;
+use super::grpc::{self, DecodeCharge, GrpcMessages, GrpcUninspectable};
 use super::json_doc;
 use super::normalize;
 use super::rules::{
-    BytesRuleSet, CompiledRule, Field, FieldExclusions, JsonPathMatcher, JsonPathRule, RuleHit,
-    RuleRef, RuleTarget, TextRuleSet, UrlQuery, extract_ip_tokens,
+    BytesRuleSet, CompiledRule, CompiledRules, Field, FieldExclusions, JsonPathMatcher,
+    JsonPathRule, RuleHit, RuleRef, RuleTarget, TextRuleSet, UrlQuery, extract_ip_tokens,
 };
-use super::websocket::WsSessionPolicy;
 use crate::plugins::RequestContext;
+
+/// The rules of one WAF instance, compiled. This is all a scan needs besides its
+/// subject, and it is shared, so a scan can run on another thread.
+#[derive(Debug)]
+pub(super) struct ScanEngine {
+    pub(super) compiled: CompiledRules,
+    pub(super) exemptions: CompiledExemptions,
+    pub(super) specials: SpecialRuleIndices,
+    /// The methods that `FE-METHOD-001` reports.
+    pub(super) disallowed_methods: Vec<String>,
+}
 
 /// What request-scoped rule predicates (`conditions`, `global_exemptions`) are
 /// evaluated against for one scan.
 ///
-/// HTTP scans read the live request context. A WebSocket session has no
-/// per-message request context — it *is* one upgraded request — so its
-/// predicates are resolved once at upgrade admission and replayed from an
-/// immutable snapshot for every message on that connection
-/// (`GHSA-6j3m-vf5h-pgcx`). Both arms drive the identical rule engine, so a
-/// body rule behaves the same on an HTTP body and on a complete WebSocket
-/// message.
+/// A scan on the request's own thread reads the live request context. A scan on
+/// another thread cannot borrow it, and a WebSocket session has no per-message
+/// request context: it *is* one upgraded request. Both use verdicts that were
+/// resolved before (`GHSA-6j3m-vf5h-pgcx`). Both arms drive the identical rule
+/// engine, so a body rule behaves the same on an HTTP body of any size and on a
+/// complete WebSocket message.
 #[derive(Clone, Copy)]
 pub(super) enum ScanSubject<'a> {
     Http(&'a RequestContext),
-    WebSocketSession(&'a WsSessionPolicy),
+    Resolved(&'a RuleVerdicts),
+}
+
+/// Immutable snapshot of every request-scoped predicate for one request.
+///
+/// Bounded by construction: one boolean per compiled rule and one for the whole
+/// request.
+#[derive(Debug)]
+pub(super) struct RuleVerdicts {
+    /// A `global_exemptions.header_present` entry matched the request,
+    /// suppressing every rule.
+    pub(super) suppressed_by_request: bool,
+    /// Per-compiled-rule `conditions` verdict, indexed by rule index.
+    conditions: Box<[bool]>,
+}
+
+impl RuleVerdicts {
+    pub(super) fn of_request(engine: &ScanEngine, ctx: &RequestContext) -> Self {
+        Self {
+            suppressed_by_request: engine.exemptions.suppresses_rule_for_request(ctx),
+            conditions: engine
+                .compiled
+                .rules
+                .iter()
+                .map(|rule| rule.matches_conditions(ctx))
+                .collect(),
+        }
+    }
+
+    fn rule_applies(&self, rule_index: usize) -> bool {
+        debug_assert!(
+            rule_index < self.conditions.len(),
+            "WAF rule verdicts indexed with a foreign rule index"
+        );
+        !self.suppressed_by_request
+            && self
+                .conditions
+                .get(rule_index)
+                .copied()
+                // A foreign index is an internal invariant violation. Release
+                // builds still fail closed by treating the condition as
+                // matched rather than silently skipping an enforcing rule.
+                .unwrap_or(true)
+    }
+}
+
+/// `scan_budget_ms`: a POST-HOC deadline.
+///
+/// The scan always runs, and an over-budget scan is flagged `timed_out` so
+/// `on_scan_timeout` decides what to do with a CLEAN result. Hits are never
+/// discarded, so an enforcing rule that matched still rejects.
+///
+/// Nothing bails out before the scan (issue #5528). A pre-scan deadline check
+/// meant that when the scheduler alone took longer than `scan_budget_ms` to
+/// re-poll the task, the body was never inspected at all. Scheduler latency is
+/// attacker-influenceable with a cheap request flood, so that turned a
+/// wall-clock deadline into an on-demand way to retire an enforcing body rule.
+/// The scan is already cost-bounded without it: Rust's regex crate guarantees
+/// O(n) matching and the input is capped by `max_scan_bytes`, so execution time
+/// is bounded by O(active_rules × max_scan_bytes) with no pathological
+/// backtracking.
+///
+/// For the same reason the clock starts when the scan starts, on the thread that
+/// runs it: a wait for a scan slot or for a thread is not the scan's own cost.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScanBudget {
+    deadline: Option<std::time::Duration>,
+}
+
+impl ScanBudget {
+    /// `0` disables the deadline.
+    pub(super) fn from_millis(millis: u64) -> Self {
+        Self {
+            deadline: (millis > 0).then(|| std::time::Duration::from_millis(millis)),
+        }
+    }
+
+    pub(super) fn time(self, scan: impl FnOnce() -> ScanOutcome) -> ScanOutcome {
+        let Some(deadline) = self.deadline else {
+            return scan();
+        };
+        let start = std::time::Instant::now();
+        let mut outcome = scan();
+        if start.elapsed() >= deadline {
+            outcome.timed_out = true;
+        }
+        outcome
+    }
+}
+
+/// The part of one HTTP body that is scanned.
+#[derive(Clone, Copy)]
+pub(super) struct HttpBody<'a> {
+    pub(super) direction: BodyDirection,
+    pub(super) bytes: &'a [u8],
+    pub(super) content_type: Option<&'a str>,
+    /// `bytes` is only the first `max_scan_bytes` of the body.
+    pub(super) truncated: bool,
+}
+
+/// What the scan of one HTTP body found.
+#[derive(Debug)]
+pub(super) struct HttpBodyScan {
+    pub(super) outcome: ScanOutcome,
+    /// Why a part of a framed gRPC body could not be read. With
+    /// [`GrpcUninspectable::DecodeCapacity`] nothing was decoded or scanned.
+    pub(super) uninspectable: Option<GrpcUninspectable>,
 }
 
 /// Most distinct field names one scan records in `matched_fields`.
@@ -329,17 +445,16 @@ fn matched_field_label(kind: &str, name: &str) -> String {
     label
 }
 
-impl Waf {
+impl ScanEngine {
     /// Whether `rule_index` applies to this subject: its `conditions` match and
-    /// no `global_exemptions.header_present` entry suppresses it. The WebSocket
-    /// arm replays the verdicts captured at upgrade admission.
+    /// no `global_exemptions.header_present` entry suppresses it.
     pub(super) fn rule_applies(&self, subject: ScanSubject<'_>, rule_index: usize) -> bool {
         match subject {
             ScanSubject::Http(ctx) => {
                 self.compiled.rules[rule_index].matches_conditions(ctx)
                     && !self.exemptions.suppresses_rule_for_request(ctx)
             }
-            ScanSubject::WebSocketSession(policy) => policy.rule_applies(rule_index),
+            ScanSubject::Resolved(verdicts) => verdicts.rule_applies(rule_index),
         }
     }
 
@@ -584,24 +699,46 @@ impl Waf {
         outcome
     }
 
-    /// `grpc` is the message split of a framed gRPC body (see
-    /// [`super::grpc::split_messages`]); `None` scans `body` as one document.
-    pub(super) fn run_request_body_scan(
+    /// Scan one HTTP body. A framed gRPC / gRPC-Web body is inspected message by
+    /// message (see [`grpc::split_messages`]).
+    ///
+    /// A gRPC-Web text body whose `decode` finds no room is not scanned:
+    /// a scan would only read the undecoded body as unreadable messages, and a
+    /// JSON-path rule reporting them would turn gateway memory pressure into a
+    /// WAF block (enforcing) or a false hit (observing) on a clean body.
+    pub(super) fn scan_http_body(
         &self,
-        ctx: &RequestContext,
-        body: &[u8],
-        content_type: Option<&str>,
-        extent: BodyExtent,
-        grpc: Option<&GrpcMessages<'_>>,
-    ) -> ScanOutcome {
-        self.scan_body_rules(
-            ScanSubject::Http(ctx),
-            body,
-            content_type,
-            BodyDirection::Request,
-            extent,
-            grpc,
-        )
+        subject: ScanSubject<'_>,
+        body: HttpBody<'_>,
+        decode: DecodeCharge,
+        scan_budget: ScanBudget,
+    ) -> HttpBodyScan {
+        let messages = grpc::split_messages(body.bytes, body.content_type, body.truncated, decode);
+        let uninspectable = messages.as_ref().and_then(GrpcMessages::uninspectable);
+        let outcome = if uninspectable == Some(GrpcUninspectable::DecodeCapacity) {
+            ScanOutcome::default()
+        } else {
+            scan_budget.time(|| {
+                let extent = match body.direction {
+                    BodyDirection::Request => BodyExtent::of(body.truncated),
+                    // `body_json_path` rules are request-only, so the extent is
+                    // unused.
+                    BodyDirection::Response => BodyExtent::Complete,
+                };
+                self.scan_body_rules(
+                    subject,
+                    body.bytes,
+                    body.content_type,
+                    body.direction,
+                    extent,
+                    messages.as_ref(),
+                )
+            })
+        };
+        HttpBodyScan {
+            outcome,
+            uninspectable,
+        }
     }
 
     /// Request-side body rule engine, shared by the HTTP final-request-body
@@ -964,25 +1101,6 @@ impl Waf {
             );
         }
         outcome
-    }
-
-    /// Response-side counterpart of [`Self::run_request_body_scan`].
-    /// `body_json_path` rules are request-only, so the extent is unused.
-    pub(super) fn run_response_body_scan(
-        &self,
-        ctx: &RequestContext,
-        body: &[u8],
-        content_type: Option<&str>,
-        grpc: Option<&GrpcMessages<'_>>,
-    ) -> ScanOutcome {
-        self.scan_body_rules(
-            ScanSubject::Http(ctx),
-            body,
-            content_type,
-            BodyDirection::Response,
-            BodyExtent::Complete,
-            grpc,
-        )
     }
 
     /// Response-side engine for HTTP bodies and backend→client WS messages.
@@ -1646,7 +1764,6 @@ impl Waf {
     ) {
         if let Some(rule_index) = self.specials.method
             && self
-                .config
                 .disallowed_methods
                 .iter()
                 .any(|configured| configured.eq_ignore_ascii_case(method))

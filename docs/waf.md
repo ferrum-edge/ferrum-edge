@@ -1357,10 +1357,10 @@ means no admitted body is ever oversize, and `fail_closed` never fires.
 every surface — request metadata, headers, query, path, request and response
 bodies, and WebSocket messages alike. The scan always runs to completion and its
 hits always decide first, so an enforcing rule that matched still rejects even
-when the scan finished over budget, and a body scan is never skipped. On the
-body path the clock starts *after* the plugin's pre-scan fairness yield, so
-scheduler delay — which a request flood can inflate — is never charged to the
-budget.
+when the scan finished over budget, and a body scan is never skipped. The
+clock covers the scan alone: the time that a [large body](#scans-of-large-bodies)
+waits for its scan to start — which a request flood can inflate — is never
+charged to the budget.
 
 Because the scan always completes, an over-budget result names a body the WAF
 inspected end to end and found nothing in. `on_scan_timeout` therefore decides
@@ -1413,6 +1413,30 @@ A rejection on the timeout path sets `waf.action=blocked` with
 `waf.rule_hits`; `waf.block_reason=scan_timeout` (rather than `rule`) names the
 deciding control. A monitor-only hit recorded by an earlier phase — a header,
 query, or path rule — still appears in `waf.rule_hits` beside it.
+
+### Scans of large bodies
+
+A scan is CPU work that cannot be interrupted. So that it does not delay the
+other requests of its worker thread, a scan of 2 KiB or more of a body or
+WebSocket message runs on a separate blocking thread. Shorter scans run in place.
+What counts is the part that is scanned, which `max_scan_bytes` limits.
+
+The number of such scans at a time is limited for the whole process: one per CPU,
+less one for every eight CPUs, and at most a quarter of `FERRUM_BLOCKING_THREADS`.
+When all are in use, the next scan waits its turn; its body is not refused. A
+flood of large bodies therefore slows down mostly the large bodies, and much less
+the small requests beside them.
+
+An HTTP body is copied for the scan after its turn has come. The copy counts
+against `FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES` or
+`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES` until the scan ends. When there is
+no room for the copy, or for the decode of a gRPC-Web text body, the scan runs in
+place and can delay other requests. So does every scan if
+`FERRUM_BLOCKING_THREADS` is less than 4.
+
+A body whose scan ends without a result is refused in every mode: HTTP traffic
+with status `503` and `waf.block_reason=scan_failed`, and a WebSocket session with
+close code 1008. This is a safeguard and should not happen in normal operation.
 
 ### Unbounded response streams
 
@@ -1698,7 +1722,8 @@ logging sinks are configured (stdout, http, tcp, kafka, loki, …):
 [Detection paranoia level](#detection-paranoia-level)), plus `waf.scan_truncated` / `waf.scan_timed_out` /
 `waf.body_too_large` / `waf.body_too_large_target` (`request_body` or
 `response_body`) / `waf.body_uninspected` (`content_type`, `grpc_compressed`,
-`grpc_malformed_framing`, `grpc_message_count`, or `grpc_decode_capacity`) /
+`grpc_malformed_framing`, `grpc_message_count`, `grpc_decode_capacity`, or
+`scan_failed`) /
 `waf.body_uninspected_target` (`request_body` or `response_body`) /
 `waf.response_stream_uninspectable`. All of these are
 fixed-cardinality; body bytes are never logged.
@@ -1723,7 +1748,8 @@ so blocks are visible in the same per-request log line as allowed traffic.
 
 `waf.block_reason` names why a request was blocked: `rule`, `score`,
 `body_too_large`, `content_type`, `grpc_message_uninspectable`,
-`unbounded_response_stream`, or `scan_timeout` for HTTP-family traffic, and
+`unbounded_response_stream`, `scan_timeout`, or `scan_failed` for HTTP-family
+traffic, and
 `tcp_require_tls`, `first_bytes_unavailable`, or `signature` for stream (TCP/UDP)
 traffic. Stream
 inspection additionally records `waf.would_block_reason` (the same stream value
@@ -1779,7 +1805,7 @@ fire, then switch to `enforce`.
 | `on_unlisted_content_type` | string | `fail_closed` | What happens to a non-empty request body whose `Content-Type` is outside the scan scope (`body_content_types`, `inspect_multipart`, `inspect_binary_body`) — a relabelled payload a content-type-agnostic backend would still parse. `allow` forwards it uninspected; `fail_closed` (default) rejects it when an enforcing request-body policy applies and records it otherwise, so monitor-only deployments never start blocking; `block` rejects every such body in enforce mode (and satisfies `mode: enforce` admission when the request-body hook can run — request-body inspection on with an active request-body rule or `FE-ENCODING-001`/`002` — and not both `inspect_multipart` and `inspect_binary_body` are on). Bodies are governed on every method once the request declares one (see `body_methods`). It governs HTTP request bodies only (HTTP/1.1, HTTP/2, HTTP/3, gRPC, gRPC-Web), never response bodies or WebSocket messages. Refusing configurations buffer the body and decide over the finalized headers and actual bytes, so empty uploads pass and the rejection arrives at end of stream; gRPC and image bodies are unlisted by default, except the `+json` codecs (`application/grpc+json`, `application/grpc-web+json`), which are scanned as JSON one message at a time (a scanned gRPC body is split into its length-prefixed messages, each `+json` message parsed as its own document; a `grpc-encoding`-compressed message is refused when an enforcing body policy applies, `waf.block_reason=grpc_message_uninspectable`, and recorded as `waf.body_uninspected=grpc_compressed` otherwise; a framing defect after the last complete message is treated the same way as `grpc_malformed_framing`, while the complete messages before it are still scanned). Rejections set `waf.block_reason=content_type`; recorded-but-allowed bodies set `waf.body_uninspected=content_type`. See [Bodies outside the scan scope](waf.md#bodies-outside-the-scan-scope-on_unlisted_content_type). |
 | `on_unlisted_response_content_type` | string | `fail_closed` | Response-side counterpart of `on_unlisted_content_type` for non-empty response bodies outside the same scan scope: `allow` forwards them uninspected, `fail_closed` (default) rejects one when an enforcing response-body policy applies (monitor-only response policy never blocks), `block` rejects every one in enforce mode. Refusing values buffer the unlisted body and decide over the exact bytes; `text/event-stream`, bodiless responses, and exempt requests are never governed. Routes that serve images, archives, or protobuf under enforcing response-body rules list or exempt them, enable `inspect_binary_body`, or set `allow`. Neither value satisfies `mode: enforce` admission on its own. |
 | `on_body_too_large` | string | `fail_closed` | `fail_closed` rejects an oversize governed body when that direction has an enforcing body rule or anomaly scoring, and otherwise scans the first `max_scan_bytes` and records truncation; `scan_truncated` is the explicit compatibility opt-out that always scans only the prefix and forwards the complete body; `skip` skips known-oversized bodies; `block` rejects every oversize governed body in enforce mode and, when a body inspection surface can run, satisfies `mode: enforce` admission on its own; it is also a blocking disposition for the buffered-representation claim on both directions, so an origin-encoded body is decoded before the cap is measured. |
-| `scan_budget_ms` | u64 | `50` | Post-hoc deadline for metadata/header, body, and WebSocket-message scans. `0` disables the timeout wrapper. The synchronous scan cannot be cancelled mid-regex; it always runs to completion and over-budget scans are reported after the scan returns, so an enforcing hit found over budget still rejects. It bounds the scan itself: on the body path the clock starts after the fairness yield, so scheduler re-poll delay is never counted. Size it against `active_rules × max_scan_bytes`. |
+| `scan_budget_ms` | u64 | `50` | Post-hoc deadline for metadata/header, body, and WebSocket-message scans. `0` disables the deadline. The synchronous scan cannot be cancelled mid-regex; it always runs to completion and over-budget scans are reported after the scan returns, so an enforcing hit found over budget still rejects. It bounds the scan itself: the time a large body waits for its scan to start is never counted. Size it against `active_rules × max_scan_bytes`. |
 | `on_scan_timeout` | string | `log_and_allow` | Outcome for a scan that completed **clean** but over `scan_budget_ms` — a body the WAF inspected end to end and found nothing in, so this is a latency control rather than a coverage control. `log_and_allow` (default) forwards with a sampled warning and `waf.scan_timed_out` metadata; `allow` forwards silently. `fail_closed` is the opt-in strict-latency posture: it rejects when the governed body direction carries an enforcing body policy, resolved through `request_body_policy_enforces` / `response_body_policy_enforces` (the same question `on_body_too_large: fail_closed` asks, plus an `on_body_too_large: block` size cap while globally enforcing), so `monitor` mode and monitor-only rule sets without that cap never start blocking. `block` rejects every over-budget scan on every surface, independently of global mode. Request metadata/header/query/path scans are not disposition-aware under `fail_closed` — they are bounded by the frontend's header limits rather than by `max_scan_bytes` — so only `block` applies the strict deadline to them. A timeout rejection sets `waf.action=blocked` with `waf.block_reason=scan_timeout`. |
 | `disallowed_methods` | string[] | `[]` | Methods that should trigger the built-in `FE-METHOD-001` rule when that rule is active. |
 | `log_to_metadata` | bool | `true` | Write WAF metadata such as `waf.rule_hits`, `waf.action`, `waf.severity`, and `waf.matched_fields` (the `query:` / `header:` / `cookie:` / `response_header:` NAMES that matched hits came from, percent-encoded and bounded — never a value) into transaction logs. |

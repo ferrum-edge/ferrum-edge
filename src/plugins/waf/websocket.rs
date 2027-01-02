@@ -71,13 +71,14 @@ use crate::plugins::utils::log_sampling::warn_sampled;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
 use super::rules::{RuleAction, Severity};
-use super::scan::{BodyExtent, ScanOutcome, ScanSubject};
-use super::{BodyDirection, GlobalMode, TimeoutAction, TooLargeAction, Waf};
+use super::scan::{BodyExtent, RuleVerdicts, ScanEngine, ScanOutcome, ScanSubject};
+use super::{BodyDirection, GlobalMode, TimeoutAction, TooLargeAction, Waf, offload};
 use crate::plugins::{
     Plugin, ProxyProtocol, RequestContext, WebSocketFrameDirection, WebSocketSizeLimits,
 };
@@ -92,15 +93,13 @@ const CLOSE_REASON_UNINSPECTABLE: &str = "message could not be inspected";
 /// Immutable, per-connection snapshot of every request-scoped WAF predicate,
 /// resolved once at WebSocket upgrade admission.
 ///
-/// Bounded by construction: two booleans per direction plus one boolean per
-/// compiled rule. Nothing here is attacker-controlled at message time and
-/// nothing grows with session length or message count.
+/// Bounded by construction: a few booleans plus one per compiled rule. Nothing
+/// here is attacker-controlled at message time and nothing grows with session
+/// length or message count.
 pub(super) struct WsSessionPolicy {
-    /// A `global_exemptions.header_present` entry matched the upgrade request,
-    /// suppressing every rule for this session.
-    suppressed_by_request: bool,
-    /// Per-compiled-rule `conditions` verdict, indexed by rule index.
-    rule_conditions: Box<[bool]>,
+    /// Which rules apply to the upgrade request, and so to every message. Shared
+    /// with a scan that runs on another thread.
+    verdicts: Arc<RuleVerdicts>,
     /// Whether client→backend messages are inspected at all.
     inspect_client_to_backend: bool,
     /// Whether backend→client messages are inspected at all.
@@ -137,7 +136,7 @@ impl WsSessionPolicy {
         // A request-wide exemption on the upgrade short-circuits the whole
         // session exactly as it would short-circuit the equivalent HTTP
         // request: nothing is inspected and nothing can block.
-        let exempt = waf.exemptions.request_short_circuits(ctx);
+        let exempt = waf.engine.exemptions.request_short_circuits(ctx);
         let inspect_client_to_backend = !exempt && waf.requires_request_body_buffering();
         let inspect_backend_to_client = !exempt && waf.requires_response_body_buffering();
         let enforcing_client_to_backend =
@@ -151,13 +150,7 @@ impl WsSessionPolicy {
         let strict_size_cap =
             waf.config.on_body_too_large == TooLargeAction::Block && waf.strict_block_applies(ctx);
         Self {
-            suppressed_by_request: waf.exemptions.suppresses_rule_for_request(ctx),
-            rule_conditions: waf
-                .compiled
-                .rules
-                .iter()
-                .map(|rule| rule.matches_conditions(ctx))
-                .collect(),
+            verdicts: Arc::new(RuleVerdicts::of_request(&waf.engine, ctx)),
             inspect_client_to_backend,
             inspect_backend_to_client,
             enforcing_client_to_backend,
@@ -167,24 +160,6 @@ impl WsSessionPolicy {
             timeout_enforcing_backend_to_client: enforcing_backend_to_client
                 || (inspect_backend_to_client && strict_size_cap),
         }
-    }
-
-    /// Replay the admission-time verdict for one rule. Mirrors the HTTP
-    /// `conditions` + `header_present` gate in `Waf::rule_applies`.
-    pub(super) fn rule_applies(&self, rule_index: usize) -> bool {
-        debug_assert!(
-            rule_index < self.rule_conditions.len(),
-            "WAF WebSocket session policy indexed with a foreign rule index"
-        );
-        !self.suppressed_by_request
-            && self
-                .rule_conditions
-                .get(rule_index)
-                .copied()
-                // A foreign index is an internal invariant violation. Release
-                // builds still fail closed by treating the condition as
-                // matched rather than silently skipping an enforcing rule.
-                .unwrap_or(true)
     }
 
     fn inspects(&self, direction: BodyDirection) -> bool {
@@ -231,6 +206,21 @@ fn policy_close(reason: &'static str) -> Message {
         code: CloseCode::Policy,
         reason: reason.into(),
     }))
+}
+
+/// Run the body rules of `direction` over one complete message, or the start of it.
+fn scan_message(
+    engine: &ScanEngine,
+    verdicts: &RuleVerdicts,
+    direction: BodyDirection,
+    payload: &[u8],
+    extent: BodyExtent,
+) -> ScanOutcome {
+    let subject = ScanSubject::Resolved(verdicts);
+    match direction {
+        BodyDirection::Request => engine.scan_request_body_rules(subject, payload, None, extent),
+        BodyDirection::Response => engine.scan_response_body_rules(subject, payload, None),
+    }
 }
 
 /// Terminal Close for an instance the relay never bound to a session
@@ -286,7 +276,8 @@ impl WafWsSession {
             // A `header_present` secret on the upgrade request exempts the
             // session from the strict cap too, as `Waf::clamp_body` does.
             TooLargeAction::Block => {
-                self.waf.config.mode == GlobalMode::Enforce && !self.policy.suppressed_by_request
+                self.waf.config.mode == GlobalMode::Enforce
+                    && !self.policy.verdicts.suppressed_by_request
             }
         };
         // A block is terminal for the session and always recorded. The
@@ -361,7 +352,7 @@ impl WafWsSession {
         let mut first_blocking_rule: Option<&str> = None;
         let mut score: u32 = 0;
         for hit in &outcome.hits {
-            let rule = &self.waf.compiled.rules[hit.rule_index];
+            let rule = &self.waf.engine.compiled.rules[hit.rule_index];
             // A detection-only rule is logged below but takes no part in the
             // message decision: no severity, no score, never blocking.
             if !rule.detection_only {
@@ -438,7 +429,7 @@ impl WafWsSession {
     /// `on_scan_timeout` for a message whose scan ran over budget without a
     /// confirmed blocking hit. Mirrors `Waf::finish_timeout`.
     ///
-    /// The scan always runs (`run_body_scan_with_budget` is post-hoc only), so
+    /// The scan always runs (the scan budget is post-hoc only), so
     /// this decides the clean-but-late message: the WAF inspected it end to end
     /// and nothing matched. The opt-in `fail_closed` closes exactly when that
     /// direction carries an enforcing body policy, resolved through the
@@ -458,7 +449,7 @@ impl WafWsSession {
         let block = match self.waf.config.on_scan_timeout {
             // A `header_present`-exempt session is not closed on a clean but
             // late message either, mirroring `Waf::finish_timeout`.
-            TimeoutAction::Block => !self.policy.suppressed_by_request,
+            TimeoutAction::Block => !self.policy.verdicts.suppressed_by_request,
             TimeoutAction::FailClosed => self.policy.timeout_enforces(body_direction(direction)),
             TimeoutAction::Allow | TimeoutAction::LogAndAllow => false,
         };
@@ -587,23 +578,47 @@ impl Plugin for WafWsSession {
             Err(terminal) => return terminal,
         };
         let extent = BodyExtent::of(payload.len() < message_len);
+        let scan_budget = self.waf.scan_budget();
 
-        // The scan subject is built inside the closure so nothing but `&self`
-        // (and the message slice) is held across the budget yield.
-        let outcome = self
-            .waf
-            .run_body_scan_with_budget_for_len(payload.len(), || {
-                let subject = ScanSubject::WebSocketSession(&self.policy);
-                match governed {
-                    BodyDirection::Request => self
-                        .waf
-                        .scan_request_body_rules(subject, payload, None, extent),
-                    BodyDirection::Response => {
-                        self.waf.scan_response_body_rules(subject, payload, None)
-                    }
+        // The relay awaits this hook before it reads the next message of this
+        // direction, so a scan on another thread cannot reorder messages.
+        let outcome = if !offload::applies(payload.len()) {
+            let (engine, verdicts) = (&self.waf.engine, &self.policy.verdicts);
+            Ok(scan_budget.time(|| scan_message(engine, verdicts, governed, payload, extent)))
+        } else {
+            // Both message kinds share their buffer, so nothing is copied.
+            let shared = match message {
+                Message::Text(text) => Bytes::from(text.clone()),
+                Message::Binary(bytes) => bytes.clone(),
+                _ => return self.uninspectable(proxy_id, connection_id, direction, "raw_frame"),
+            };
+            let payload = shared.slice_ref(payload);
+            let engine = Arc::clone(&self.waf.engine);
+            let verdicts = Arc::clone(&self.policy.verdicts);
+            match offload::slot().await {
+                Ok(slot) => {
+                    offload::run(slot, move || {
+                        scan_budget
+                            .time(|| scan_message(&engine, &verdicts, governed, &payload, extent))
+                    })
+                    .await
                 }
-            })
-            .await;
+                Err(failed) => Err(failed),
+            }
+        };
+        let Ok(outcome) = outcome else {
+            // Nothing is known about the message, so no mode or disposition lets
+            // it pass.
+            warn_sampled!(
+                target: "waf",
+                plugin = "waf",
+                proxy = %proxy_id,
+                connection_id,
+                direction = direction_label(direction),
+                "WAF closed a WebSocket session: a message scan did not complete"
+            );
+            return Some(policy_close(CLOSE_REASON_UNINSPECTABLE));
+        };
         self.finish(proxy_id, connection_id, direction, &outcome)
     }
 }

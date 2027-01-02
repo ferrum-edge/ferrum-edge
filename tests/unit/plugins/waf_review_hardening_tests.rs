@@ -1102,7 +1102,7 @@ fn non_canonical_exemption_paths_are_rejected_at_admission() {
 
 #[tokio::test]
 async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
-    use ferrum_edge::_test_support::bind_waf_grpc_decode_budget_for_test;
+    use ferrum_edge::_test_support::bind_waf_body_budget_for_test;
 
     let probe: &'static ResponseBufferBudgetProbe =
         Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
@@ -1114,7 +1114,7 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
     // Admitted: decoded and scanned as before, and the charge is released
     // once the scan is done.
     let mut plugin = waf(enforcing_body_text_rule("enforce")).unwrap();
-    bind_waf_grpc_decode_budget_for_test(&mut plugin, probe);
+    bind_waf_body_budget_for_test(&mut plugin, probe);
     let (result, request) = final_request_body(&plugin, "POST", &headers, body.as_bytes()).await;
     assert!(is_reject(&result));
     assert_eq!(meta(&request, "waf.rule_hits"), Some("BODY-NEEDLE"));
@@ -1148,7 +1148,7 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
     let clean = base64::engine::general_purpose::STANDARD
         .encode(grpc_frame(0, br#"{"user":{"bio":"hello"}}"#));
     let mut json_path = waf(json_path_bio_rule()).unwrap();
-    bind_waf_grpc_decode_budget_for_test(&mut json_path, probe);
+    bind_waf_body_budget_for_test(&mut json_path, probe);
     let (result, request) =
         final_request_body(&json_path, "POST", &headers, clean.as_bytes()).await;
     assert!(
@@ -1165,7 +1165,7 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
 
     // Monitoring: recorded, not refused.
     let mut monitor = waf(enforcing_body_text_rule("monitor")).unwrap();
-    bind_waf_grpc_decode_budget_for_test(&mut monitor, probe);
+    bind_waf_body_budget_for_test(&mut monitor, probe);
     let (result, request) = final_request_body(&monitor, "POST", &headers, body.as_bytes()).await;
     assert!(matches!(result, PluginResult::Continue));
     assert_eq!(
@@ -1177,7 +1177,7 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
     let mut json_path_monitor = json_path_bio_rule();
     json_path_monitor["mode"] = json!("monitor");
     let mut json_path_monitor = waf(json_path_monitor).unwrap();
-    bind_waf_grpc_decode_budget_for_test(&mut json_path_monitor, probe);
+    bind_waf_body_budget_for_test(&mut json_path_monitor, probe);
     let (result, request) =
         final_request_body(&json_path_monitor, "POST", &headers, clean.as_bytes()).await;
     assert!(matches!(result, PluginResult::Continue));
@@ -1189,7 +1189,7 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
 
     // Response bodies are charged the same way.
     let mut response_plugin = waf(enforcing_response_rule()).unwrap();
-    bind_waf_grpc_decode_budget_for_test(&mut response_plugin, probe);
+    bind_waf_body_budget_for_test(&mut response_plugin, probe);
     let response_body =
         base64::engine::general_purpose::STANDARD.encode(grpc_frame(0, br#"{"ok":true}"#));
     let mut response_ctx = ctx("POST", "/rpc");

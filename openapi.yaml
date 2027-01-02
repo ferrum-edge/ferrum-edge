@@ -35181,16 +35181,16 @@ components:
           maximum: 18446744073709551615
           default: 50
           description: >-
-            Post-hoc scan deadline in milliseconds; 0 disables the timeout
-            wrapper. Parsed as an unsigned 64-bit integer, so a negative or
+            Post-hoc scan deadline in milliseconds; 0 disables the
+            deadline. Parsed as an unsigned 64-bit integer, so a negative or
             above-u64 value is rejected at construction. The deadline is
             post-hoc only on every surface, including bodies and WebSocket
             messages: the scan always runs and its hits always decide first, so
             an enforcing rule that matched still rejects even when the scan
             finished over budget. on_scan_timeout governs only a scan that
             completed clean but late. The budget bounds the scan itself: the
-            clock starts after the body path's fairness yield, so scheduler
-            re-poll delay is never counted. Size it against
+            time that a large body waits for its scan to start is never
+            counted. Size it against
             active_rules x max_scan_bytes, the only term that is under the
             operator's control.
         max_scan_bytes:
