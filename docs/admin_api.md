@@ -1021,6 +1021,10 @@ as for every write.
   `cert_field: san_dns`, two damaged consumers block each other's repair and the
   removal of the policy, and so do two damaged plugin configs. Then repair one of
   them in the database.
+- An enabled `prometheus_metrics` plugin config is checked against the plugin
+  configs of every namespace. So the `PUT` that repairs it answers `503` while
+  another plugin config is damaged, also in another namespace. Repair the others
+  first.
 - A damaged `mtls_auth`, `tcp_connection_throttle` or `udp_rate_limiting` plugin
   config can block other repairs, because nobody can tell whether it is a policy
   that they have to follow. Repair it first. Two of them can block each other;
@@ -1036,6 +1040,12 @@ as for every write.
 - Until the last damaged resource is repaired, a repair can answer `503` with
   `"applied": false`. It is stored then, but the gateway cannot load the
   configuration yet.
+- On the SQL databases, a `PUT` does not write the ownership tag (`api_spec_id`).
+  If that column of a proxy or plugin config cannot be decoded, the `PUT` is
+  stored, but the resource is still damaged. Repair the column in the database, or
+  delete the resource.
+- On SQLite, a text value that is not valid UTF-8 has to be repaired in the
+  database. The driver cannot return such a row, so `PUT` and `DELETE` answer `503`.
 - On MongoDB, some damage has to be repaired in the database: a namespace record
   or a gateway trust bundle that cannot be decoded, and a document whose `_id` is
   not `<namespace>:<id>`.
