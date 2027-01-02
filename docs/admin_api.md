@@ -1022,7 +1022,7 @@ as for every write.
   removal of the policy, and so do two damaged plugin configs. Then repair one of
   them in the database.
 - An enabled `prometheus_metrics` plugin config is checked against the plugin
-  configs of every namespace. So the `PUT` that repairs it answers `503` while
+  configs of every namespace. So the `PUT` that repairs it can answer `503` while
   another plugin config is damaged, also in another namespace. Repair the others
   first.
 - A damaged `mtls_auth`, `tcp_connection_throttle` or `udp_rate_limiting` plugin
@@ -1041,9 +1041,8 @@ as for every write.
   `"applied": false`. It is stored then, but the gateway cannot load the
   configuration yet.
 - On the SQL databases, a `PUT` does not write the ownership tag (`api_spec_id`).
-  If that column of a proxy or plugin config cannot be decoded, the `PUT` is
-  stored, but the resource is still damaged. Repair the column in the database, or
-  delete the resource.
+  If that column of a proxy or plugin config cannot be decoded, a `PUT` does not
+  repair the resource, even when it succeeds. Repair the column in the database.
 - On SQLite, a text value that is not valid UTF-8 has to be repaired in the
   database. The driver cannot return such a row, so `PUT` and `DELETE` answer `503`.
 - On MongoDB, some damage has to be repaired in the database: a namespace record
