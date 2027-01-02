@@ -90,8 +90,8 @@ pub use crate::config::db_backend::{
     DbFailoverTopologyState, DbTlsReconnectError, DbTlsReconnectStage, FullConfigLoadPurpose,
     IncrementalResult, MtlsDnsAdmissionUnavailable, MtlsDnsIdentityConflict,
     NamespaceConfigAdmissionLeaseBackend, NamespaceResourceCounts, NamespacedResourceId,
-    PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, SnapshotDataIntegrityError, SortOrder,
-    TcpConnectionThrottleAttachmentConflict, extract_db_hostname, redact_url,
+    PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, ProxySubsetReference, SnapshotDataIntegrityError,
+    SortOrder, TcpConnectionThrottleAttachmentConflict, extract_db_hostname, redact_url,
 };
 
 pub(crate) const CONFIG_ADMISSION_LEASE_DURATION_MILLIS: i64 = 120_000;
@@ -314,6 +314,13 @@ pub(crate) const MYSQL_PROXY_ROUTE_LOCK_INSERT_SQL: &str = "INSERT INTO proxy_ro
 /// `config_changes.resource_type` for gateway trust-bundle mutations. The
 /// incremental loaders match on this exact string.
 pub(crate) const GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE: &str = "gateway_trust_bundle";
+
+/// The proxies of a namespace that name one upstream together with a subset.
+/// Without `ORDER BY`: asked for the order of `id`, SQLite reads the whole
+/// namespace through `idx_proxies_ns_id` instead of seeking
+/// `idx_proxies_ns_upstream_id`.
+pub(crate) const PROXY_SUBSET_REFERENCES_SQL: &str = "SELECT id, upstream_subset FROM proxies \
+     WHERE namespace = ? AND upstream_id = ? AND upstream_subset IS NOT NULL";
 
 /// The newest retained change sequence of each of `resource_types` types in a
 /// namespace. Binds `(namespace, resource_type)` once per type.
@@ -8119,6 +8126,33 @@ impl DatabaseStore {
         Ok(row.is_some())
     }
 
+    /// See [`DatabaseBackend::list_proxy_subset_references`]. Served by
+    /// `idx_proxies_ns_upstream_id`.
+    pub async fn list_proxy_subset_references(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
+        let start = Instant::now();
+        let rows: Vec<AnyRow> = sqlx::query(self.q(PROXY_SUBSET_REFERENCES_SQL))
+            .bind(namespace)
+            .bind(upstream_id)
+            .fetch_all(&self.pool())
+            .await?;
+        self.check_slow_query("list_proxy_subset_references", start);
+        let mut references = Vec::with_capacity(rows.len());
+        for row in &rows {
+            if let Some(subset) = optional_utf8_text_column(row, "upstream_subset")? {
+                references.push(ProxySubsetReference {
+                    proxy_id: row.try_get("id")?,
+                    subset,
+                });
+            }
+        }
+        references.sort_unstable();
+        Ok(references)
+    }
+
     /// Validate that a proxy's plugin associations reference existing
     /// proxy-scoped plugin configs targeted at the same proxy, and that the
     /// resolved plugin names remain unique for that proxy.
@@ -15003,6 +15037,14 @@ impl DatabaseBackend for DatabaseStore {
         keys: &[RouteKey],
     ) -> Result<HashSet<RouteKey>, anyhow::Error> {
         DatabaseStore::stored_route_keys(self, namespace, keys).await
+    }
+
+    async fn list_proxy_subset_references(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
+        DatabaseStore::list_proxy_subset_references(self, namespace, upstream_id).await
     }
 
     async fn cleanup_orphaned_upstream(

@@ -932,6 +932,11 @@ pub mod _test_support {
         crate::admin::restore_envelope_field_names_for_test()
     }
 
+    /// The statement that lists the proxies naming a subset of an upstream, with
+    /// `?` placeholders.
+    pub const PROXY_SUBSET_REFERENCES_SQL_FOR_TEST: &str =
+        crate::config::db_loader::PROXY_SUBSET_REFERENCES_SQL;
+
     /// The statement the admin list revision runs on SQL for this many resource
     /// types, with `?` placeholders.
     pub fn newest_config_changes_sql_for_test(resource_types: usize) -> String {

@@ -9284,6 +9284,144 @@ async fn test_upstream_update_rejects_removing_referenced_subset() {
     );
 }
 
+/// Store the upstream reference of an existing proxy behind the Admin API, which
+/// refuses a reference to a missing upstream.
+async fn point_proxy_at_missing_upstream(
+    store: &DatabaseStore,
+    proxy_id: &str,
+    upstream_id: &str,
+    subset: Option<&str>,
+) {
+    let mut conn = store.pool().acquire().await.unwrap();
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let updated = sqlx::query(
+        "UPDATE proxies SET upstream_id = ?, upstream_subset = ? \
+         WHERE id = ? AND namespace = 'ferrum'",
+    )
+    .bind(upstream_id)
+    .bind(subset)
+    .bind(proxy_id)
+    .execute(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+}
+
+/// A create asks the database only for the proxies that name the new upstream
+/// together with a subset, instead of decoding every proxy of the namespace
+/// (issue #8490). The refusal stays the same.
+#[tokio::test]
+async fn test_upstream_create_checks_only_proxies_that_reference_it() {
+    let tc = TestConfig::default();
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("subset_create.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
+    let store = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .unwrap();
+    let (base_url, _shutdown) = start_test_admin(db_admin_state(&tc, store.clone(), None)).await;
+    let token = generate_test_token(&tc);
+
+    for id in ["ref-b", "ref-a", "ref-kept", "no-subset", "other", "broken"] {
+        let proxy = json!({
+            "id": id,
+            "listen_path": format!("/{id}"),
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080,
+        });
+        let (status, body) = admin_post(&base_url, "/proxies", &token, &proxy).await;
+        assert_eq!(status, 201, "create proxy {id}: {body}");
+    }
+    for (id, upstream, subset) in [
+        ("ref-b", "late", Some("canary")),
+        ("ref-a", "late", Some("canary")),
+        ("ref-kept", "late", Some("stable")),
+        ("no-subset", "late", None),
+        ("other", "elsewhere", Some("canary")),
+    ] {
+        point_proxy_at_missing_upstream(&store, id, upstream, subset).await;
+    }
+    // Another proxy of the namespace that cannot be decoded must not matter.
+    sqlx::query("UPDATE proxies SET hosts = 'not json' WHERE id = 'broken'")
+        .execute(&store.pool())
+        .await
+        .unwrap();
+    assert!(
+        store
+            .list_proxies_paginated("ferrum", 100, 0)
+            .await
+            .is_err(),
+        "the fixture must hold a proxy that a full listing cannot decode"
+    );
+
+    let references: Vec<(String, String)> = store
+        .list_proxy_subset_references("ferrum", "late")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|reference| (reference.proxy_id, reference.subset))
+        .collect();
+    let expected = [
+        ("ref-a", "canary"),
+        ("ref-b", "canary"),
+        ("ref-kept", "stable"),
+    ]
+    .map(|(id, subset)| (id.to_string(), subset.to_string()));
+    assert_eq!(references, expected);
+    assert!(
+        store
+            .list_proxy_subset_references("another-namespace", "late")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let upstream = |id: &str, subsets: Value| {
+        json!({
+            "id": id,
+            "targets": [
+                {"host": "10.0.0.1", "port": 8080, "tags": {"version": "stable"}},
+                {"host": "10.0.0.2", "port": 8080, "tags": {"version": "canary"}}
+            ],
+            "subsets": subsets,
+        })
+    };
+    let stable = json!({"name": "stable", "labels": {"version": "stable"}});
+    let canary = json!({"name": "canary", "labels": {"version": "canary"}});
+
+    let refused = upstream("late", json!([stable]));
+    let (status, body) = admin_post(&base_url, "/upstreams", &token, &refused).await;
+    assert_eq!(status, 400, "a referenced subset is missing: {body}");
+    let error = body["error"].as_str().unwrap_or("");
+    for proxy in ["ref-a", "ref-b"] {
+        assert!(
+            error.contains(&format!(
+                "upstream 'late' cannot remove subset 'canary' while proxy '{proxy}' references it"
+            )),
+            "{body}"
+        );
+    }
+    for proxy in ["ref-kept", "no-subset", "other"] {
+        assert!(!error.contains(proxy), "{proxy} is not stranded: {body}");
+    }
+
+    let unrelated = upstream("fresh", json!([stable]));
+    let (status, body) = admin_post(&base_url, "/upstreams", &token, &unrelated).await;
+    assert_eq!(status, 201, "nothing names this upstream: {body}");
+
+    let complete = upstream("late", json!([stable, canary]));
+    let (status, body) = admin_post(&base_url, "/upstreams", &token, &complete).await;
+    assert_eq!(status, 201, "every referenced subset exists: {body}");
+}
+
 // ============================================================================
 // DB Outage Write Blocking Tests (503 via db_available flag)
 // ============================================================================
