@@ -5387,13 +5387,19 @@ impl AdminResource for PluginConfig {
 
         if crate::plugins::transaction_log_schema::participates_in_config_graph(resource) {
             // Constructed below, with the log schemas of its namespace.
-            if let Err(error) = super::validate_plugin_config_rules(resource).and_then(|()| {
+            let plugin_config = resource.clone();
+            let backend_allow_ips = state.backend_allow_ips.clone();
+            let validated = pattern_admission::run_plugin_validation(move || {
+                super::validate_plugin_config_rules(&plugin_config)?;
                 crate::plugins::validate_plugin_config_policy_only(
-                    &resource.plugin_name,
-                    &resource.config,
-                    &state.backend_allow_ips,
+                    &plugin_config.plugin_name,
+                    &plugin_config.config,
+                    &backend_allow_ips,
                 )
-            }) {
+            })
+            .await
+            .and_then(|validated| validated);
+            if let Err(error) = validated {
                 return Err(AfterValidateError::BadRequest(vec![format!(
                     "Invalid plugin config: {}",
                     error

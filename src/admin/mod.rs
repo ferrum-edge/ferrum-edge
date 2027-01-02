@@ -10796,9 +10796,10 @@ pub(crate) async fn collect_plugin_config_admission_errors(
 /// client and egress policy, so restore admission (and the offline
 /// `validate --backup` check) can run it without an `AdminState`.
 ///
-/// The rows' patterns, and those of `routes` with a regex `listen_path`, draw
-/// on one budget per namespace. Restore passes the whole prospective namespace,
-/// so an over-budget backup is refused before anything is cleared.
+/// The patterns of enabled rows, and those of `routes` with a regex
+/// `listen_path`, draw on one budget per namespace. Restore passes the whole
+/// prospective namespace, so an over-budget backup is refused before anything is
+/// cleared.
 pub(crate) fn collect_plugin_config_admission_errors_with(
     http_client: &plugins::PluginHttpClient,
     backend_allow_ips: &crate::config::BackendEgressPolicy,
@@ -10825,7 +10826,7 @@ pub(crate) fn collect_plugin_config_admission_errors_with(
             // a second time (issue #7216).
             continue;
         }
-        if let Err(err) = pattern_budgets.run(&plugin_config.namespace, || {
+        let validate = || {
             if crate::plugins::transaction_log_schema::participates_in_config_graph(plugin_config) {
                 // Constructed later, with the log schemas of its namespace.
                 validate_plugin_config_rules(plugin_config)?;
@@ -10837,7 +10838,16 @@ pub(crate) fn collect_plugin_config_admission_errors_with(
             } else {
                 validate_plugin_config_definition(plugin_config, http_client.clone())
             }
-        }) {
+        };
+        // No gateway compiles the patterns of a disabled row, and a single write
+        // does not count them either: counted here, they would make a backup of
+        // a running namespace impossible to restore.
+        let validated = if plugin_config.enabled {
+            pattern_budgets.run(&plugin_config.namespace, validate)
+        } else {
+            validate()
+        };
+        if let Err(err) = validated {
             validation_errors.push(format!(
                 "PluginConfig '{}': invalid config: {}",
                 plugin_config.id, err

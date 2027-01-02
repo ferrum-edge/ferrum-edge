@@ -73,7 +73,7 @@ another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
 
 ### Plugin configs with a log schema are checked like all others (#6539)
 
-**Breaking.** The Admin API refuses two kinds of plugin config that it stored before. The gateways already refused to
+**Breaking.** The Admin API refuses three kinds of plugin config that it stored before. The gateways already refused to
 load a configuration that contains one, so nothing changes for a gateway that runs.
 
 - A disabled `kafka_logging` config with a `schema_ref` and a `producer_config` key that needs
@@ -81,6 +81,8 @@ load a configuration that contains one, so nothing changes for a gateway that ru
   refused it before too.
 - With `FERRUM_FIPS_MODE=enforce`, an enabled config that breaks a [FIPS rule](fips.md#what-fips-mode-enforces) and has a
   `schema_ref` or comes from an API spec.
+- Only `POST /restore` stored these: enabled configs with a log schema whose `trigger` regular expressions take the
+  namespace over its [limit of 128 MiB](plugins.md#regular-expression-budgets).
 
 `POST` and `PUT /plugins/config`, `POST /batch` and `POST /restore` answer `400`, and a write of an API spec answers
 `422`. Nothing is stored.
@@ -95,15 +97,16 @@ ferrum-edge validate -m database --backup backup.json
 ```
 
 It reports the rule for each one, but it withholds the ID of the plugin config and the Kafka key. This lists the plugin
-configs that can be meant:
+configs that the first two points can mean:
 
 ```bash
-jq -c '.plugin_configs[] | select(.config.schema_ref or .api_spec_id)
-  | {id, plugin_name, enabled, api_spec_id, kafka_keys: (.config.producer_config // {} | keys)}' backup.json
+jq -c '.plugin_configs[] | select(.api_spec_id or (.config | type == "object" and has("schema_ref")))
+  | {id, plugin_name, enabled, api_spec_id, kafka_keys: [.config | objects.producer_config | objects | keys[]]}' backup.json
 ```
 
-Remove the key or change the setting. If you need the Kafka key, set `FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true` on every
-node. The FIPS rules do not apply to a disabled plugin config.
+Remove the key, change the setting or make the regular expressions smaller. If you need the Kafka key, set
+`FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true` on every node. The FIPS rules and the limit do not apply to a disabled plugin
+config.
 
 ## Upgrading to 1.7.0
 

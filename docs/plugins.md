@@ -73,10 +73,11 @@ The size is an estimate, in bytes, of the compiled form:
 
 A few fields keep a tighter limit of their own (for example CORS origin
 patterns and plugin triggers). Patterns that ship with the gateway, such as the
-default WAF rules and the built-in PII patterns, are not counted. The limits are
-fixed. A config over one of them is refused like any other invalid config, and
-the error names the limit. An admin write that lowers the size of a namespace
-already over its limit is accepted, so it can be brought back step by step.
+default WAF rules and the built-in PII patterns, are not counted, and a disabled
+plugin config does not count towards its namespace. The limits are fixed. A
+config over one of them is refused like any other invalid config, and the error
+names the limit. An admin write that lowers the size of a namespace already over
+its limit is accepted, so it can be brought back step by step.
 
 To make a pattern smaller, prefer an ASCII class to a Unicode one
 (`[A-Za-z0-9_]{1,200}` instead of `\w{1,200}`), and an unbounded repetition to a
