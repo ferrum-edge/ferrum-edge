@@ -53,6 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   open. While a stream stays open, this buffer can take up to 24 KB more than
   before. As before, a body that is read slowly keeps the buffers it was read
   into, and these can now be 32 KB each.
+- **Creating an upstream no longer reads every proxy of the namespace (issue #8490).** `POST /upstreams`, and an update
+  that removes a subset, check that no proxy names a subset the upstream does not have. This loaded all proxies of the
+  namespace, 1,000 at a time. It now asks the database only for the proxies that name this upstream and a subset. A
+  stored proxy that cannot be read no longer makes the check fail unless it is one of these. The rules do not change,
+  and no index or migration is needed.
 
 ### Fixed
 
@@ -91,6 +96,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace led to a full reload and that reload was refused or failed, the control plane did not remember which changes
   of the other namespaces it had already sent in that poll. It sent them again at the next poll with a higher mesh
   revision, and at every poll with `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` set to `1`.
+- **Mesh updates after a full reload that reads only some of the namespaces (issue #8510).** When a control plane reloads
+  several namespaces from a database and cannot read one of them, or refuses its content, it keeps that namespace as it
+  was. The mesh revision then left out the changes of that namespace, so new content of the other namespaces could go out
+  at a revision that the mesh data planes already had. They refused it and ended the stream until the revision grew
+  again. The revision now counts the kept namespace at the position of its last accepted content. Control planes that
+  serve one namespace, or all of them, were not affected.
 - **The change log is trimmed after fenced deployment changes.** Replacing an API spec or removing a proxy with a token from
   `GET /deployment-snapshot` added change records on MongoDB but never started the cleanup that every other write starts.
   PostgreSQL, MySQL and SQLite skipped it when a replaced API spec changed only its document and no resource. In a

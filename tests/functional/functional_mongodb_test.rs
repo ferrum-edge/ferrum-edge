@@ -5230,6 +5230,86 @@ async fn test_mongodb_uniqueness_checks_use_partial_indexes() {
     }
 }
 
+/// The subset check of an upstream create reads only the proxies that name the
+/// upstream, through the `upstream_id` index (issue #8490).
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_proxy_subset_references_read_only_matching_proxies() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    const OTHERS: usize = 2_000;
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    // None of these documents is a complete proxy, so a read that decodes whole
+    // proxies fails.
+    let proxy = |namespace: &str, id: &str, upstream: &str| {
+        doc! {
+            "_id": mongo_doc_id(namespace, id),
+            "id": id,
+            "namespace": namespace,
+            "upstream_id": upstream,
+        }
+    };
+    let with_subset = |mut document: Document, subset: Bson| {
+        document.insert("upstream_subset", subset);
+        document
+    };
+    let mut documents: Vec<Document> = (0..OTHERS)
+        .map(|n| {
+            with_subset(
+                proxy("ferrum", &format!("other-{n}"), &format!("up-{n}")),
+                "canary".into(),
+            )
+        })
+        .collect();
+    documents.extend([
+        with_subset(proxy("ferrum", "ref-b", "late"), "canary".into()),
+        with_subset(proxy("ferrum", "ref-a", "late"), "stable".into()),
+        with_subset(proxy("ferrum", "null-subset", "late"), Bson::Null),
+        proxy("ferrum", "no-subset", "late"),
+        with_subset(proxy("another", "foreign", "late"), "canary".into()),
+    ]);
+    observer
+        .collection::<Document>("proxies")
+        .insert_many(&documents)
+        .await
+        .expect("seed proxies");
+
+    start_profiling(&observer).await;
+    let references: Vec<(String, String)> = store
+        .list_proxy_subset_references("ferrum", "late")
+        .await
+        .expect("subset references")
+        .into_iter()
+        .map(|reference| (reference.proxy_id, reference.subset))
+        .collect();
+    let expected = [("ref-a", "stable"), ("ref-b", "canary")]
+        .map(|(id, subset)| (id.to_string(), subset.to_string()));
+    assert_eq!(references, expected);
+
+    let entries = stop_profiling(&observer, "proxies").await;
+    assert_eq!(entries.len(), 1, "one query: {entries:?}");
+    let plan = entries[0].get_str("planSummary").expect("planSummary");
+    assert!(
+        plan.starts_with("IXSCAN") && plan.contains("upstream_id"),
+        "must use the upstream_id index, got {plan}"
+    );
+    let examined = profiled_count(&entries[0], "docsExamined");
+    assert!(
+        examined <= 5,
+        "examined {examined} documents for 5 that name the upstream"
+    );
+    observer.drop().await.expect("drop per-run database");
+}
+
 /// The declared replica-set fixture as `(url, replica_set)`, or `None` (after
 /// a SKIP line) when this run has none.
 async fn available_replica_set() -> Option<(String, String)> {
