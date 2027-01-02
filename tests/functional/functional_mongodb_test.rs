@@ -2366,6 +2366,40 @@ enum StoredDamage {
     Bytes,
 }
 
+/// Takes the UTF-8 out of a stored string. In BSON that is its type, its name, four
+/// bytes for its length, and the text; `field` is the type and the name.
+async fn damage_stored_text(
+    observer: &MongoDatabase,
+    namespace: &str,
+    table: &str,
+    id: &str,
+    field: &[u8],
+) {
+    use mongodb::bson::RawDocumentBuf;
+
+    let filter = doc! { "_id": mongo_doc_id(namespace, id) };
+    let documents = observer.collection::<RawDocumentBuf>(table);
+    let stored = documents
+        .find_one(filter.clone())
+        .await
+        .expect("read the stored bytes")
+        .expect("the document to damage");
+    let mut bytes = stored.into_bytes();
+    let at = bytes
+        .windows(field.len())
+        .position(|window| window == field)
+        .expect("the value to damage")
+        + field.len()
+        + 4;
+    bytes[at] = 0xff;
+    let damaged = RawDocumentBuf::from_bytes(bytes).expect("the length is unchanged");
+    let replaced = documents
+        .replace_one(filter, damaged)
+        .await
+        .expect("damage a stored string");
+    assert_eq!(replaced.modified_count, 1, "{table} {id}");
+}
+
 async fn damage_stored_document(
     observer: &MongoDatabase,
     namespace: &str,
@@ -2373,8 +2407,6 @@ async fn damage_stored_document(
     id: &str,
     damage: StoredDamage,
 ) {
-    use mongodb::bson::RawDocumentBuf;
-
     let filter = doc! { "_id": mongo_doc_id(namespace, id) };
     let replaced = match damage {
         StoredDamage::Shape => {
@@ -2389,30 +2421,14 @@ async fn damage_stored_document(
             documents.update_one(filter, update).await
         }
         StoredDamage::Bytes => {
-            let documents = observer.collection::<RawDocumentBuf>(table);
-            let stored = documents
-                .find_one(filter.clone())
-                .await
-                .expect("read the stored bytes")
-                .expect("the document to damage");
-            // The username is the value that a repair needs the most. A BSON string
-            // is its type, its name, four bytes for its length, and the text.
+            // The username is the value that a repair needs the most.
             let field: &[u8] = match table {
                 "proxies" => b"\x02backend_host\0",
                 "consumers" => b"\x02username\0",
                 "upstreams" => b"\x02host\0",
                 _ => b"\x02plugin_name\0",
             };
-            let mut bytes = stored.into_bytes();
-            let at = bytes
-                .windows(field.len())
-                .position(|window| window == field)
-                .expect("the value to damage")
-                + field.len()
-                + 4;
-            bytes[at] = 0xff;
-            let damaged = RawDocumentBuf::from_bytes(bytes).expect("the length is unchanged");
-            documents.replace_one(filter, damaged).await
+            return damage_stored_text(observer, namespace, table, id, field).await;
         }
     }
     .expect("damage a stored document");
@@ -2524,16 +2540,21 @@ async fn assert_undecodable_documents_are_repaired(
         .await;
     assert_eq!(status, 200, "its own credentials are no conflict: {reply}");
 
-    // Somebody changed the username too, also to the id, which is reserved as
-    // well. The original one still counts, because an `access_control` names it.
-    let member = json!({"id": "retitled", "username": "original", "custom_id": "custom"});
-    let list = json!({"id": "retitled-acl", "plugin_name": "access_control",
-        "scope": "proxy_group", "config": {"allowed_consumers": ["original"]}});
-    for (path, body) in [("/consumers", &member), ("/plugins/config", &list)] {
-        let (status, reply) = api.call(Method::POST, path, Some(body)).await;
-        assert_eq!(status, 201, "{reply}");
-    }
-    for changed in ["changed", "retitled"] {
+    // Somebody changed the username too. The original one still counts, because an
+    // `access_control` names it, also if it is the id or the custom id as well, or
+    // if the new one is the id.
+    for (original, changed) in [
+        ("original", "changed"),
+        ("original", "retitled"),
+        ("retitled", "changed"),
+    ] {
+        let member = json!({"id": "retitled", "username": original, "custom_id": "original"});
+        let list = json!({"id": "retitled-acl", "plugin_name": "access_control",
+            "scope": "proxy_group", "config": {"allowed_consumers": [original]}});
+        for (path, body) in [("/consumers", &member), ("/plugins/config", &list)] {
+            let (status, reply) = api.call(Method::POST, path, Some(body)).await;
+            assert_eq!(status, 201, "{reply}");
+        }
         let replaced = observer
             .collection::<Document>("consumers")
             .update_one(
@@ -2544,21 +2565,20 @@ async fn assert_undecodable_documents_are_repaired(
             .expect("damage the consumer");
         assert_eq!(replaced.modified_count, 1);
         let renamed = json!({"id": "retitled", "username": changed});
-        for (method, body, expected) in [
-            (Method::DELETE, None, 409),
-            (Method::PUT, Some(&renamed), 409),
-            (Method::PUT, Some(&member), 200),
+        let list = "/plugins/config/retitled-acl?expected_proxy_ids=";
+        for (method, path, body, expected) in [
+            (Method::DELETE, "/consumers/retitled", None, 409),
+            (Method::PUT, "/consumers/retitled", Some(&renamed), 409),
+            (Method::PUT, "/consumers/retitled", Some(&member), 200),
+            (Method::DELETE, list, None, 204),
+            (Method::DELETE, "/consumers/retitled", None, 204),
         ] {
-            let (status, reply) = api.call(method.clone(), "/consumers/retitled", body).await;
-            assert_eq!(status, expected, "{method} {changed} {body:?}: {reply}");
+            let (status, reply) = api.call(method.clone(), path, body).await;
+            assert_eq!(
+                status, expected,
+                "{method} {path} {original} {changed}: {reply}"
+            );
         }
-    }
-    for path in [
-        "/plugins/config/retitled-acl?expected_proxy_ids=",
-        "/consumers/retitled",
-    ] {
-        let (status, reply) = api.call(Method::DELETE, path, None).await;
-        assert_eq!(status, 204, "{path}: {reply}");
     }
     // The damage of a proxy is in its id. Its key still shows which one it is.
     let numbered = json!({"id": "numbered", "listen_path": "/numbered",
@@ -2569,15 +2589,22 @@ async fn assert_undecodable_documents_are_repaired(
         let (status, reply) = api.call(Method::POST, path, Some(body)).await;
         assert_eq!(status, 201, "{reply}");
     }
-    let replaced = observer
-        .collection::<Document>("proxies")
-        .update_one(
-            doc! { "_id": mongo_doc_id("ferrum", "numbered") },
-            doc! { "$set": { "id": 7 } },
-        )
-        .await
-        .expect("damage the id of the proxy");
-    assert_eq!(replaced.modified_count, 1);
+    match damage {
+        StoredDamage::Shape => {
+            let replaced = observer
+                .collection::<Document>("proxies")
+                .update_one(
+                    doc! { "_id": mongo_doc_id("ferrum", "numbered") },
+                    doc! { "$set": { "id": 7 } },
+                )
+                .await
+                .expect("damage the id of the proxy");
+            assert_eq!(replaced.modified_count, 1);
+        }
+        StoredDamage::Bytes => {
+            damage_stored_text(&observer, "ferrum", "proxies", "numbered", b"\x02id\0").await;
+        }
+    }
     damage_stored_document(
         &observer,
         "ferrum",
@@ -2589,20 +2616,25 @@ async fn assert_undecodable_documents_are_repaired(
     let mut repaired = numbered.clone();
     repaired["plugins"] = json!([{"plugin_config_id": "numbered-cors"}]);
     let config = "/plugins/config/numbered-cors?expected_proxy_ids=numbered&apply=async";
+    let proxy = "/proxies/numbered?apply=async";
     for (method, path, body) in [
         (Method::PUT, config, Some(&cors)),
-        (
-            Method::PUT,
-            "/proxies/numbered?apply=async",
-            Some(&repaired),
-        ),
-        (Method::DELETE, "/proxies/numbered?apply=async", None),
+        (Method::PUT, proxy, Some(&repaired)),
+        (Method::GET, "/proxies/numbered", None),
+        (Method::DELETE, proxy, None),
     ] {
         let (status, reply) = api.call(method.clone(), path, body).await;
         assert!(
             (200..300).contains(&status),
             "{method} {path}: {status} {reply}"
         );
+        if method == Method::GET {
+            assert_eq!(reply["id"], "numbered", "{reply}");
+            assert_eq!(
+                reply["plugins"][0]["plugin_config_id"], "numbered-cors",
+                "{reply}"
+            );
+        }
     }
     assert_damaged_upstream_does_not_stop_proxy_delete(&api, &observer, replica_set, damage).await;
 

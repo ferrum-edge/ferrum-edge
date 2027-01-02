@@ -5358,7 +5358,7 @@ mod inner {
             plugin_id: &str,
             session: Option<&mut ClientSession>,
         ) -> mongodb::error::Result<BTreeSet<String>> {
-            let proxies = self.proxies();
+            let proxies = self.proxies().clone_with_type::<RawDocumentBuf>();
             let find = proxies
                 .find(doc! {
                     "namespace": namespace,
@@ -5390,6 +5390,7 @@ mod inner {
         ) -> mongodb::error::Result<BTreeSet<String>> {
             let mut cursor = self
                 .plugin_configs()
+                .clone_with_type::<RawDocumentBuf>()
                 .find(doc! {
                     "namespace": namespace,
                     "proxy_id": proxy_id,
@@ -5407,10 +5408,10 @@ mod inner {
         /// The id in an association projection of `_id` and `id`.
         fn attached_plugin_proxy_id(
             namespace: &str,
-            doc: &Document,
+            doc: &RawDocument,
         ) -> mongodb::error::Result<String> {
-            // Do not skip damaged association-bearing proxies. A damaged `id` is
-            // also in the key of the document.
+            // Do not skip damaged association-bearing proxies. The key of the
+            // document also has the id, so a damaged `id` does not matter.
             let key = || {
                 doc.get_str("_id")
                     .ok()?
@@ -6463,7 +6464,7 @@ mod inner {
         ///
         /// A consumer that cannot be decoded still holds its reservations in
         /// `consumer_identity_index`. They are the identity values to release,
-        /// and they stand in for a username that the document no longer shows.
+        /// and each of them can be the username.
         async fn stored_consumer_identity(
             &self,
             namespace: &str,
@@ -6495,21 +6496,14 @@ mod inner {
                     identity_values.push(consumer_identity_field(&doc, "identity_value")?.into());
                 }
             }
-            let usernames = match stored.get_str("username") {
-                // A reserved value that the document does not show can be the
-                // username from before a change in the database.
-                Ok(username) => {
-                    let shown = [Ok(id), Ok(username), stored.get_str("custom_id")];
-                    let hidden = identity_values
-                        .iter()
-                        .filter(|value| !shown.iter().flatten().any(|shown| shown == value));
-                    std::iter::once(username.to_string())
-                        .chain(hidden.cloned())
-                        .collect()
-                }
-                // The id too: a consumer can have its id as its username.
-                Err(_) => identity_values.clone(),
-            };
+            // The username can have been changed in the database, so every reserved
+            // value counts. Nobody else can have one of them as a username.
+            let mut usernames = identity_values.clone();
+            if let Ok(username) = stored.get_str("username")
+                && !usernames.iter().any(|value| value == username)
+            {
+                usernames.push(username.to_string());
+            }
             Ok(StoredConsumerIdentity {
                 usernames,
                 identity_values,
@@ -10746,8 +10740,7 @@ mod inner {
 
     /// See [`MongoStore::stored_consumer_identity`].
     struct StoredConsumerIdentity {
-        /// The username. Several values if the document does not show every reserved
-        /// one and any of them could be the username.
+        /// The username, or every value that can be it if the consumer is damaged.
         usernames: Vec<String>,
         /// The values reserved for the consumer: id, username and custom id.
         identity_values: Vec<String>,

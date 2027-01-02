@@ -1013,7 +1013,9 @@ as for every write.
   what it takes away: a plugin config that uses a log schema, or an
   `access_control` that names the consumer. For a `DELETE`, only its
   `allowed_consumers` counts. For a `PUT` with another `username`, its
-  `disallowed_consumers` counts too.
+  `disallowed_consumers` counts too. On MongoDB, an entry with the id or the
+  `custom_id` of a damaged consumer also counts, because the stored username may
+  not be the original one.
 - Other resources are still read where a check needs them. With a policy that is
   checked against the whole namespace, such as `mtls_auth` with
   `cert_field: san_dns`, two damaged consumers block each other's repair and the
