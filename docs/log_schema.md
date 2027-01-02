@@ -192,10 +192,14 @@ disabled configuration:
 - the `producer_config` keys of `kafka_logging` that need
   [`FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true`](plugins.md#kafka_logging)
 
+Direct and batch writes also check the endpoints of `ws_logging`, `kafka_logging`,
+`ldap_auth` and `jwks_auth` against the backend egress policy, even of a disabled
+configuration. A restore does not: it stores such a disabled configuration.
+
 A disabled configuration defers construction and graph validation until it is
 enabled. That includes everything that only the constructor of the plugin checks,
-such as the endpoint of `ws_logging` or any other `producer_config` key. With FIPS
-mode enforced, an enabled configuration also has to follow the
+such as any other `producer_config` key. With FIPS mode enforced, an enabled
+configuration also has to follow the
 [plugin rules](fips.md#what-fips-mode-enforces).
 Enabled `schema_ref` consumers also receive the policy-only checks that follow
 prospective graph construction, including custom plugins and plugins that ignore

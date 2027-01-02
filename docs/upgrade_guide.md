@@ -73,8 +73,7 @@ another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
 
 ### Plugin configs with a log schema are checked like all others (#6539)
 
-**Breaking.** The Admin API refuses three kinds of plugin config that it stored before. The gateways already refused to
-load a configuration that contains one, so nothing changes for a gateway that runs.
+**Breaking.** The Admin API refuses three kinds of plugin config that it stored before.
 
 - A disabled `kafka_logging` config with a `schema_ref` and a `producer_config` key that needs
   [`FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true`](plugins.md#kafka_logging), such as `plugin.library.paths`. `POST /restore`
@@ -83,6 +82,11 @@ load a configuration that contains one, so nothing changes for a gateway that ru
   `schema_ref` or comes from an API spec.
 - Only `POST /restore` stored these: enabled configs with a log schema whose `trigger` regular expressions take the
   namespace over its [limit of 128 MiB](plugins.md#regular-expression-budgets).
+
+The gateways already refused to load a configuration with one of the first two, so nothing changes for a gateway that
+runs. The limit is different. `POST /restore` adds up the regular expressions of routes and triggers, as the other writes
+do, but a gateway counts triggers separately from routes. A namespace near the limit can therefore run today, and the
+restore of its backup can be refused. Check such a backup with the command below before you need it.
 
 `POST` and `PUT /plugins/config`, `POST /batch` and `POST /restore` answer `400`, and a write of an API spec answers
 `422`. Nothing is stored.

@@ -87,11 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **BREAKING: The Admin API checks plugin configs with a log schema like all others before it stores them (issue #6539).**
   It stored a disabled `kafka_logging` config with a `producer_config` key such as `plugin.library.paths`, which it
   refuses otherwise, if the config also had a `schema_ref`. With `FERRUM_FIPS_MODE=enforce` it also stored an enabled
-  config that breaks a FIPS rule, if the config had a `schema_ref` or came from an API spec. `POST /restore` did not count
-  the `trigger` regular expressions of configs with a log schema towards the limit of the namespace. The gateways refused
-  their whole configuration at the next load, so one such write blocked every later change. These writes now answer
-  `400`, or `422` for an API spec, and store nothing. See the
-  [upgrade guide](docs/upgrade_guide.md#plugin-configs-with-a-log-schema-are-checked-like-all-others-6539).
+  config that breaks a FIPS rule, if the config had a `schema_ref` or came from an API spec. The gateways refused their
+  whole configuration at the next load, so one such write blocked every later change. `POST /restore` now also counts the
+  `trigger` regular expressions of configs with a log schema towards the limit of the namespace, so it can refuse the
+  backup of a namespace that runs near that limit. These writes now answer `400`, or `422` for an API spec, and store
+  nothing. See the [upgrade guide](docs/upgrade_guide.md#plugin-configs-with-a-log-schema-are-checked-like-all-others-6539).
 - **Disabled plugin configs no longer count towards the regular expression limit of a namespace in `POST /batch` and
   `POST /restore`.** Gateways and single writes do not count them, so a namespace could run with a configuration that
   `POST /restore` refused.
