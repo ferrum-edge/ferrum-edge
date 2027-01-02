@@ -371,6 +371,12 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     let second = global("schema-user", "api_chargeback", pricing);
     let reason = "at most one enabled global";
     refused(Method::PUT, target(&logger), Some(&second), reason).await;
+    // A disabled one is not constructed, but has to keep the same rules.
+    let library = json!({"schema_ref": "used", "producer_config": {"plugin.library.paths": "x"}});
+    let mut kafka = global("schema-user", "kafka_logging", library.clone());
+    kafka["enabled"] = json!(false);
+    let reason = "plugin.library.paths";
+    refused(Method::PUT, target(&logger), Some(&kafka), reason).await;
     // Its records are short enough only with the schema, which can be read.
     let statsd = json!({"host": "statsd.example.com", "port": 8125, "prefix": "p".repeat(110),
         "max_entry_bytes": 1024, "schema_ref": "short"});
@@ -452,12 +458,7 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
             json!({"schema_ref": "used", "colour": "red"}),
             "colour",
         ),
-        (
-            "kafka_logging",
-            false,
-            json!({"schema_ref": "used", "producer_config": {"plugin.library.paths": "/tmp/x.so"}}),
-            "plugin.library.paths",
-        ),
+        ("kafka_logging", false, library, "plugin.library.paths"),
     ] {
         let mut invalid = global("first-cors", plugin, config);
         invalid["enabled"] = json!(enabled);

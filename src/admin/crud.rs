@@ -5597,29 +5597,32 @@ async fn validate_log_schema_participant_alone(
     };
 
     let name = format!("plugin {:?}", plugin.plugin_name);
-    if plugin.enabled
-        && let Err(error) = resolve_schema(&plugin.config, &name, SchemaCapabilities::BASE)
-        && !is_unknown_schema_error(&error)
-    {
-        return Err(error);
+    let mut alone = plugin.clone();
+    if plugin.enabled {
+        if let Some(serde_json::Value::String(schema)) = alone.config.get_mut("schema_ref") {
+            if !(1..=MAX_SCHEMA_NAME_BYTES).contains(&schema.len()) {
+                return Err(format!(
+                    "{name}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes"
+                ));
+            }
+            // No schema has this name. The running configuration can have one with
+            // the other name, but perhaps of another namespace.
+            schema.clear();
+        }
+        if let Err(error) = resolve_schema(&alone.config, &name, SchemaCapabilities::BASE)
+            && !is_unknown_schema_error(&error)
+        {
+            return Err(error);
+        }
     }
     // A plugin without the field `schema_ref` refuses it here.
-    match validate_plugin_config_definition(state, plugin).await {
+    match validate_plugin_config_definition(state, &alone).await {
         Err(error) if is_unknown_schema_error(&error) => {}
         result => return result,
     }
     // Only the schema is missing. Check the rest without it.
-    let mut alone = plugin.clone();
-    let schema = alone
-        .config
-        .as_object_mut()
-        .and_then(|config| config.remove("schema_ref"));
-    if let Some(schema) = schema.as_ref().and_then(|schema| schema.as_str())
-        && !(1..=MAX_SCHEMA_NAME_BYTES).contains(&schema.len())
-    {
-        return Err(format!(
-            "{name}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes"
-        ));
+    if let Some(config) = alone.config.as_object_mut() {
+        config.remove("schema_ref");
     }
     validate_plugin_config_definition(state, &alone).await
 }
@@ -5632,8 +5635,9 @@ async fn validate_log_schema_participant_alone(
 /// reference, or an `mtls_auth` policy. So the checks that depend on the type
 /// of a removed config all apply. A check that cannot run because yet another
 /// stored resource is damaged is left out: the gateway cannot load the namespace
-/// anyway until that one is repaired too. The replacement has to be valid by
-/// itself in any case, or it would block the repair of the other one.
+/// anyway until that one is repaired too. The definition of the replacement is
+/// checked in any case. If it does not go together with the other resources, it
+/// can still block the repair of the other one.
 async fn validate_undecodable_plugin_repair(
     db: &dyn DatabaseBackend,
     state: &AdminState,

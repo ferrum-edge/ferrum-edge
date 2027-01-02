@@ -1021,8 +1021,8 @@ as for every write.
   that they have to follow. Repair it first. Two of them can block each other;
   then repair one of them in the database.
 - Without such a policy, the repair of a plugin config goes on beside another
-  damaged resource. What the other resources allow to check is still checked. The
-  rest is left out, and the gateway logs a warning for each such check
+  damaged resource. It leaves out the checks that cannot read everything they
+  need, and the gateway logs a warning for each
   (`Repairing a plugin config without a check of ...`). Something may then
   still refer to what the repair took away, such as a log schema, or the new
   plugin config may not go together with the others, which can block the next
@@ -1037,6 +1037,10 @@ as for every write.
 - On MongoDB, an upstream or plugin config whose ownership tag (`api_spec_id`) is
   an empty string, or neither a string nor `null`, can only be deleted. A `PUT`
   is refused, because it would take the resource away from its API spec.
+- On standalone MongoDB, `DELETE` answers `501` for a proxy with any stored
+  ownership tag, also a damaged one. Repair the proxy with `PUT` first: that
+  takes the tag from the API spec that owns the proxy, or removes it. A proxy
+  that an API spec owns still cannot be deleted there.
 
 ## Cached-config read fallback
 
