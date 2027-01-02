@@ -5571,10 +5571,11 @@ impl AdminResource for PluginConfig {
 /// Validate the definition of a plugin config that defines or uses a log schema,
 /// for when the stored schemas cannot be read.
 ///
-/// A stand-in takes the place of the schema that it names. It omits every field,
-/// because a plugin can need such a schema to keep its records short enough. The
-/// running configuration is no help: its schema with this name can belong to
-/// another namespace.
+/// Stand-ins take the place of the schema that it names, and one of them has to
+/// suit it. An empty one suits every plugin, except one that needs a schema to
+/// keep its records short enough. So the other one omits every field, which some
+/// plugins refuse. The running configuration is no help: its schema with this
+/// name can belong to another namespace.
 async fn validate_log_schema_participant_alone(
     state: &AdminState,
     plugin: &PluginConfig,
@@ -5582,35 +5583,49 @@ async fn validate_log_schema_participant_alone(
     use crate::plugins::transaction_log_schema::MAX_SCHEMA_NAME_BYTES;
     use crate::plugins::utils::log_schema::{SchemaCapabilities, SummaryType, fields};
 
-    let mut alone = GatewayConfig {
-        plugin_configs: vec![plugin.clone()],
-        ..Default::default()
-    };
-    if let Some(name) = plugin.config.get("schema_ref").and_then(Value::as_str) {
-        if !(1..=MAX_SCHEMA_NAME_BYTES).contains(&name.len()) {
-            return Err(AfterValidateError::BadRequest(vec![format!(
-                "Invalid plugin config: plugin {:?}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes",
-                plugin.plugin_name
-            )]));
-        }
-        let omit: Vec<&str> = fields::fields_for(SummaryType::Both, SchemaCapabilities::BASE)
-            .iter()
-            .map(|field| field.name)
-            .collect();
-        let mut stand_in = plugin.clone();
-        stand_in.plugin_name = "transaction_log_schema".to_string();
-        stand_in.scope = PluginScope::Global;
-        stand_in.config = json!({"schemas": {name: {"summary_type": "both", "omit": omit}}});
-        alone.plugin_configs.push(stand_in);
+    let schema_ref = plugin.config.get("schema_ref").and_then(Value::as_str);
+    if let Some(name) = schema_ref
+        && !(1..=MAX_SCHEMA_NAME_BYTES).contains(&name.len())
+    {
+        return Err(AfterValidateError::BadRequest(vec![format!(
+            "Invalid plugin config: plugin {:?}: `schema_ref` must have 1 to {MAX_SCHEMA_NAME_BYTES} bytes",
+            plugin.plugin_name
+        )]));
     }
-    let http_client = super::plugin_validation_http_client(state)
-        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_transaction_log_schema_graph_on_blocking_pool(
-        alone,
-        std::slice::from_ref(plugin),
-        http_client,
-    )
-    .await
+    let validate = async |schema: Value| {
+        let mut alone = GatewayConfig {
+            plugin_configs: vec![plugin.clone()],
+            ..Default::default()
+        };
+        if let Some(name) = schema_ref {
+            let mut stand_in = plugin.clone();
+            stand_in.plugin_name = "transaction_log_schema".to_string();
+            stand_in.scope = PluginScope::Global;
+            stand_in.config = json!({"schemas": {name: schema}});
+            alone.plugin_configs.push(stand_in);
+        }
+        let http_client = super::plugin_validation_http_client(state)
+            .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
+        validate_transaction_log_schema_graph_on_blocking_pool(
+            alone,
+            std::slice::from_ref(plugin),
+            http_client,
+        )
+        .await
+    };
+    let refused = match validate(json!({})).await {
+        Err(AfterValidateError::BadRequest(errors)) if schema_ref.is_some() => errors,
+        result => return result,
+    };
+    let omit: Vec<&str> = fields::fields_for(SummaryType::Both, SchemaCapabilities::BASE)
+        .iter()
+        .map(|field| field.name)
+        .collect();
+    match validate(json!({"summary_type": "both", "omit": omit})).await {
+        // The errors of the second stand-in can be about that one.
+        Err(AfterValidateError::BadRequest(_)) => Err(AfterValidateError::BadRequest(refused)),
+        result => result,
+    }
 }
 
 /// Check the namespace as it will be after the repair of the undecodable plugin
@@ -5659,7 +5674,8 @@ async fn validate_undecodable_plugin_repair(
         "log schema references",
         validate_transaction_log_schema_candidates(db, state, namespace, written, removed).await,
     )?;
-    if let Some(plugin) = participant
+    // A disabled one is not in the graph.
+    if let Some(plugin) = participant.filter(|plugin| plugin.enabled)
         && !schemas_checked
     {
         validate_log_schema_participant_alone(state, plugin).await?;

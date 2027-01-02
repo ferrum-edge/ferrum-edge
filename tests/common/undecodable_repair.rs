@@ -368,7 +368,7 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     accepted(Method::PUT, target(&schema), Some(&schema)).await;
     // A second global instance is refused although the proxies cannot be read.
     damage("plugin_configs", id(&logger)).await;
-    let second = global("schema-user", "api_chargeback", pricing);
+    let second = global("schema-user", "api_chargeback", pricing.clone());
     let reason = "at most one enabled global";
     refused(Method::PUT, target(&logger), Some(&second), reason).await;
     // A disabled one is not constructed, but has to keep the same rules.
@@ -412,10 +412,20 @@ async fn assert_plugin_repairs_are_checked_beside_other_damage<D, F>(
     for plugin in [&first, &second, &group] {
         damage("plugin_configs", id(plugin)).await;
     }
-    // Nobody can read how much the schema shortens the records.
-    let statsd = global("second-cors", "statsd_logging", statsd["config"].clone());
-    accepted(Method::PUT, target(&second), Some(&statsd)).await;
-    damage("plugin_configs", id(&second)).await;
+    // Nobody can read the schema: whether it shortens the records enough, or has
+    // only what the plugin accepts. A disabled plugin config is not checked.
+    let mut priced = pricing.clone();
+    priced["schema_ref"] = json!("empty");
+    for (plugin, enabled, config) in [
+        ("statsd_logging", true, statsd["config"].clone()),
+        ("api_chargeback", true, priced),
+        ("stdout_logging", false, json!({"schema_ref": ""})),
+    ] {
+        let mut valid = global("second-cors", plugin, config);
+        valid["enabled"] = json!(enabled);
+        accepted(Method::PUT, target(&second), Some(&valid)).await;
+        damage("plugin_configs", id(&second)).await;
+    }
     let logger = global("second-cors", "stdout_logging", logger["config"].clone());
     accepted(Method::PUT, target(&second), Some(&logger)).await;
     let used = json!({"used": {"summary_type": "both"}});
