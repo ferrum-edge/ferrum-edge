@@ -225,6 +225,35 @@ async fn test_v001_config_changes_poll_uses_sequence_index() {
     );
 }
 
+/// The subset check of an upstream create seeks the proxies that name the
+/// upstream. It must not walk the namespace (issue #8490).
+#[tokio::test]
+async fn test_v001_proxy_subset_references_seek_the_upstream_index() {
+    let pool = test_pool().await;
+    let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
+    runner.run_pending().await.unwrap();
+
+    let sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        ferrum_edge::_test_support::PROXY_SUBSET_REFERENCES_SQL_FOR_TEST
+    );
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind("ferrum")
+        .bind("late")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let plan: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>("detail").ok())
+        .collect();
+    assert!(
+        matches!(plan.as_slice(), [step] if step.contains("idx_proxies_ns_upstream_id")
+            && step.contains("namespace=? AND upstream_id=?")),
+        "one index seek and no sort, got plan: {plan:?}"
+    );
+}
+
 /// The admin list revision seeks the newest change of each resource type. No
 /// branch may sort or walk the namespace's other changes.
 #[tokio::test]

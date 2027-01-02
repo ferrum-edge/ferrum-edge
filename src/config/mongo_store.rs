@@ -66,9 +66,10 @@ mod inner {
         MtlsDnsIdentityConflict, NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed,
         NamespaceResourceCounts, NamespaceSnapshotTooLarge, NamespacedResourceId,
         PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
-        ProxyDeleteAtomicityUnsupported, RevisionedListRead, RouteKey, SnapshotDataIntegrityError,
-        SnapshotDigest, SortOrder, TcpConnectionThrottleAttachmentConflict, UniqueValue,
-        is_namespace_snapshot_too_large, route_key_groups, store_revision_token,
+        ProxyDeleteAtomicityUnsupported, ProxySubsetReference, RevisionedListRead, RouteKey,
+        SnapshotDataIntegrityError, SnapshotDigest, SortOrder,
+        TcpConnectionThrottleAttachmentConflict, UniqueValue, is_namespace_snapshot_too_large,
+        route_key_groups, store_revision_token,
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
@@ -15303,6 +15304,43 @@ mod inner {
                 }
             }
             Ok(stored)
+        }
+
+        async fn list_proxy_subset_references(
+            &self,
+            namespace: &str,
+            upstream_id: &str,
+        ) -> Result<Vec<ProxySubsetReference>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            // Served by the `upstream_id` index of `proxies`. `$ne: null` also
+            // leaves out documents without the field. Sorted below, because this
+            // index does not hold the order of `id`.
+            let mut cursor = self
+                .proxies()
+                .find(doc! {
+                    "namespace": namespace,
+                    "upstream_id": upstream_id,
+                    "upstream_subset": { "$ne": Bson::Null },
+                })
+                .projection(doc! { "_id": 0, "id": 1, "upstream_subset": 1 })
+                .await?;
+            let mut references = Vec::new();
+            while cursor.advance().await? {
+                let doc = cursor.deserialize_current()?;
+                references.push(ProxySubsetReference {
+                    proxy_id: doc
+                        .get_str("id")
+                        .context("stored proxy has no readable id")?
+                        .to_string(),
+                    subset: doc
+                        .get_str("upstream_subset")
+                        .context("stored proxy has an unreadable upstream_subset")?
+                        .to_string(),
+                });
+            }
+            self.check_slow_query("list_proxy_subset_references", start);
+            references.sort_unstable();
+            Ok(references)
         }
 
         async fn cleanup_orphaned_upstream(

@@ -4653,9 +4653,10 @@ impl AdminResource for Upstream {
             .iter()
             .map(|subset| subset.name.as_str())
             .collect();
-        // Only a REMOVED subset can strand a proxy reference. An update that
-        // keeps every stored subset skips paging every proxy of the namespace
-        // (issue #7209); creates still scan.
+        // Only a REMOVED subset can strand a proxy reference, so an update that
+        // keeps every stored subset needs no query (issue #7209). A create is
+        // checked too: a stored proxy can name an upstream that does not exist
+        // yet.
         if let Some(existing) = existing
             && existing
                 .subsets
@@ -4666,37 +4667,19 @@ impl AdminResource for Upstream {
         {
             return Ok(());
         }
-        let mut errors = Vec::new();
-        let mut offset = 0_i64;
-        const PAGE_SIZE: i64 = 1_000;
-
-        loop {
-            let page = db
-                .list_proxies_paginated(namespace, PAGE_SIZE, offset)
-                .await
-                .map_err(AfterValidateError::Db)?;
-            let items_len = page.items.len() as i64;
-
-            for proxy in page.items {
-                if proxy.upstream_id.as_deref() == Some(resource.id.as_str())
-                    && let Some(subset_name) = proxy.upstream_subset.as_deref()
-                    && !subset_names.contains(subset_name)
-                {
-                    errors.push(format!(
-                        "upstream '{}' cannot remove subset '{}' while proxy '{}' references it",
-                        resource.id, subset_name, proxy.id
-                    ));
-                }
-            }
-
-            if items_len == 0 {
-                break;
-            }
-            offset += items_len;
-            if offset >= page.total {
-                break;
-            }
-        }
+        let errors: Vec<String> = db
+            .list_proxy_subset_references(namespace, &resource.id)
+            .await
+            .map_err(AfterValidateError::Db)?
+            .into_iter()
+            .filter(|reference| !subset_names.contains(reference.subset.as_str()))
+            .map(|reference| {
+                format!(
+                    "upstream '{}' cannot remove subset '{}' while proxy '{}' references it",
+                    resource.id, reference.subset, reference.proxy_id
+                )
+            })
+            .collect();
 
         if errors.is_empty() {
             Ok(())
