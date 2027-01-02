@@ -443,13 +443,13 @@ refuse a cleartext address that a plugin takes without an opt-in, such as an
 refused as a whole, for its cryptography (below).
 
 The Admin API applies the plugin rules of this section before it stores an
-enabled instance, in a single write, `POST /batch`, and `POST /restore`. It
-answers `400` and leaves the stored configuration as it was. It does not check an
-instance with a `schema_ref`, an instance from an API spec, or a resource other
-than a plugin instance. When one of those breaks a rule, the next load refuses
-the stored configuration: a running gateway keeps its last accepted
-configuration, and a restart without a usable `FERRUM_DB_CONFIG_BACKUP_PATH`
-backup fails. Correct such a resource before a restart.
+enabled instance, in a single write, `POST /batch`, `POST /restore`, and an API
+spec. It answers `400`, or `422` for an API spec, and leaves the stored
+configuration as it was. It does not check a resource other than a plugin
+instance. When one of those breaks a rule, the next load refuses the stored
+configuration: a running gateway keeps its last accepted configuration, and a
+restart without a usable `FERRUM_DB_CONFIG_BACKUP_PATH` backup fails. Correct
+such a resource before a restart.
 
 Five settings are deliberately absent from that table. The first four each
 have a test that keeps the reasoning honest rather than leaving it as a comment:

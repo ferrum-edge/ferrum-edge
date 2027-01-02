@@ -71,6 +71,47 @@ jq -c '[.proxies[] | select(.listen_path)] | group_by([.listen_path, .listen_por
 Look for a wildcard host that covers a host of another proxy in the same line. Give one of the two
 another `listen_path` or `listen_port`, or put the hosts of both into one proxy.
 
+### Plugin configs with a log schema are checked like all others (#6539)
+
+**Breaking.** The Admin API refuses three kinds of plugin config that it stored before.
+
+- A disabled `kafka_logging` config with a `schema_ref` and a `producer_config` key that needs
+  [`FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true`](plugins.md#kafka_logging), such as `plugin.library.paths`. `POST /restore`
+  refused it before too.
+- With `FERRUM_FIPS_MODE=enforce`, an enabled config that breaks a [FIPS rule](fips.md#what-fips-mode-enforces) and has a
+  `schema_ref` or comes from an API spec.
+- Only `POST /restore` stored these: enabled configs with a log schema whose `trigger` regular expressions take the
+  namespace over its [limit of 128 MiB](plugins.md#regular-expression-budgets).
+
+The gateways already refused to load a configuration with one of the first two, so nothing changes for a gateway that
+runs. The limit is different. `POST /restore` adds up the regular expressions of routes and triggers, as the other writes
+do, but a gateway counts triggers separately from routes. A namespace near the limit can therefore run today, and the
+restore of its backup can be refused. Check such a backup with the command below before you need it.
+
+`POST` and `PUT /plugins/config`, `POST /batch` and `POST /restore` answer `400`, and a write of an API spec answers
+`422`. Nothing is stored.
+
+**You are affected if** a tool writes such a config, or a backup contains one.
+
+**To find out whether a backup has such configs,** run this with the environment of the gateway that you restore on
+(`-m cp` for a control plane):
+
+```bash
+ferrum-edge validate -m database --backup backup.json
+```
+
+It reports the rule for each one, but it withholds the ID of the plugin config and the Kafka key. This lists the plugin
+configs that the first two points can mean:
+
+```bash
+jq -c '.plugin_configs[] | select(.api_spec_id or (.config | type == "object" and has("schema_ref")))
+  | {id, plugin_name, enabled, api_spec_id, kafka_keys: [.config | objects.producer_config | objects | keys[]]}' backup.json
+```
+
+Remove the key, change the setting or make the regular expressions smaller. If you need the Kafka key, set
+`FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true` on every node. The FIPS rules and the limit do not apply to a disabled plugin
+config.
+
 ## Upgrading to 1.7.0
 
 1.7.0 is a minor release on the 1.x line. The frozen `V001` core database schema

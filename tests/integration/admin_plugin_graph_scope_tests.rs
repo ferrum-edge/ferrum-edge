@@ -569,6 +569,91 @@ async fn regex_routes_are_weighed_with_the_whole_namespace() {
     assert_eq!(status, 201, "another namespace: {body}");
 }
 
+/// The triggers of enabled plugin configs draw on that budget too, also those of
+/// configs with a log schema. Disabled configs do not count, as for a single
+/// write and a gateway: otherwise a namespace that runs could not be restored
+/// from its own backup.
+#[tokio::test]
+async fn restore_weighs_the_triggers_of_enabled_plugin_configs_only() {
+    use ferrum_edge::config::config_pattern::{self, MAX_NAMESPACE_PATTERN_COST};
+
+    const HEAVY: &str = r"\w{40}";
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(Arc::new(make_store(&tmp).await)).await;
+    let namespace = "scope-triggers";
+    let restore = "/restore?confirm=true";
+
+    // Routes leave room for more than one of them, and less than two.
+    let cost = config_pattern::check(&format!("^(?:/000/{HEAVY})$")).expect("route pattern");
+    let fitting =
+        usize::try_from(MAX_NAMESPACE_PATTERN_COST / config_pattern::namespace_share(cost))
+            .expect("route count");
+    let routes: Vec<Value> = (0..fitting - 1)
+        .map(|index| {
+            let mut proxy = http_proxy(&format!("route-{index}"), &[]);
+            proxy["listen_path"] = json!(format!("~/{index:03}/{HEAVY}"));
+            proxy
+        })
+        .collect();
+    // Each of these patterns counts about 0.1 of such a route.
+    let payload = |plugin_name: &str, config: &Value, patterns: usize, enabled: bool| {
+        let heavy = json!({"header": {"name": "x-log", "value": {"regex": r"(?i)\p{Greek}"}}});
+        json!({
+            "proxies": routes,
+            "plugin_configs": [{
+                "id": "triggered",
+                "plugin_name": plugin_name,
+                "scope": "global",
+                "enabled": enabled,
+                "trigger": {"when": {"any": vec![json!({"match": heavy}); patterns]}},
+                "config": config,
+            }]
+        })
+    };
+    let schemas = json!({"schemas": {"any": {}}});
+    let schema_ref = json!({"schema_ref": "any"});
+    let plain = json!({});
+
+    for (plugin_name, config) in [
+        ("transaction_log_schema", &schemas),
+        ("stdout_logging", &plain),
+    ] {
+        let fits = payload(plugin_name, config, 2, true);
+        let (status, body) = post(&base, restore, namespace, &fits).await;
+        assert_eq!(status, 200, "{plugin_name} under the budget: {body}");
+        let over = payload(plugin_name, config, 30, true);
+        let (status, body) = post(&base, restore, namespace, &over).await;
+        assert_eq!(status, 400, "over-budget {plugin_name} restored: {body}");
+        assert!(
+            errors_text(&body).contains("in this namespace are together too large"),
+            "unexpected rejection: {body}"
+        );
+    }
+
+    for (plugin_name, config) in [
+        ("transaction_log_schema", &schemas),
+        ("stdout_logging", &schema_ref),
+        ("stdout_logging", &plain),
+    ] {
+        let (status, body) = post(&base, restore, namespace, &json!({"proxies": []})).await;
+        assert_eq!(status, 200, "emptied: {body}");
+        let disabled = payload(plugin_name, config, 30, false);
+        let (status, body) = post(&base, "/batch", namespace, &disabled).await;
+        assert_eq!(status, 201, "disabled {plugin_name}: {body}");
+        let (status, backup) = send(
+            reqwest::Method::GET,
+            &base,
+            "/backup",
+            namespace,
+            &json!({}),
+        )
+        .await;
+        assert_eq!(status, 200, "backup of disabled {plugin_name}: {backup}");
+        let (status, body) = post(&base, restore, namespace, &backup).await;
+        assert_eq!(status, 200, "disabled {plugin_name} restored: {body}");
+    }
+}
+
 fn sorted_graph(mut graph: GatewayConfig) -> (Vec<Proxy>, Vec<PluginConfig>) {
     for proxy in &mut graph.proxies {
         proxy

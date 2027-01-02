@@ -182,9 +182,25 @@ spec before overlaying the replacement bundle. API-spec `DELETE` validates the
 same removal-only candidate and rejects deletion when retained referrers would
 be left dangling.
 
-Graph participation never bypasses backend-egress admission. Direct and batch
-writes screen literal endpoints even for disabled configurations; disabled
-configurations defer construction and graph validation until they are enabled.
+Graph participation never bypasses the checks that every other plugin
+configuration gets. Direct, batch and restore writes check these parts even of a
+disabled configuration:
+
+- the execution `trigger`
+- a literal IP address in `redis_url` and in the route destinations of
+  `mesh_route_dispatch`, against the backend egress policy
+- the `producer_config` keys of `kafka_logging` that need
+  [`FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true`](plugins.md#kafka_logging)
+
+Direct and batch writes also check the endpoints of `ws_logging`, `kafka_logging`,
+`ldap_auth` and `jwks_auth` against the backend egress policy, even of a disabled
+configuration. A restore does not: it stores such a disabled configuration.
+
+A disabled configuration defers construction and graph validation until it is
+enabled. That includes everything that only the constructor of the plugin checks,
+such as any other `producer_config` key. With FIPS mode enforced, an enabled
+configuration also has to follow the
+[plugin rules](fips.md#what-fips-mode-enforces).
 Enabled `schema_ref` consumers also receive the policy-only checks that follow
 prospective graph construction, including custom plugins and plugins that ignore
 an unrecognized `schema_ref` key. SQL, MongoDB, and control-plane runtime

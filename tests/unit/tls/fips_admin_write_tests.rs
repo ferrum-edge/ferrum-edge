@@ -141,8 +141,65 @@ fn tracing_row(id: &str, enabled: bool, allow_plaintext: bool) -> Value {
     })
 }
 
-/// Every write path that validates a complete plugin configuration refuses one
-/// the next load would refuse, and leaves the stored configuration as it was.
+/// A log sink that names the schema `audit`, so it is validated together with it.
+fn log_row(id: &str, dtls: bool) -> Value {
+    json!({
+        "id": id,
+        "plugin_name": "udp_logging",
+        "scope": "global",
+        "enabled": true,
+        "config": {
+            "host": "logs.example.com",
+            "port": 9514,
+            "dtls": dtls,
+            "schema_ref": "audit",
+        }
+    })
+}
+
+fn spec_with_plugin(proxy_id: &str, mut plugin: Value) -> Value {
+    plugin.as_object_mut().unwrap().remove("scope");
+    json!({
+        "openapi": "3.1.0",
+        "info": { "title": "FIPS", "version": "1.0.0" },
+        "x-ferrum-proxy": {
+            "id": proxy_id,
+            "backend_host": "backend.example.com",
+            "backend_port": 443,
+            "listen_path": format!("/{proxy_id}"),
+        },
+        "x-ferrum-plugins": [plugin],
+    })
+}
+
+/// Each request is refused because of `rule`. It leaves the plugin configuration
+/// `stored` as it was, and does not store the plugin configuration `added`.
+async fn assert_refused(
+    base: &str,
+    stored: &str,
+    rule: &str,
+    requests: &[(Method, &str, &Value, u16)],
+) {
+    let stored_path = format!("/plugins/config/{stored}");
+    let (status, before) = send(Method::GET, base, &stored_path, None).await;
+    assert_eq!(status, 200, "{before}");
+    for (method, path, body, expected_status) in requests {
+        let (status, refusal) = send(method.clone(), base, path, Some(body)).await;
+        assert_eq!(status, *expected_status, "{method} {path}: {refusal}");
+        assert!(
+            refusal.to_string().contains(rule),
+            "{method} {path}: {refusal}"
+        );
+        let (status, after) = send(Method::GET, base, &stored_path, None).await;
+        assert_eq!(status, 200, "{method} {path}: {after}");
+        assert_eq!(after, before, "{method} {path} changed the stored row");
+        let (status, _) = send(Method::GET, base, "/plugins/config/added", None).await;
+        assert_eq!(status, 404, "{method} {path} stored the refused row");
+    }
+}
+
+/// Every write path of a plugin configuration refuses one the next load would
+/// refuse, and leaves the stored configuration as it was.
 #[test]
 fn admin_writes_refuse_what_the_next_load_refuses() {
     const CHILD: &str = "FIPS_ADMIN_WRITE_ENFORCING_CHILD";
@@ -182,8 +239,6 @@ async fn refused_writes_leave_the_store_unchanged() {
     let accepted = tracing_row("stored", true, false);
     let (status, body) = send(Method::POST, &base, "/plugins/config", Some(&accepted)).await;
     assert_eq!(status, 201, "{body}");
-    let (status, stored) = send(Method::GET, &base, STORED, None).await;
-    assert_eq!(status, 200, "{stored}");
 
     let replacement = tracing_row("stored", true, true);
     let addition = tracing_row("added", true, true);
@@ -192,23 +247,86 @@ async fn refused_writes_leave_the_store_unchanged() {
         "version": "1", "proxies": [], "consumers": [], "upstreams": [],
         "plugin_configs": [addition],
     });
-    for (method, path, body) in [
-        (Method::PUT, REPLACE_STORED, &replacement),
-        (Method::POST, "/plugins/config", &addition),
-        (Method::POST, "/batch", &batch),
-        (Method::POST, "/restore?confirm=true", &restore),
+    assert_refused(
+        &base,
+        "stored",
+        "otel_tracing.allow_plaintext",
+        &[
+            (Method::PUT, REPLACE_STORED, &replacement, 400),
+            (Method::POST, "/plugins/config", &addition, 400),
+            (Method::POST, "/batch", &batch, 400),
+            (Method::POST, "/restore?confirm=true", &restore, 400),
+        ],
+    )
+    .await;
+
+    // A log sink with a `schema_ref` is constructed later, with its schema.
+    let schemas = json!({
+        "id": "schemas",
+        "plugin_name": "transaction_log_schema",
+        "scope": "global",
+        "config": { "schemas": { "audit": {} } },
+    });
+    for row in [&schemas, &log_row("logger", false)] {
+        let (status, body) = send(Method::POST, &base, "/plugins/config", Some(row)).await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let addition = log_row("added", true);
+    let batch = json!({ "plugin_configs": [addition] });
+    let restore = json!({
+        "version": "1", "proxies": [], "consumers": [], "upstreams": [],
+        "plugin_configs": [schemas, addition],
+    });
+    assert_refused(
+        &base,
+        "logger",
+        "udp_logging.dtls",
+        &[
+            (
+                Method::PUT,
+                "/plugins/config/logger?expected_proxy_ids=",
+                &log_row("logger", true),
+                400,
+            ),
+            (Method::POST, "/plugins/config", &addition, 400),
+            (Method::POST, "/batch", &batch, 400),
+            (Method::POST, "/restore?confirm=true", &restore, 400),
+        ],
+    )
+    .await;
+
+    // The plugins of an API spec, with and without a `schema_ref`.
+    let spec = spec_with_plugin("spec-proxy", tracing_row("spec-tracing", true, false));
+    let (status, body) = send(Method::POST, &base, "/api-specs", Some(&spec)).await;
+    assert_eq!(status, 201, "{body}");
+    let spec_path = format!("/api-specs/{}", body["id"].as_str().expect("API spec id"));
+    for (plugin, rule) in [
+        (
+            tracing_row("added", true, true),
+            "otel_tracing.allow_plaintext",
+        ),
+        (log_row("added", true), "udp_logging.dtls"),
     ] {
-        let (status, refusal) = send(method.clone(), &base, path, Some(body)).await;
-        assert_eq!(status, 400, "{method} {path}: {refusal}");
-        assert!(
-            refusal.to_string().contains("otel_tracing.allow_plaintext"),
-            "{method} {path}: {refusal}"
-        );
-        let (status, after) = send(Method::GET, &base, STORED, None).await;
-        assert_eq!(status, 200, "{method} {path}: {after}");
-        assert_eq!(after, stored, "{method} {path} changed the stored row");
-        let (status, _) = send(Method::GET, &base, "/plugins/config/added", None).await;
-        assert_eq!(status, 404, "{method} {path} stored the refused row");
+        assert_refused(
+            &base,
+            "spec-tracing",
+            rule,
+            &[
+                (
+                    Method::PUT,
+                    &spec_path,
+                    &spec_with_plugin("spec-proxy", plugin.clone()),
+                    422,
+                ),
+                (
+                    Method::POST,
+                    "/api-specs",
+                    &spec_with_plugin("other-proxy", plugin),
+                    422,
+                ),
+            ],
+        )
+        .await;
     }
 
     // A value that is no algorithm name gets the plugin's own field error.

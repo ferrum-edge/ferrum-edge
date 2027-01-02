@@ -2451,6 +2451,99 @@ async fn transaction_log_schema_crud_validates_the_prospective_database_graph() 
     assert!(body.to_string().contains(r#"unknown schema \"audit\""#));
 }
 
+/// A plugin config that names or defines a log schema gets the checks that every
+/// other plugin config gets before it is stored, also while it is disabled.
+#[tokio::test]
+async fn log_schema_plugin_configs_get_the_definition_checks_of_every_other_one() {
+    let row = |plugin_name: &str, config: Value| {
+        json!({
+            "plugin_name": plugin_name,
+            "scope": "global",
+            "enabled": false,
+            "config": config,
+        })
+    };
+    let kafka = |producer_config: Value| {
+        row(
+            "kafka_logging",
+            json!({
+                "broker_list": "localhost:9092",
+                "topic": "logs",
+                "producer_config": producer_config,
+                "schema_ref": "any",
+            }),
+        )
+    };
+    let with_trigger = |mut row: Value, regex: &str| {
+        row["trigger"] = json!({"when": {"match": {"header": {
+            "name": "x-log", "value": {"regex": regex}
+        }}}});
+        row
+    };
+    let logger = row("stdout_logging", json!({"schema_ref": "any"}));
+    let schemas = row("transaction_log_schema", json!({"schemas": {"any": {}}}));
+    let cases = [
+        (
+            "kafka-native-key",
+            kafka(json!({"linger.ms": "5"})),
+            kafka(json!({"plugin.library.paths": "/tmp/x.so"})),
+            "loads shared libraries into the gateway process",
+        ),
+        (
+            "logger-trigger",
+            with_trigger(logger.clone(), "^a$"),
+            with_trigger(logger, "("),
+            "trigger: `header.value` regex is invalid",
+        ),
+        (
+            "schema-trigger",
+            with_trigger(schemas.clone(), "^a$"),
+            with_trigger(schemas, "("),
+            "trigger: `header.value` regex is invalid",
+        ),
+    ];
+
+    let tc = TestConfig::default();
+    let (state, _dir) = create_db_admin_state(&tc).await;
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+    for (id, mut accepted, refused, expected) in cases {
+        let stored_path = format!("/plugins/config/{id}");
+        accepted["id"] = json!(id);
+        let (status, body) = admin_post(&base_url, "/plugins/config", &token, &accepted).await;
+        assert_eq!(status, 201, "{id}: {body}");
+        let (_, stored, _) = admin_get(&base_url, &stored_path, &token).await;
+
+        let mut replacement = refused.clone();
+        replacement["id"] = json!(id);
+        let mut addition = refused;
+        addition["id"] = json!("added");
+        let payload = json!({"plugin_configs": [addition]});
+        for (path, body) in [
+            ("/plugins/config", &addition),
+            ("/batch", &payload),
+            ("/restore?confirm=true", &payload),
+            (&*format!("{stored_path}?expected_proxy_ids="), &replacement),
+        ] {
+            let (status, answer) = if path.starts_with(&stored_path) {
+                admin_put(&base_url, path, &token, body).await
+            } else {
+                admin_post(&base_url, path, &token, body).await
+            };
+            assert_eq!(status, 400, "{id} {path}: {answer}");
+            assert!(
+                answer.to_string().contains(expected),
+                "{id} {path}: {answer}"
+            );
+            let (status, after, _) = admin_get(&base_url, &stored_path, &token).await;
+            assert_eq!(status, 200, "{id} {path}: {after}");
+            assert_eq!(after, stored, "{id} {path} changed the stored row");
+            let (status, _, _) = admin_get(&base_url, "/plugins/config/added", &token).await;
+            assert_eq!(status, 404, "{id} {path} stored the refused row");
+        }
+    }
+}
+
 /// Stored rows that an optional plugin's constructor refuses are left out by a
 /// serving load. Such a row must not block the repair of another one, while
 /// everything a write submits is still checked in full.
