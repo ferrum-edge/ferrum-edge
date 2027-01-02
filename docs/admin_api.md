@@ -1002,7 +1002,10 @@ need the resource return an error, in most cases one that names it.
 
 Repair it with an ordinary `PUT` or `DELETE` of its id. Neither needs the damaged
 content: the `PUT` body replaces the resource completely, and the checks before
-the write ignore the stored version. A plugin config needs its
+the write ignore the stored version. So send the whole resource, also the `labels`
+and, for a proxy, the `plugins`, which an ordinary `PUT` keeps when they are
+omitted. Without `plugins`, the repaired proxy has no plugin config attached, also
+no authentication plugin. A plugin config needs its
 [`expected_proxy_ids`](#plugin-config-association-precondition-expected_proxy_ids),
 as for every write.
 
@@ -1789,8 +1792,10 @@ The one exception is `labels`: an omitted key keeps the stored labels, and
 `"labels": {}` clears them (see
 [Resource labels](#resource-labels-and-application-attribution)).
 
-A `PUT` that repairs a stored upstream or consumer which can no longer be decoded
-does not keep omitted `labels`. Send them explicitly in that case.
+A `PUT` that [repairs a stored resource](#repairing-a-stored-resource-that-cannot-be-decoded)
+which can no longer be decoded keeps nothing that it omits. Send `labels`
+explicitly in that case and, for a proxy, `plugins` too: an omitted `plugins`
+then detaches every plugin config, including an authentication plugin.
 
 A secret that the caller's own read masks is **not** an exception: a `PUT` that
 omits the field clears the stored secret. Only sending the placeholder back is
